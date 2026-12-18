@@ -461,6 +461,18 @@ impl App {
         if self.settles_outside_press(&target) {
             self.settle_outside_press();
         }
+        // 打开 API 方法下拉菜单后，点菜单与触发按钮以外的任何区域（含侧栏、标签栏）立即收起。
+        if self.api.dropdown != crate::app::api::ApiDropdown::None
+            && !matches!(
+                target,
+                Target::Api(
+                    crate::app::api::ApiHit::MethodButton
+                        | crate::app::api::ApiHit::MethodChoice(_)
+                )
+            )
+        {
+            self.api.dropdown = crate::app::api::ApiDropdown::None;
+        }
         let keeps_preview = matches!(
             target,
             Target::MarkdownText(_)
@@ -742,6 +754,13 @@ impl App {
             Target::Folded(line) => self.click_folded(line),
             Target::HttpRun(line) => {
                 self.send_http_request(Some(line));
+            }
+            Target::Api(hit) => {
+                self.click_api_hit(hit, x, y);
+            }
+            Target::ApiBody => {
+                self.blur_api_field();
+                self.request_redraw();
             }
             Target::LongLine(line) => {
                 self.set_focus(Focus::Editor);

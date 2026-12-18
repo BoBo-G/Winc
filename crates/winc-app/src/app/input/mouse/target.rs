@@ -361,6 +361,8 @@ impl App {
             Target::Sticky(row) => Hover::Sticky(row.depth),
             Target::Folded(line) => Hover::Folded(line),
             Target::HttpRun(line) => Hover::HttpRun(line),
+            Target::Api(hit) => Hover::Api(hit),
+            Target::ApiBody => Hover::None,
             Target::LongLine(line) => Hover::LongLine(line),
             Target::Blame(line) => Hover::Blame(line),
             Target::InlineBlame(line) => Hover::InlineBlame(line),
@@ -754,6 +756,19 @@ impl App {
         }
         if l.tree.contains(x, y) || self.in_tree_overflow(x, y) {
             return Target::Tree(self.tree_row_at(y));
+        }
+        if self.api_view_active() && self.api.area.contains(x, y) {
+            if let Some(hit) = self
+                .hits
+                .api
+                .iter()
+                .rev()
+                .find(|(r, _)| r.contains(x, y))
+                .map(|(_, h)| *h)
+            {
+                return Target::Api(hit);
+            }
+            return Target::ApiBody;
         }
         if let Some(action) = hit(&self.hits.placeholder, x, y) {
             return Target::Placeholder(action);
@@ -1297,6 +1312,10 @@ pub(super) enum Target {
     ChangeMark(usize),
     /// `.http` 文件行号栏中发送请求的按钮，参数为请求行的行号（从 0 起）。
     HttpRun(usize),
+    /// 原生 API 调试视图中的可点击控件。
+    Api(crate::app::api::ApiHit),
+    /// 原生 API 调试视图中的空白区域。
+    ApiBody,
     /// 行号栏（包含折叠箭头）。
     Gutter,
     /// 日志详情中的文字。

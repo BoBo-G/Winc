@@ -125,13 +125,17 @@ impl App {
         } else if was_block {
             self.cancel_markdown_block_drag();
         }
-        let was_scrollbar = matches!(self.pointer.drag, Drag::Scrollbar { .. });
+        let was_scrollbar = matches!(
+            self.pointer.drag,
+            Drag::Scrollbar { .. } | Drag::ApiScrollbar { .. }
+        );
         let was_diff_split = matches!(self.pointer.drag, Drag::DiffSplit { .. });
         let was_divider = matches!(
             self.pointer.drag,
             Drag::Splitter { .. }
                 | Drag::TerminalDivider { .. }
                 | Drag::GitPanelDivider { .. }
+                | Drag::ApiSplit
                 | Drag::SplitDivider { .. }
                 | Drag::PaneDivider { .. }
                 | Drag::TerminalSplit { .. }

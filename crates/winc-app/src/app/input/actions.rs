@@ -583,6 +583,8 @@ impl App {
             ShowPreviewSource => self.choose_preview_mode(winc_editor::PreviewMode::Source),
             ShowPreviewSplit => self.choose_preview_mode(winc_editor::PreviewMode::Split),
             ShowPreviewOnly => self.choose_preview_mode(winc_editor::PreviewMode::Preview),
+            ToggleApiDebug => self.toggle_api_debug_view(),
+            ImportApiSpec => self.trigger_import_api_spec(),
             ToggleReadOnly => self.toggle_read_only(),
             ToggleReadOnlyAll => self.set_read_only_all(!self.editor.all_locked()),
             ToggleWordWrap => self.toggle_word_wrap(),

@@ -128,7 +128,8 @@ impl App {
     /// 标题、勾选框），而非正文中的链接。
     pub(crate) fn markdown_link_is_control(&self, index: usize) -> bool {
         use crate::app::preview::markdown::laid::{
-            CODE_LANGUAGE, CODE_WRAP, COPY, DETAILS, EXPAND, FOLD, RUN, TABLE, TASK,
+            API_DEBUG_OPEN, CODE_LANGUAGE, CODE_WRAP, COPY, DETAILS, EXPAND, FOLD, HTTP_RUN, RUN,
+            TABLE, TASK,
         };
         self.hits
             .markdown_links
@@ -140,6 +141,8 @@ impl App {
                     EXPAND,
                     FOLD,
                     RUN,
+                    HTTP_RUN,
+                    API_DEBUG_OPEN,
                     CODE_WRAP,
                     TABLE,
                     TASK,
@@ -181,6 +184,16 @@ impl App {
             if let Some(code) = self.hits.markdown_copy.clone() {
                 self.run_in_terminal(&code, false);
             }
+            return;
+        }
+        if url == crate::app::preview::markdown::laid::HTTP_RUN {
+            if let Some(code) = self.hits.markdown_copy.clone() {
+                self.send_markdown_http_block(&code);
+            }
+            return;
+        }
+        if url == crate::app::preview::markdown::laid::API_DEBUG_OPEN {
+            self.enter_api_debug_view();
             return;
         }
         if url == crate::app::preview::markdown::laid::CODE_WRAP {

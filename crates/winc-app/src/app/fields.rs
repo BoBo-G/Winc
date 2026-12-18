@@ -30,14 +30,34 @@ impl App {
         }
         match action {
             Copy | TerminalCopy => self.copy_field(false),
-            Cut => self.copy_field(true),
-            Paste | TerminalPaste => self.paste(),
+            Cut => {
+                if self.focus == Focus::ApiField && self.api_editing_readonly() {
+                    return true;
+                }
+                self.copy_field(true);
+            }
+            Paste | TerminalPaste => {
+                if self.focus == Focus::ApiField && self.api_editing_readonly() {
+                    return true;
+                }
+                self.paste();
+            }
             SelectAll => self.edit_field(|field| {
                 field.select_all();
                 false
             }),
-            Undo => self.edit_field(TextField::undo),
-            _ => self.edit_field(TextField::redo),
+            Undo => {
+                if self.focus == Focus::ApiField && self.api_editing_readonly() {
+                    return true;
+                }
+                self.edit_field(TextField::undo);
+            }
+            _ => {
+                if self.focus == Focus::ApiField && self.api_editing_readonly() {
+                    return true;
+                }
+                self.edit_field(TextField::redo);
+            }
         }
         true
     }
@@ -78,6 +98,7 @@ impl App {
             Focus::TerminalFind => self.terminal.find.as_mut().map(|f| &mut f.field),
             Focus::TerminalRename => self.terminal.rename.as_mut().map(|(_, field)| field),
             Focus::TabRename => self.tabs.rename.as_mut().map(|(_, field)| field),
+            Focus::ApiField => self.api_focused_field(),
             Focus::Editor
             | Focus::GitPanel
             | Focus::Tree
@@ -130,6 +151,7 @@ impl App {
                     self.refresh_clone_check();
                 }
                 Focus::PluginInput => self.plugin_input_field_changed(),
+                Focus::ApiField => self.on_api_field_changed(),
                 // 筛选后列表变短，滚动位置回到顶部。
                 Focus::KeySearch => {
                     self.settings.scroll = 0.0;

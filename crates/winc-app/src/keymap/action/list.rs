@@ -274,6 +274,8 @@ pub const ACTIONS: &[Action] = {
         ShowPreviewSource,
         ShowPreviewSplit,
         ShowPreviewOnly,
+        ToggleApiDebug,
+        ImportApiSpec,
         ToggleReadOnly,
         ToggleReadOnlyAll,
         ShowCommit,

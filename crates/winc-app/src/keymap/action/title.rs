@@ -389,6 +389,8 @@ impl Action {
             ShowPreviewSource => t!("cmd-show-preview-source"),
             ShowPreviewSplit => t!("cmd-show-preview-split"),
             ShowPreviewOnly => t!("cmd-show-preview-only"),
+            ToggleApiDebug => "切换接口调试视图",
+            ImportApiSpec => "导入 OpenAPI / Bruno 到 Markdown",
             ToggleReadOnly => t!("cmd-toggle-read-only"),
             ToggleReadOnlyAll => t!("cmd-toggle-read-only-all"),
         }

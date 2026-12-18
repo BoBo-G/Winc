@@ -217,8 +217,9 @@ impl App {
             } else {
                 CursorIcon::ColResize
             }
-        } else if matches!(self.pointer.drag, Drag::GitPanelDivider { .. })
+        } else if matches!(self.pointer.drag, Drag::GitPanelDivider { .. } | Drag::ApiSplit)
             || self.pointer.hover == Hover::GitPanel(crate::app::git::panel::PanelHit::Divider)
+            || self.pointer.hover == Hover::Api(crate::app::api::ApiHit::SplitDivider)
         {
             CursorIcon::RowResize
         } else if let (Drag::TerminalDivider { dock, .. }, _) | (_, Hover::TerminalDivider(dock)) =
@@ -272,6 +273,29 @@ impl App {
                         | crate::app::preview::markdown::TocTarget::Pin
                 )
         ) || matches!(target, Target::BlameOpen(_))
+            || matches!(
+                target,
+                Target::Api(
+                    crate::app::api::ApiHit::SendRequest
+                        | crate::app::api::ApiHit::Endpoint(_)
+                        | crate::app::api::ApiHit::MethodButton
+                        | crate::app::api::ApiHit::MethodChoice(_)
+                        | crate::app::api::ApiHit::ReqTab(_)
+                        | crate::app::api::ApiHit::HeaderDelete(_)
+                        | crate::app::api::ApiHit::HeaderAdd
+                        | crate::app::api::ApiHit::BodyFormat(_)
+                        | crate::app::api::ApiHit::FormatBodyJson
+                        | crate::app::api::ApiHit::FormTypeToggle(_)
+                        | crate::app::api::ApiHit::FormPickFile(_)
+                        | crate::app::api::ApiHit::FormDelete(_)
+                        | crate::app::api::ApiHit::FormAdd
+                        | crate::app::api::ApiHit::FormAddFile
+                        | crate::app::api::ApiHit::RespTab(_)
+                        | crate::app::api::ApiHit::CompareExpectedResponse
+                        | crate::app::api::ApiHit::CopyResponseBody
+                        | crate::app::api::ApiHit::RespParamRequired(_)
+                )
+            )
             || matches!(target, Target::InlineBlame(_)) && self.command_held()
             || self.terminal.link.is_some()
             || self.pointer.link.is_some()
@@ -279,6 +303,22 @@ impl App {
         {
             // 提交图中的线可点击（沿线跳转）；终端中命令块的色带和吸顶的命令行同样可点击。
             CursorIcon::Pointer
+        } else if matches!(
+            target,
+            Target::Api(
+                crate::app::api::ApiHit::UrlField
+                    | crate::app::api::ApiHit::PathParam(_)
+                    | crate::app::api::ApiHit::BodyField
+                    | crate::app::api::ApiHit::RespBodyField
+                    | crate::app::api::ApiHit::PreviewField
+                    | crate::app::api::ApiHit::FormKey(_)
+                    | crate::app::api::ApiHit::FormValue(_)
+                    | crate::app::api::ApiHit::HeaderName(_)
+                    | crate::app::api::ApiHit::HeaderValue(_)
+                    | crate::app::api::ApiHit::RespParamDesc(_)
+            )
+        ) {
+            CursorIcon::Text
         } else if matches!(self.pointer.drag, Drag::MarkdownBlock) {
             CursorIcon::Grabbing
         } else if self.markdown_handle_at(x, y).is_some() {

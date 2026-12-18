@@ -3,7 +3,7 @@
 use super::*;
 
 /// 多行输入框的行高（逻辑像素）。
-pub(super) const AREA_LINE: f32 = 20.0;
+pub(in crate::view) const AREA_LINE: f32 = 20.0;
 
 /// 多行输入框（[`TextField::multiline`]）按宽度折好的行：[`wrap_area_field`] 排一次，框的高度
 /// 按它的行数定，再交给 [`draw_area_field`] 绘制：一帧里只测量一次宽度、只做一次折行。
@@ -53,6 +53,30 @@ pub(crate) fn wrap_area_field(
     field: &mut TextField,
     focused: bool,
 ) -> AreaWrap {
+    wrap_area_field_font(app, frame, width, field, focused, Font::ui(app.fonts.ui), false)
+}
+
+/// 与 [`wrap_area_field`] 相同，但按等宽代码字体折行（用于 JSON / 表单 / XML 请求体编辑）。
+pub(crate) fn wrap_area_field_mono(
+    app: &App,
+    frame: &mut Frame<'_>,
+    width: f32,
+    field: &mut TextField,
+    focused: bool,
+) -> AreaWrap {
+    let size = (app.fonts.code - 0.5).max(11.5);
+    wrap_area_field_font(app, frame, width, field, focused, Font::mono(size), true)
+}
+
+fn wrap_area_field_font(
+    app: &App,
+    frame: &mut Frame<'_>,
+    width: f32,
+    field: &mut TextField,
+    focused: bool,
+    font: Font,
+    mono: bool,
+) -> AreaWrap {
     let preedit = if focused {
         app.ime.field_preedit.as_str()
     } else {
@@ -82,8 +106,22 @@ pub(crate) fn wrap_area_field(
     // 当前行中最近一个可折行的边界在 `all` 中的下标，以及上一个字素的最后一个字符。
     let mut opportunity: Option<usize> = None;
     let mut previous: Option<char> = None;
-    let widths = grapheme_widths(frame, Font::ui(app.fonts.ui), &display);
-    for ((start, grapheme), &w) in display.grapheme_indices(true).zip(&widths) {
+
+    // 命中字素宽度缓存时跳过 CoreText 字形测量，显著降低长多行正文的帧开销。
+    let cache_hit = field.view.area_widths.as_ref().is_some_and(|(t, m, s, _)| {
+        *m == mono && *s == font.size && t == &display
+    });
+    if !cache_hit {
+        let measured = grapheme_widths(frame, font, &display);
+        field.view.area_widths = Some((display.clone(), mono, font.size, measured));
+    }
+    let widths: &[f32] = field
+        .view
+        .area_widths
+        .as_ref()
+        .map_or(&[], |(_, _, _, w)| w.as_slice());
+
+    for ((start, grapheme), &w) in display.grapheme_indices(true).zip(widths) {
         let end = start + grapheme.len();
         if grapheme == "\n" {
             row += 1;
@@ -168,6 +206,79 @@ pub(crate) fn draw_area_field(
     placeholder: &str,
     focused: bool,
 ) -> Option<Rect> {
+    draw_area_field_font(
+        app,
+        frame,
+        area,
+        None,
+        field,
+        wrap,
+        placeholder,
+        focused,
+        None,
+        AreaSyntax::Plain,
+        false,
+    )
+}
+
+/// 多行等宽输入框的轻量语法高亮模式（用于 API 调试视图中的请求体、响应体与解析预览）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AreaSyntax {
+    /// 纯文本，不做词法着色。
+    Plain,
+    /// JSON 键值、字符串、数字与布尔/空值高亮。
+    Json,
+    /// XML 标签、属性与文本高亮。
+    Xml,
+    /// 展开变量后的 HTTP 请求预览（警示行、方法行、请求头与正文分别着色）。
+    HttpPreview,
+}
+
+/// 与 [`draw_area_field`] 相同，但按等宽代码字体绘制正文（配合 [`wrap_area_field_mono`]），
+/// 支持语法高亮、左侧逻辑行号栏与只读划选模式。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_area_field_mono(
+    app: &App,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    gutter: Option<(f32, f32)>,
+    field: &mut TextField,
+    wrap: AreaWrap,
+    placeholder: &str,
+    focused: bool,
+    syntax: AreaSyntax,
+    readonly: bool,
+) -> Option<Rect> {
+    let size = (app.fonts.code - 0.5).max(11.5);
+    draw_area_field_font(
+        app,
+        frame,
+        area,
+        gutter,
+        field,
+        wrap,
+        placeholder,
+        focused,
+        Some(Font::mono(size)),
+        syntax,
+        readonly,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_area_field_font(
+    app: &App,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    gutter: Option<(f32, f32)>,
+    field: &mut TextField,
+    wrap: AreaWrap,
+    placeholder: &str,
+    focused: bool,
+    mono_font: Option<Font>,
+    syntax: AreaSyntax,
+    readonly: bool,
+) -> Option<Rect> {
     let p = &*app.palette;
     let AreaWrap {
         display,
@@ -200,6 +311,7 @@ pub(crate) fn draw_area_field(
     let max = (last_row + 1).saturating_sub(visible) as f32 * AREA_LINE;
     let scroll = scroll.clamp(0.0, max);
     let top = area.y - scroll;
+    let area_widths = field.view.area_widths.take();
     field.view = FieldView {
         area,
         origin: area.x,
@@ -210,6 +322,7 @@ pub(crate) fn draw_area_field(
         top,
         line_height: AREA_LINE,
         measured: None,
+        area_widths,
         follow: Some(follow),
         wheeled: None,
     };
@@ -217,7 +330,29 @@ pub(crate) fn draw_area_field(
     let band = |row: u32| Rect::new(area.x, top + row as f32 * AREA_LINE, area.w, AREA_LINE);
 
     if display.is_empty() {
-        ui_text(frame, app, area.x, band(0), placeholder, p.text_dim, area);
+        if let (Some((gx, gw)), Some(font)) = (gutter, mono_font) {
+            let m = frame.metrics(font);
+            let row0 = band(0);
+            let baseline = (row0.y + (row0.h + m.ascent - m.descent) / 2.0).round();
+            let w = frame.measure(font, "1");
+            let gutter_clip = Rect::new(gx, area.y, gw, area.h);
+            frame.text(
+                font,
+                (gx + (gw - w).max(0.0), baseline),
+                "1",
+                if focused {
+                    p.gutter_text_current
+                } else {
+                    p.gutter_text
+                },
+                gutter_clip,
+            );
+        }
+        if mono_font.is_some() {
+            ui_text_small(frame, app, area.x, band(0), placeholder, p.text_dim, area);
+        } else {
+            ui_text(frame, app, area.x, band(0), placeholder, p.text_dim, area);
+        }
         // 光标与输入文字后的位置相同，位于文字起点，不向左越出文字区域。
         if focused && app.blink.visible {
             draw_field_caret(frame, p, area.x, band(0), area.inset(-3.0, 0.0));
@@ -227,6 +362,13 @@ pub(crate) fn draw_area_field(
 
     // 选区：逐行绘制（有选区时没有组字，边界就是输入框里的位置）。边界按行排列，逐行向下计算。
     let (from, to) = field.selection();
+    // 聚焦且无选区时，在可编辑代码模式下给出与 Winc 主编辑器一致的当前行微弱高亮
+    if focused && !readonly && from == to && mono_font.is_some() {
+        let cur = band(caret_row);
+        if cur.bottom() > area.y && cur.y < area.bottom() {
+            frame.rect_clipped(cur, 3.0, p.current_line, area);
+        }
+    }
     if from != to {
         let color = if focused {
             p.selection
@@ -257,18 +399,76 @@ pub(crate) fn draw_area_field(
     }
 
     // 文字：每个显示行一段，从这一行的起点到下一行的起点，去掉行尾的换行符。
-    let color = if focused { p.text } else { p.text_muted };
+    let color = if focused || readonly || syntax != AreaSyntax::Plain {
+        p.text
+    } else {
+        p.text_muted
+    };
+    let mono_metrics = mono_font.map(|f| frame.metrics(f));
+    let mut logical_line = 0usize;
+    let mut http_in_body = false;
     for (r, &start) in row_starts.iter().enumerate() {
+        let is_new_line = r == 0 || display.as_bytes().get(start.wrapping_sub(1)) == Some(&b'\n');
+        if is_new_line {
+            logical_line += 1;
+        }
         let end = row_starts.get(r + 1).copied().unwrap_or(display.len());
         let segment = display[start..end].trim_end_matches('\n');
+        if syntax == AreaSyntax::HttpPreview && is_new_line && segment.trim().is_empty() && logical_line > 1 {
+            http_in_body = true;
+        }
         let line = band(r as u32);
         if line.bottom() > area.y && line.y < area.bottom() {
-            ui_text(frame, app, area.x, line, segment, color, area);
+            if let (Some(font), Some(m)) = (mono_font, mono_metrics) {
+                let baseline = (line.y + (line.h + m.ascent - m.descent) / 2.0).round();
+                if is_new_line && let Some((gx, gw)) = gutter {
+                    let num = logical_line.to_string();
+                    let nw = frame.measure(font, &num);
+                    let num_color = if focused && !readonly && r as u32 == caret_row {
+                        p.gutter_text_current
+                    } else {
+                        p.gutter_text
+                    };
+                    let gutter_clip = Rect::new(gx, area.y, gw, area.h);
+                    frame.text(
+                        font,
+                        (gx + (gw - nw).max(0.0), baseline),
+                        &num,
+                        num_color,
+                        gutter_clip,
+                    );
+                }
+                match syntax {
+                    AreaSyntax::Json => {
+                        draw_json_highlighted_line(frame, font, area.x, baseline, segment, p, area);
+                    }
+                    AreaSyntax::Xml => {
+                        draw_xml_highlighted_line(frame, font, area.x, baseline, segment, p, area);
+                    }
+                    AreaSyntax::HttpPreview => {
+                        draw_http_preview_line(
+                            frame,
+                            font,
+                            area.x,
+                            baseline,
+                            segment,
+                            p,
+                            http_in_body,
+                            area,
+                        );
+                    }
+                    AreaSyntax::Plain => {
+                        frame.text(font, (area.x, baseline), segment, color, area);
+                    }
+                }
+            } else {
+                ui_text(frame, app, area.x, line, segment, color, area);
+            }
         }
     }
 
     // 组字文字下面一道强调色的下划线（跨行时每行各绘制一段）。
-    if pl > 0 {
+    if pl > 0 && !readonly {
         for r in pre_start.0..=pre_end.0 {
             let x0 = if r == pre_start.0 { pre_start.1 } else { 0.0 };
             let x1 = if r == pre_end.0 { pre_end.1 } else { area.w };
@@ -278,11 +478,13 @@ pub(crate) fn draw_area_field(
         }
     }
 
-    if let Some((row, x)) = caret.filter(|_| focused && app.blink.visible && from == to) {
+    if !readonly
+        && let Some((row, x)) = caret.filter(|_| focused && app.blink.visible && from == to)
+    {
         draw_field_caret(frame, p, area.x + x, band(row), area.inset(-3.0, 0.0));
     }
     let (row, x) = caret.unwrap_or(pre_end);
-    focused.then(|| Rect::new(area.x + x, band(row).y + 2.0, 2.0, 16.0))
+    (focused && !readonly).then(|| Rect::new(area.x + x, band(row).y + 2.0, 2.0, 16.0))
 }
 
 /// 输入光标的宽度（逻辑像素）。
@@ -338,7 +540,7 @@ pub(super) fn draw_bar_field(
 ///
 /// 复用单行输入框的测量、横向滚动、组字与光标逻辑，但失去焦点时不绘制选区，且已有取值
 /// 保持正文文字颜色，仅空输入框以淡色显示占位文字。
-pub(super) fn draw_form_field(
+pub(in crate::view) fn draw_form_field(
     app: &App,
     frame: &mut Frame<'_>,
     area: Rect,
@@ -536,4 +738,230 @@ fn grapheme_widths(frame: &mut Frame<'_>, font: Font, text: &str) -> Vec<f32> {
         }
     }
     widths
+}
+
+/// 零分配单行 JSON 语法高亮绘制（支持任意 UTF-8，键/字符串/数字/布尔/标点按当前主题着色）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_json_highlighted_line(
+    frame: &mut Frame<'_>,
+    font: Font,
+    start_x: f32,
+    baseline: f32,
+    line: &str,
+    p: &Palette,
+    clip: Rect,
+) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut x = start_x;
+
+    while i < len {
+        let b = bytes[i];
+        if b == b' ' || b == b'\t' {
+            let start = i;
+            while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
+            x = frame.text(font, (x, baseline), &line[start..i], p.syntax_text, clip);
+        } else if b == b'"' {
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if i < len {
+                        i += line[i..].chars().next().map_or(1, char::len_utf8);
+                    }
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            let mut look = i;
+            while look < len && bytes[look] == b' ' {
+                look += 1;
+            }
+            let color = if look < len && bytes[look] == b':' {
+                p.syntax_property
+            } else {
+                p.syntax_string
+            };
+            x = frame.text(font, (x, baseline), &line[start..i], color, clip);
+        } else if matches!(b, b'{' | b'}' | b'[' | b']' | b':' | b',') {
+            let start = i;
+            i += 1;
+            x = frame.text(font, (x, baseline), &line[start..i], p.text_dim, clip);
+        } else if b == b'-' || b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_digit()
+                    || matches!(bytes[i], b'.' | b'e' | b'E' | b'+' | b'-'))
+            {
+                i += 1;
+            }
+            x = frame.text(font, (x, baseline), &line[start..i], p.syntax_number, clip);
+        } else if line[i..].starts_with("true")
+            && !bytes
+                .get(i + 4)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        {
+            x = frame.text(font, (x, baseline), "true", p.syntax_keyword, clip);
+            i += 4;
+        } else if line[i..].starts_with("false")
+            && !bytes
+                .get(i + 5)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        {
+            x = frame.text(font, (x, baseline), "false", p.syntax_keyword, clip);
+            i += 5;
+        } else if line[i..].starts_with("null")
+            && !bytes
+                .get(i + 4)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        {
+            x = frame.text(font, (x, baseline), "null", p.syntax_keyword, clip);
+            i += 4;
+        } else {
+            let ch = line[i..].chars().next().unwrap_or(' ');
+            let next = i + ch.len_utf8();
+            x = frame.text(font, (x, baseline), &line[i..next], p.syntax_text, clip);
+            i = next;
+        }
+    }
+}
+
+/// 零分配单行 XML 语法高亮绘制（标签名、属性名、属性值与文本按当前主题着色）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_xml_highlighted_line(
+    frame: &mut Frame<'_>,
+    font: Font,
+    start_x: f32,
+    baseline: f32,
+    line: &str,
+    p: &Palette,
+    clip: Rect,
+) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut x = start_x;
+    let mut in_tag = false;
+
+    while i < len {
+        let b = bytes[i];
+        if !in_tag {
+            if b == b'<' {
+                let start = i;
+                i += 1;
+                if i < len && matches!(bytes[i], b'/' | b'?' | b'!') {
+                    i += 1;
+                }
+                x = frame.text(font, (x, baseline), &line[start..i], p.text_dim, clip);
+                let name_start = i;
+                while i < len
+                    && !matches!(bytes[i], b' ' | b'\t' | b'>' | b'/' | b'?')
+                {
+                    i += line[i..].chars().next().map_or(1, char::len_utf8);
+                }
+                if i > name_start {
+                    x = frame.text(
+                        font,
+                        (x, baseline),
+                        &line[name_start..i],
+                        p.syntax_keyword,
+                        clip,
+                    );
+                }
+                in_tag = true;
+            } else {
+                let start = i;
+                while i < len && bytes[i] != b'<' {
+                    i += line[i..].chars().next().map_or(1, char::len_utf8);
+                }
+                x = frame.text(font, (x, baseline), &line[start..i], p.syntax_text, clip);
+            }
+        } else if b == b'>' || (b == b'/' && bytes.get(i + 1) == Some(&b'>')) {
+            let start = i;
+            i += if b == b'/' { 2 } else { 1 };
+            x = frame.text(font, (x, baseline), &line[start..i], p.text_dim, clip);
+            in_tag = false;
+        } else if b == b'"' || b == b'\'' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while i < len && bytes[i] != quote {
+                i += line[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            if i < len {
+                i += 1;
+            }
+            x = frame.text(font, (x, baseline), &line[start..i], p.syntax_string, clip);
+        } else if b == b'=' || b == b' ' || b == b'\t' {
+            let start = i;
+            i += 1;
+            x = frame.text(font, (x, baseline), &line[start..i], p.text_dim, clip);
+        } else {
+            let start = i;
+            while i < len
+                && !matches!(bytes[i], b' ' | b'\t' | b'=' | b'>' | b'/' | b'"' | b'\'')
+            {
+                i += line[i..].chars().next().map_or(1, char::len_utf8);
+            }
+            x = frame.text(font, (x, baseline), &line[start..i], p.syntax_property, clip);
+        }
+    }
+}
+
+/// 零分配单行 HTTP 解析预览着色（警示行、请求方法行、请求头键值对与 JSON/XML 正文）。
+#[allow(clippy::too_many_arguments)]
+fn draw_http_preview_line(
+    frame: &mut Frame<'_>,
+    font: Font,
+    start_x: f32,
+    baseline: f32,
+    line: &str,
+    p: &Palette,
+    in_body: bool,
+    clip: Rect,
+) {
+    if line.starts_with('⚠') {
+        frame.text(font, (start_x, baseline), line, p.warning, clip);
+        return;
+    }
+    if in_body {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('<') {
+            draw_xml_highlighted_line(frame, font, start_x, baseline, line, p, clip);
+        } else {
+            draw_json_highlighted_line(frame, font, start_x, baseline, line, p, clip);
+        }
+        return;
+    }
+    for method in ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] {
+        if let Some(rest) = line.strip_prefix(method)
+            && rest.starts_with(' ')
+        {
+            let m_color = match method {
+                "GET" | "HEAD" => p.git_added,
+                "POST" => p.accent,
+                "PUT" | "PATCH" => p.warning,
+                "DELETE" => p.error,
+                _ => p.text_muted,
+            };
+            let x1 = frame.text(font, (start_x, baseline), method, m_color, clip);
+            frame.text(font, (x1, baseline), rest, p.text, clip);
+            return;
+        }
+    }
+    if let Some((k, v)) = line.split_once(':') {
+        let x1 = frame.text(font, (start_x, baseline), k, p.syntax_property, clip);
+        let x2 = frame.text(font, (x1, baseline), ":", p.text_dim, clip);
+        frame.text(font, (x2, baseline), v, p.text_muted, clip);
+    } else {
+        frame.text(font, (start_x, baseline), line, p.text_muted, clip);
+    }
 }

@@ -54,6 +54,8 @@ struct Running {
     cancel: Cancel,
     /// 后台线程送回结果的通道。
     receive: mpsc::Receiver<Result<Response, SendError>>,
+    /// 若来自 Markdown API 调试模块，携带捕获规则与结果路由信息。
+    api: Option<crate::app::api::ApiHttpContext>,
 }
 
 /// 刚结束的请求。
@@ -189,13 +191,63 @@ impl App {
             title,
             cancel,
             receive,
+            api: None,
         });
         self.clear_flash();
         true
     }
 
+    /// 发送由 Markdown API 模块解析好的请求，复用 `curl` 后台线程与 `UserEvent::HttpDone` 通知。
+    pub(in crate::app) fn dispatch_api_http_request(
+        &mut self,
+        doc_id: DocumentId,
+        request: Request,
+        ctx: crate::app::api::ApiHttpContext,
+    ) {
+        if let Some(running) = self.http.running.take() {
+            running.cancel.cancel();
+        }
+        self.http.finished = None;
+        let line = request.line;
+        let title = t!(
+            "editor-http-response-title",
+            request = format!("{} {}", request.method, request.url)
+        );
+        let cancel = Cancel::default();
+        let (send, receive) = mpsc::channel();
+        let proxy = self.link.proxy.clone();
+        let stop = cancel.clone();
+        std::thread::spawn(move || {
+            let result = http::send(&request, crate::web::curl(), &stop);
+            if send.send(result).is_ok()
+                && let Some(proxy) = proxy
+            {
+                let _ = proxy.send_event(UserEvent::HttpDone);
+            }
+        });
+        self.http.running = Some(Running {
+            doc: doc_id,
+            line,
+            title,
+            cancel,
+            receive,
+            api: Some(ctx),
+        });
+        self.clear_flash();
+        self.request_redraw();
+    }
+
+    /// 取消当前正在发送的 HTTP 请求。
+    pub(in crate::app) fn cancel_http_request(&mut self) {
+        if let Some(running) = self.http.running.take() {
+            running.cancel.cancel();
+            self.flash(t!("editor-http-cancelled"));
+            self.request_redraw();
+        }
+    }
+
     /// 是否有请求正在发送：状态栏显示「正在发送请求…」，测试中据此等待结果。
-    pub(in crate::app) fn http_busy(&self) -> bool {
+    pub(crate) fn http_busy(&self) -> bool {
         self.http.running.is_some()
     }
 
@@ -225,6 +277,10 @@ impl App {
             ok,
             clock,
         });
+        if let Some(api_ctx) = running.api {
+            self.on_api_http_done(doc, &running.title, api_ctx, result);
+            return;
+        }
         match result {
             Ok(response) => self.show_response(&running.title, &response),
             Err(SendError::Cancelled) => {}

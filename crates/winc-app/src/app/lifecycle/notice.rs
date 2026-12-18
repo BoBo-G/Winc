@@ -100,6 +100,8 @@ pub enum NoticeAction {
         command: String,
         url: Option<String>,
     },
+    /// 「导入为 Markdown 接口文档」：将打开或拖入的 `OpenAPI` / Swagger / Bruno 规范转为 `.api.md`。
+    ImportApiSpec(PathBuf),
 }
 
 /// 提示的种类，决定提示条左侧的图标和颜色。
@@ -166,6 +168,7 @@ impl NoticeAction {
             NoticeAction::GrantPluginPermissions(_) | NoticeAction::AllowProjectPlugin(_) => {
                 t!("settings-plugin-allow")
             }
+            NoticeAction::ImportApiSpec(_) => "导入为接口文档",
         }
     }
 }
@@ -512,6 +515,7 @@ impl App {
                 self.show_plugin_setting(&plugin, &key);
             }
             NoticeAction::InstallRequired { command, .. } => self.run_install_command(&command),
+            NoticeAction::ImportApiSpec(path) => self.import_api_spec_from_path(&path),
         }
         self.request_redraw();
     }

@@ -1,0 +1,16 @@
+[package]
+name = "winc-api"
+description = "Markdown 接口文档与调试核心引擎：文档识别、无损解析、请求/响应参数双向联动、环境变量与 OpenAPI/Bruno 导入。不依赖编辑器和 GUI。"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+pulldown-cmark.workspace = true
+yaml-rust2.workspace = true
+
+[lints]
+workspace = true

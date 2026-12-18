@@ -128,6 +128,8 @@ pub enum Hover {
     Folded(usize),
     /// `.http` 文件行号栏中发送请求的按钮，参数是请求行的行号（从 0 起）。
     HttpRun(usize),
+    /// Markdown 接口调试视图中的可交互控件。
+    Api(crate::app::api::ApiHit),
     /// 超长行截断说明中的「显示整行」，参数是行号（从 0 起）。
     LongLine(usize),
     /// 滚动条的可点击区域。

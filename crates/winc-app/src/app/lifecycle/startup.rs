@@ -245,6 +245,7 @@ impl App {
             settings: SettingsState::default(),
             format: FormatState::new(formatter()),
             http: Default::default(),
+            api: Default::default(),
             hex_copy: Default::default(),
             git: {
                 let mut git = git::GitState::default();

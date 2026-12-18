@@ -776,6 +776,19 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
                                     .markdown_links
                                     .push((run, RUN.to_owned(), None, None));
                                 left = run.x;
+                            } else if !*diagram
+                                && winc_api::detect::is_executable_http_content(text)
+                            {
+                                // 可执行 `http` 请求块：提供强调色「发送请求」播放按钮。
+                                let run = Rect {
+                                    x: left - button.w - 4.0,
+                                    ..button
+                                };
+                                code_toggle_button(frame, p, run, area, true, icons::play);
+                                app.hits
+                                    .markdown_links
+                                    .push((run, HTTP_RUN.to_owned(), None, None));
+                                left = run.x;
                             }
                             // 围栏代码块在可以编辑时另有语言按钮，排在最左；各块绘制完成后再画。
                             if editable
@@ -982,6 +995,32 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     drag_view::draw(app, frame, area);
     toolbar::draw_selection_toolbar(app, frame, area);
     draw_toc(app, frame, area, body, pad);
+
+    // 识别到接口文档时在预览右上角提供一键进入「接口调试」视图的浮动胶囊按钮。
+    if app.active_markdown_is_api() && !app.panes.drawing_background {
+        let label = "接口调试";
+        let font = Font::ui(12.0);
+        let text_w = frame.measure(font, label);
+        let icon_w = 10.0;
+        let pill_w = 10.0 + icon_w + 5.0 + text_w + 10.0;
+        let pill_h = 26.0;
+        let pill = Rect::new(area.right() - pill_w - 16.0, area.y + 10.0, pill_w, pill_h);
+        let hovered = pill.contains(mouse.0, mouse.1);
+        frame.rect_clipped(pill, 7.0, p.editor_bg, area);
+        let bg = if hovered {
+            p.accent.alpha(0.22)
+        } else {
+            p.accent.alpha(0.13)
+        };
+        frame.rect_clipped(pill, 7.0, bg, area);
+        let cy = pill.y + pill.h / 2.0;
+        icons::play(frame, (pill.x + 10.0 + icon_w / 2.0, cy), p.accent, area);
+        let baseline = (cy + pill_optical).round();
+        frame.text(font, (pill.x + 10.0 + icon_w + 5.0, baseline), label, p.accent, area);
+        app.hits
+            .markdown_links
+            .push((pill, API_DEBUG_OPEN.to_owned(), None, None));
+    }
 
     // 和编辑区的滚动条一样：平时隐藏，滚动、悬停时显示，可以拖动。
     let owner = app.editor.active().map_or(0, |doc| doc.id.0);

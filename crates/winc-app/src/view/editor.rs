@@ -107,8 +107,9 @@ pub(super) fn draw_editor(app: &mut App, frame: &mut Frame<'_>) {
 
 /// 绘制编辑区中文字区以外的视图；当前标签显示文字时不绘制，返回它的下标。
 fn draw_surface(app: &mut App, frame: &mut Frame<'_>) -> Option<usize> {
-    // Markdown、PDF 预览绘制时重新填充；预览不显示时若仍保留，滚轮和点击事件会被预览接收。
+    // Markdown、PDF 与 API 调试视图绘制时重新填充；不显示时清零以免误截滚轮和点击。
     app.preview.markdown.area = Rect::default();
+    app.api.area = Rect::default();
     app.preview.pdf.area = Rect::default();
     app.preview.pdf.page = None;
     app.preview.pdf.strip = Rect::default();
@@ -255,6 +256,8 @@ fn draw_surface(app: &mut App, frame: &mut Frame<'_>) -> Option<usize> {
         let area = app.layout.editor;
         if doc.preview_kind() == Some(winc_editor::PreviewKind::Latex) {
             super::preview::latex::draw(app, frame, area);
+        } else if app.api_view_active() {
+            super::preview::api::draw(app, frame, area);
         } else {
             super::preview::markdown::draw(app, frame, area);
         }

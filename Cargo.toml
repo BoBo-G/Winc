@@ -28,6 +28,7 @@ winc-app = { path = "crates/winc-app" }
 winc-typeset = { path = "crates/winc-typeset" }
 winc-vim = { path = "crates/winc-vim" }
 winc-watch = { path = "crates/winc-watch" }
+winc-api = { path = "crates/winc-api" }
 
 # CPUI 的渲染层：文字整形、字形光栅化和 CPU 合成。
 cpui-render = "0.4.0"
@@ -80,6 +81,8 @@ roxmltree = "0.20"
 # Markdown 预览：CommonMark 加 GitHub 的扩展（表格、任务列表、删除线），纯 Rust 实现，解析速度快；
 # 不要默认的 HTML 输出和命令行参数解析。
 pulldown-cmark = { version = "0.13", default-features = false }
+# OpenAPI YAML 与 Bruno OpenCollection `.yml` 导入解析，纯 Rust，无重依赖。
+yaml-rust2 = "0.10"
 zeno = "0.3"
 # 界面文案的多语言：Fluent 消息格式（含各语言的复数规则），语言标签按 BCP 47 解析。
 fluent-bundle = "0.16"

@@ -5,6 +5,7 @@
 //! [`Action`](crate::keymap::Action)，或直接修改状态。
 
 pub(crate) mod animation;
+pub(crate) mod api;
 pub(crate) mod diff;
 pub(crate) mod editor;
 mod fields;
@@ -610,6 +611,8 @@ pub enum Focus {
     PluginInput,
     /// 文件标签页上的内联重命名输入框。
     TabRename,
+    /// 原生 API 调试视图中的输入框（URL、参数单元格、请求体）。
+    ApiField,
 }
 
 impl Focus {
@@ -742,6 +745,13 @@ enum Drag {
     GitPanelDivider {
         start: f32,
         size: f32,
+    },
+    /// 拖动 API 调试视图中请求区与响应区的上下分隔线。
+    ApiSplit,
+    /// 拖动 API 调试视图中的细滚动条滑块：`id` 为滚动区编号，`grab` 为按下处距滑块顶部的偏移。
+    ApiScrollbar {
+        id: u8,
+        grab: f32,
     },
     /// 按住辅助标签（或文件树下方大纲的标题行）准备拖到另一个辅助栏：按下时的位置；拖出一段
     /// 距离后 `moving` 为真，松开时放进鼠标下的辅助栏（见 [`App::aux_drop_at`]）。
@@ -995,6 +1005,8 @@ pub struct App {
     pub(crate) caches: editor::EditorCaches,
     /// 各类预览的状态：图片、表格、分栏、Markdown 与 PDF。
     pub(crate) preview: preview::PreviewState,
+    /// Markdown 接口文档原生调试视图的状态。
+    pub(crate) api: api::ApiState,
     /// 界面各处出现、消失与折叠的过渡动画。
     pub(crate) motion: animation::Motions,
     /// 更新日志的状态：待显示的更新提示、所在的标签和要显示的版本范围。

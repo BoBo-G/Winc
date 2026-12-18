@@ -48,6 +48,10 @@ pub enum Pick {
     ImportSettings,
     /// 导入独立的键位方案文件（`JetBrains` XML 或 VS Code `keybindings.json`）。
     ImportKeymapFile,
+    /// 导入 `OpenAPI` / Swagger 文件或 Bruno 接口集合目录。
+    ImportApiSpec,
+    /// 为接口调试 `multipart/form-data` 第 `row` 行选择要上传的本地文件。
+    ApiUploadFile(usize),
     /// 导入 VS Code 的 JSON 或 JSONC 主题文件。
     ImportTheme,
     /// 安装插件目录。
@@ -140,6 +144,8 @@ impl App {
             | Pick::OpenProject
             | Pick::ImportSettings
             | Pick::ImportKeymapFile
+            | Pick::ImportApiSpec
+            | Pick::ApiUploadFile(_)
             | Pick::ImportTheme
             | Pick::PluginFolder
             | Pick::DevelopmentPluginFolder
@@ -190,6 +196,11 @@ impl App {
                     files: true,
                     dir: None,
                     types: KEYMAP_EXTENSIONS,
+                },
+                Pick::ImportApiSpec | Pick::ApiUploadFile(_) => Panel::Open {
+                    files: true,
+                    dir: None,
+                    types: &[],
                 },
                 Pick::OpenFolder
                 | Pick::PluginFolder
@@ -321,6 +332,22 @@ impl App {
                     };
                     (choose, t!("settings-keys-import-file"))
                 }
+                Pick::ImportApiSpec => {
+                    let choose = Choose::Open {
+                        directory: false,
+                        dir: None,
+                        types: Some(("API 规范 / Bruno", &["json", "yaml", "yml", "bru"])),
+                    };
+                    (choose, "导入 OpenAPI / Bruno")
+                }
+                Pick::ApiUploadFile(_) => {
+                    let choose = Choose::Open {
+                        directory: false,
+                        dir: None,
+                        types: None,
+                    };
+                    (choose, "选择上传文件")
+                }
                 Pick::KeyFile => {
                     let choose = Choose::Open {
                         directory: false,
@@ -406,6 +433,8 @@ impl App {
                 Pick::PluginArchive => t!("settings-plugin-pick-archive"),
                 Pick::ImportSettings => t!("cmd-import-settings"),
                 Pick::ImportKeymapFile => t!("settings-keys-import-file"),
+                Pick::ImportApiSpec => "导入 OpenAPI / Bruno",
+                Pick::ApiUploadFile(_) => "选择上传文件",
                 Pick::Download(_) => t!("menu-download"),
                 Pick::PluginInputFile { .. } => t!("settings-plugin-input-choose-file"),
                 Pick::PluginInputFolder { .. } => t!("settings-plugin-input-choose-folder"),
@@ -472,6 +501,8 @@ impl App {
                     | Pick::PluginArchive
                     | Pick::ImportSettings
                     | Pick::ImportKeymapFile
+                    | Pick::ImportApiSpec
+                    | Pick::ApiUploadFile(_)
                     | Pick::PluginInputFile { .. } => dialog.pick_file(),
                     Pick::OpenFolder
                     | Pick::PluginFolder
@@ -549,6 +580,8 @@ impl App {
             | Pick::PluginArchive
             | Pick::ImportSettings
             | Pick::ImportKeymapFile
+            | Pick::ImportApiSpec
+            | Pick::ApiUploadFile(_)
             | Pick::PluginInputFile { .. }
             | Pick::PluginInputFolder { .. }
             | Pick::PluginInputSaveFile { .. } => None,
@@ -573,6 +606,8 @@ impl App {
             Pick::PluginArchive => self.prepare_plugin(path, true),
             Pick::ImportSettings => self.import_settings(&path),
             Pick::ImportKeymapFile => self.import_keymap_file(&path),
+            Pick::ImportApiSpec => self.import_api_spec_from_path(&path),
+            Pick::ApiUploadFile(row) => self.set_api_multipart_file(row, &path),
             Pick::PluginInputFile { field, .. }
             | Pick::PluginInputFolder { field, .. }
             | Pick::PluginInputSaveFile { field, .. } => match field {

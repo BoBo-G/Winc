@@ -5,6 +5,7 @@ use winc_editor::PreviewMode;
 
 use super::*;
 
+mod api;
 mod block_menu;
 mod drag;
 mod drag_drop;

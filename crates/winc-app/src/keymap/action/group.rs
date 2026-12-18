@@ -251,6 +251,8 @@ impl Action {
             | ShowPreviewSource
             | ShowPreviewSplit
             | ShowPreviewOnly
+            | ToggleApiDebug
+            | ImportApiSpec
             | ToggleReadOnly
             | ToggleReadOnlyAll
             | LspStart

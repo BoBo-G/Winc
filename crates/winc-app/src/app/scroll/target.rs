@@ -60,6 +60,8 @@ pub(crate) enum ScrollTarget {
     Terminal,
     /// Markdown 预览。
     Markdown,
+    /// 原生 API 调试视图滚动分区（0=请求区, 1=响应区）。
+    Api(u8),
     /// PDF 预览的缩略图栏。
     PdfStrip,
     /// PDF 预览的正文。
@@ -91,6 +93,7 @@ impl ScrollTarget {
                 | Self::TerminalStrip
                 | Self::LogFiles
                 | Self::GitPanel
+                | Self::Api(_)
         )
     }
 }
@@ -225,6 +228,12 @@ impl App {
             ScrollTarget::TerminalStrip
         } else if self.terminal_contains(x, y) {
             ScrollTarget::Terminal
+        } else if self.api_view_active() && self.api.area.contains(x, y) {
+            if self.api.resp_rect.contains(x, y) {
+                ScrollTarget::Api(1)
+            } else {
+                ScrollTarget::Api(0)
+            }
         } else if self.preview.markdown.area.contains(x, y) {
             ScrollTarget::Markdown
         } else if self.preview.pdf.strip.contains(x, y) {
@@ -340,6 +349,7 @@ impl App {
                     self.scroll_pane_by(target, dy);
                 }
             }
+            ScrollTarget::Api(region) => self.scroll_api_by(region, dy),
             ScrollTarget::PdfStrip => self.scroll_pdf_strip(dy),
             ScrollTarget::Pdf => self.scroll_pdf_by(sx, sy),
             ScrollTarget::Picture => self.scroll_picture_by(sx, sy),

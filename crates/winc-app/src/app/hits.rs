@@ -235,6 +235,8 @@ pub struct Hits {
     pub(crate) tab_switch: Vec<(Rect, usize)>,
     /// `.http` 文件行号栏中发送请求的按钮的位置和请求行的行号（从 0 起）。
     pub(crate) http_runs: Vec<(Rect, usize)>,
+    /// 原生 API 调试视图中的可点击控件，绘制时记录。
+    pub(crate) api: Vec<(Rect, crate::app::api::ApiHit)>,
 }
 
 impl Hits {
@@ -313,6 +315,7 @@ impl Hits {
             keys_parts,
             tab_switch,
             http_runs,
+            api,
         } = self;
         lsp_diagnostics.clear();
         inlays.clear();
@@ -386,5 +389,6 @@ impl Hits {
         keys_parts.clear();
         tab_switch.clear();
         http_runs.clear();
+        api.clear();
     }
 }

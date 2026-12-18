@@ -141,6 +141,7 @@ impl App {
         }
         self.open_path(path);
         self.note_opened_file(path);
+        self.maybe_offer_api_import(path);
     }
 
     /// 打开「打开」面板选中的 `path`，同 [`Self::open_from_outside`]。

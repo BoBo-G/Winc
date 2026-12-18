@@ -1427,6 +1427,10 @@ pub(crate) const EXPAND: &str = "\u{1}expand";
 /// 代码块的「在终端中运行」按钮的「链接」地址：点击后把复制按钮所在代码块的代码送到终端执行
 /// （见 `App::run_in_terminal`）。
 pub(crate) const RUN: &str = "\u{1}run";
+/// `http` 代码块的「发送 HTTP 请求」按钮链接地址。
+pub(crate) const HTTP_RUN: &str = "\u{1}http-run";
+/// Markdown 预览右上角「接口调试」入口按钮的链接地址。
+pub(crate) const API_DEBUG_OPEN: &str = "\u{1}api-debug";
 /// 代码块的「自动换行」切换按钮的「链接」地址：点击后在自动换行与横向滚动之间切换并记住状态。
 pub(crate) const CODE_WRAP: &str = "\u{1}code-wrap";
 

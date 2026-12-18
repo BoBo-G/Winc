@@ -364,6 +364,10 @@ pub enum Action {
     ShowPreviewSource,
     ShowPreviewSplit,
     ShowPreviewOnly,
+    /// 切换 Markdown 接口文档的原生 API 调试视图。
+    ToggleApiDebug,
+    /// 导入 `OpenAPI` / Swagger / Bruno 规范并生成标准 Markdown 接口文档。
+    ImportApiSpec,
     /// 把当前标签设为只读或恢复为可以编辑。
     ToggleReadOnly,
     /// 把窗口里的全部标签设为只读或恢复。

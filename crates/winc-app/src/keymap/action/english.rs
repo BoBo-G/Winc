@@ -381,6 +381,8 @@ impl Action {
             ShowPreviewSource => "Show Source Only",
             ShowPreviewSplit => "Show Source and Preview",
             ShowPreviewOnly => "Show Preview Only",
+            ToggleApiDebug => "Toggle API Debug View",
+            ImportApiSpec => "Import OpenAPI / Bruno to Markdown",
             ToggleReadOnly => "Toggle Read-Only",
             ToggleReadOnlyAll => "Toggle Read-Only for All Files",
         }

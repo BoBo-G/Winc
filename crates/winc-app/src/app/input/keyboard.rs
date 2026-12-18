@@ -229,6 +229,14 @@ impl App {
         }
 
         match self.focus {
+            Focus::Editor if self.api_view_active() => {
+                if cmd && event.logical_key == Key::Named(NamedKey::Enter) {
+                    self.send_api_endpoint_request();
+                } else if event.logical_key == Key::Named(NamedKey::Escape) {
+                    self.blur_api_field();
+                    self.request_redraw();
+                }
+            }
             Focus::Editor => self.on_key_editor(&EditorKey::of(event), cmd),
             Focus::Search | Focus::Replace => self.on_key_search(event, &base, cmd),
             Focus::Prompt => self.on_key_prompt(event, &base, cmd),
@@ -261,6 +269,7 @@ impl App {
             Focus::TerminalFind => self.on_key_terminal_find(event, &base, cmd),
             Focus::TerminalRename => self.on_key_terminal_rename(event, &base, cmd),
             Focus::TabRename => self.on_key_tab_rename(event, &base, cmd),
+            Focus::ApiField => self.on_key_api_field(event, &base, cmd),
         }
     }
 

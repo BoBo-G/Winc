@@ -155,10 +155,48 @@ pub fn send(request: &Request, mut curl: Command, cancel: &Cancel) -> Result<Res
     }
     // 网址经 `--url` 传入：以 `-` 开头的网址不会被当作选项。
     curl.arg("--url").arg(&request.url);
+    // `multipart/form-data` 且未手写 boundary 时，把 `key=value` / `file=@/path` 行交给 `curl --form`
+    // 原生拼装分界线与文件流，避免限制为纯 JSON 或文本正文。
+    let multipart_fields: Vec<(&str, &str)> = if request.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-type")
+            && value.to_ascii_lowercase().contains("multipart/form-data")
+            && !value.to_ascii_lowercase().contains("boundary=")
+    }) && !request.body.trim_start().starts_with("--")
+    {
+        request
+            .body
+            .lines()
+            .filter_map(|line| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    return None;
+                }
+                let (k, v) = trimmed.split_once('=')?;
+                let key = k.trim();
+                (!key.is_empty()).then_some((key, v.trim()))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let auto_multipart = !multipart_fields.is_empty();
     for (name, value) in &request.headers {
+        if auto_multipart && name.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
         curl.arg("--header").arg(format!("{name}: {value}"));
     }
     let input = if request.body.is_empty() {
+        Vec::new()
+    } else if auto_multipart {
+        for (key, val) in multipart_fields {
+            let flag = if val.starts_with('@') || val.starts_with('<') {
+                "--form"
+            } else {
+                "--form-string"
+            };
+            curl.args([flag, &format!("{key}={val}")]);
+        }
         Vec::new()
     } else {
         curl.args(["--data-binary", "@-"]);
