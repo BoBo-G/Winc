@@ -129,9 +129,11 @@ impl App {
                     self.flash(winc_i18n::t!("workspace-saved", name = name));
                 }
                 self.blame_saved(id);
+                self.git_document_saved(id);
                 self.latex_saved(id);
                 self.lsp_saved(id);
                 self.run_file_saved(id);
+                self.send_breakpoints(id);
                 self.exclude_file_saved(id);
                 if let Some(checked) = checked {
                     self.config_checked(id, checked, true)

@@ -240,11 +240,14 @@ impl App {
     }
 
     /// 记下第 `index` 个标签的文件此刻打开，稍后随现场一并写入最近文件（见
-    /// [`Self::take_recent_files`]），切换标签不必每次写状态文件。预览标签、比较和终端不记，
-    /// 设置中停用了记录最近打开的文件时都不记。
+    /// [`Self::take_recent_files`]），切换标签不必每次写状态文件。预览标签、比较、终端、
+    /// 通过 LSP 跳转到项目外的导航标签，以及设置中停用了记录最近打开的文件时都不记。
     pub(in crate::app) fn queue_recent_file(&mut self, index: usize) {
         let doc = &self.editor.documents[index];
-        let skipped = self.preview_index() == Some(index) || doc.diff.is_some() || doc.terminal;
+        let skipped = self.preview_index() == Some(index)
+            || doc.diff.is_some()
+            || doc.terminal
+            || self.lsp.has_navigation_origin(doc.id);
         if skipped || !self.records_recent_files() {
             return;
         }
@@ -348,11 +351,13 @@ impl App {
         }
         self.finish_name_input();
         self.overlays.picker.places = None;
+        self.overlays.picker.log_choices = None;
         self.overlays.picker.branch_rows = None;
         self.overlays.picker.location_rows = None;
         self.overlays.picker.remote = None;
         self.overlays.picker.languages = false;
         self.overlays.picker.wsl_distros = false;
+        self.overlays.picker.tab_windows = None;
         self.overlays.picker.snippets = false;
         self.overlays.picker.python = None;
         self.overlays.picker.notices = false;

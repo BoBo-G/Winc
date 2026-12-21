@@ -1,6 +1,6 @@
 //! 读取和校验声明式插件清单。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::{Json, compare_versions};
@@ -102,6 +102,8 @@ pub struct Plugin {
     pub requires: Vec<Requirement>,
     /// 相对于插件目录的主题文件。
     pub themes: Vec<PathBuf>,
+    /// 插件提供的界面语言包声明。
+    pub localizations: Vec<PluginLocalization>,
     /// 语言新增的文件类型。
     pub languages: Vec<FileTypes>,
     /// 新增语言的声明。
@@ -114,6 +116,8 @@ pub struct Plugin {
     pub inputs: Vec<Input>,
     /// 语言服务器命令。
     pub language_servers: Vec<Tool>,
+    /// 调试适配器的命令。
+    pub debuggers: Vec<Tool>,
     /// 格式化命令。
     pub formatters: Vec<Tool>,
     /// 修复命令。
@@ -132,6 +136,33 @@ pub struct Plugin {
     pub dialogs: Vec<Dialog>,
     /// 被忽略的清单项及其原因。
     pub problems: Vec<String>,
+}
+
+/// 插件提供的界面语言包声明（`contributes.localizations`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginLocalization {
+    /// 规范化后的 BCP 47 语言标签（如 `pt-BR`、`ja`）。
+    pub id: String,
+    /// 以该语言自身书写的显示名称（如 `Português (Brasil)`）。
+    pub name: String,
+    /// 相对于插件目录的 `.ftl` 文件或包含 `.ftl` 文件的目录路径。
+    pub path: PathBuf,
+}
+
+impl PluginLocalization {
+    fn parse(item: &Json, notes: &mut Vec<Issue>) -> Result<Self, Issue> {
+        if item.as_object().is_none() {
+            return Err(Reason::Type(Expected::Object).into());
+        }
+        notes.extend(unknown_keys(item, keys::LOCALIZATION_FIELDS));
+        let raw_id = text_field(item, "id")?;
+        let Some(id) = winc_i18n::Locale::normalize_tag(&raw_id) else {
+            return Err(Issue::from(Reason::BadLanguage(raw_id)).at("id"));
+        };
+        let name = text_field(item, "name")?;
+        let path = plugin_path(issue::required(item, "path")?).map_err(|issue| issue.at("path"))?;
+        Ok(Self { id, name, path })
+    }
 }
 
 /// 一种语言可识别的扩展名和文件名。
@@ -165,6 +196,21 @@ pub struct Tool {
     pub local_bin: Option<Vec<String>>,
     /// 使用该工具的条件，只含 `settings`。
     pub when: When,
+    /// 调试适配器的其余声明，其他条目为 `None`。
+    pub debugger: Option<Box<Debugger>>,
+}
+
+/// 调试适配器条目中命令以外的声明。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Debugger {
+    /// 调试配置中 `type` 的值。
+    pub name: String,
+    /// 经适配器监听的端口交换消息，否则经标准输入输出。
+    pub port: bool,
+    /// 启动请求的默认参数。
+    pub arguments: BTreeMap<String, Json>,
+    /// 没有调试配置时调试当前文件的 `program` 参数，没有时不能直接调试文件。
+    pub program: Option<String>,
 }
 
 impl Plugin {
@@ -284,12 +330,14 @@ impl Plugin {
             platforms,
             requires: Vec::new(),
             themes: Vec::new(),
+            localizations: Vec::new(),
             languages: Vec::new(),
             definitions: Vec::new(),
             grammar_fragments: Vec::new(),
             settings: Vec::new(),
             inputs: Vec::new(),
             language_servers: Vec::new(),
+            debuggers: Vec::new(),
             formatters: Vec::new(),
             fixers: Vec::new(),
             snippets: Vec::new(),
@@ -343,6 +391,12 @@ impl Plugin {
         }
         let path = |item: &Json, _: &mut Vec<Issue>| plugin_path(item);
         self.themes = items(contributes, "themes", report, path);
+        self.localizations = items(
+            contributes,
+            "localizations",
+            report,
+            PluginLocalization::parse,
+        );
         self.grammar_fragments = items(contributes, "grammarFragments", report, path);
         for entry in items(contributes, "languages", report, languages::parse) {
             match entry {
@@ -419,6 +473,12 @@ impl Plugin {
             report,
             tool(ToolKind::Server, keys::SERVER_FIELDS),
         );
+        let debuggers = items(
+            contributes,
+            "debuggers",
+            report,
+            tool(ToolKind::Server, keys::DEBUGGER_FIELDS),
+        );
         let formatters = items(
             contributes,
             "formatters",
@@ -465,6 +525,7 @@ impl Plugin {
             })
         });
         self.language_servers = language_servers;
+        self.debuggers = debuggers;
         self.formatters = formatters;
         self.fixers = fixers;
         self.snippets = snippets;
@@ -896,7 +957,7 @@ fn check_file_names(names: &[String]) -> Result<(), Issue> {
     Ok(())
 }
 
-/// 解析语言服务器、格式化或修复命令条目，`fields` 是条目可用的键。
+/// 解析语言服务器、调试适配器、格式化或修复命令条目，`fields` 是条目可用的键。
 fn tool(
     item: &Json,
     scope: &Scope<'_>,
@@ -938,6 +999,10 @@ fn tool(
     scope
         .permitted(&command, false, platforms)
         .map_err(|issue| issue.at("command"))?;
+    let is_debugger = fields.contains(&"type");
+    if is_debugger && !scope.permissions.contains(&Permission::Process) {
+        return Err(Issue::from(Reason::UncoveredDebugger).at("command"));
+    }
     let format_on_save = if fields.contains(&"formatOnSave") {
         optional_bool(item, "formatOnSave")?
     } else {
@@ -962,6 +1027,22 @@ fn tool(
     let when = When::parse_settings(item, notes)?;
     when.check_settings(scope.settings)
         .map_err(|issue| issue.at("when"))?;
+    let debugger = if is_debugger {
+        let arguments = match item.get("arguments") {
+            Some(Json::Object(arguments)) => arguments.clone(),
+            Some(_) => return Err(Issue::from(Reason::Type(Expected::Object)).at("arguments")),
+            None => BTreeMap::new(),
+        };
+        let program = optional_string(item, "program")?;
+        Some(Box::new(Debugger {
+            name: text_field(item, "type")?,
+            port: optional_bool(item, "port")?.unwrap_or(false),
+            arguments,
+            program: (!program.is_empty()).then_some(program),
+        }))
+    } else {
+        None
+    };
     Ok(Tool {
         env,
         language,
@@ -970,6 +1051,7 @@ fn tool(
         format_on_save,
         local_bin,
         when,
+        debugger,
     })
 }
 

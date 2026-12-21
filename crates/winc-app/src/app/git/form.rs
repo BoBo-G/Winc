@@ -24,7 +24,7 @@ use crate::app::animation::{CONFIRM_MOTION, Clock};
 use crate::app::editor::find::ref_name_field;
 use crate::app::{App, Focus, Hover, TextField, UserEvent};
 use crate::askpass::Prompt;
-use crate::layout::{DialogLayout, DialogPart};
+use winc_layout::{DialogLayout, DialogPart};
 
 /// 表单对话框是哪一种。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,14 +45,14 @@ pub(crate) enum FormKind {
     PluginGit(crate::app::plugins::PluginGitForm),
     /// 新建插件：标识、名称、位置，见 [`crate::app::plugins`]。
     NewPlugin,
+    /// 新建标签：名称、说明（可不填）；`at` 是标签指向的提交（完整的提交号）。
+    Tag { at: String },
     /// 添加远程仓库，或修改 `editing` 的地址。
     Remote { editing: Option<String> },
     /// 在 Git 日志中转到一个提交：输入提交号、分支名或标签名。
     GoToRevision,
     /// 把 Git 日志中的提交 `commit` 与输入的提交号、分支名或标签名比较。
     CompareRevision { commit: String },
-    /// 按路径筛选 Git 日志：输入相对仓库根目录的路径或通配。
-    LogPath,
     /// 手动添加仓库：输入仓库中一个目录的路径，绝对路径或相对于打开的目录。
     AddRepository,
     /// 为指定的最近目录或项目设置别名。
@@ -65,6 +65,23 @@ pub(crate) enum FormKind {
     ForwardPort(winc_backend::Target),
     /// 推送或拉取：远程、分支、会送出或带来的提交；推送可一并推送标签，拉取可选变基。
     Transfer(Box<TransferForm>),
+}
+
+impl FormKind {
+    /// 表单操作是否作用于当前仓库（仓库切换后需关闭，避免误操作到新仓库）。
+    pub(in crate::app) fn is_git_repository_scoped(&self) -> bool {
+        matches!(
+            self,
+            Self::Worktree
+                | Self::Branch { .. }
+                | Self::Tag { .. }
+                | Self::Remote { .. }
+                | Self::GoToRevision
+                | Self::CompareRevision { .. }
+                | Self::Rebase(..)
+                | Self::Transfer(..)
+        )
+    }
 }
 
 /// 推送或拉取对话框的方向。
@@ -115,11 +132,11 @@ impl FormKind {
         match self {
             FormKind::Question(prompt, origin) => Some(QuestionView::of(prompt, origin.as_deref())),
             FormKind::Remote { editing } => Some(QuestionView::remote(editing.as_deref())),
+            FormKind::Tag { at } => Some(QuestionView::new_tag(at)),
             FormKind::Connect => Some(QuestionView::connect()),
             FormKind::ForwardPort(target) => Some(QuestionView::forward_port(target.as_str())),
             FormKind::GoToRevision => Some(QuestionView::go_to_revision()),
             FormKind::CompareRevision { commit } => Some(QuestionView::compare_revision(commit)),
-            FormKind::LogPath => Some(QuestionView::log_path()),
             FormKind::AddRepository => Some(QuestionView::add_repository()),
             FormKind::RenameGroup(_) => Some(QuestionView::rename_group()),
             FormKind::Worktree
@@ -167,7 +184,7 @@ pub(crate) struct FormDialog {
     ///
     /// 操作完成后才关闭对话框；失败时保留对话框，并将原因写入 `error`。
     pub running: Option<u64>,
-    /// 上一次创建失败的原因，显示在按钮左侧；修改名称时清空。
+    /// 上一次提交失败的原因，修改表单内容时清空。
     pub error: Option<String>,
     /// 主按钮按字定宽时这一帧的目标宽度（逻辑像素，见 [`App::track_confirm_width`]）；按钮
     /// 固定宽度、或还没有绘制过时为 `None`。
@@ -207,6 +224,39 @@ impl App {
     /// 提交开始（这时「基于」不能改）。
     pub(in crate::app) fn open_branch_dialog(&mut self, from: Option<String>, at: Option<String>) {
         self.open_form_dialog(FormKind::Branch { at }, from);
+    }
+
+    /// 打开新建标签对话框：在提交 `at` 上建标签（来自日志中提交的右键菜单），填名称和可不填的
+    /// 说明。
+    pub(in crate::app) fn open_tag_dialog(&mut self, at: String) {
+        if self.overlays.form_dialog.is_some() {
+            return;
+        }
+        self.show_form_dialog(FormKind::Tag { at }, ref_name_field(), DialogPart::Branch);
+        if let Some(dialog) = &mut self.overlays.form_dialog {
+            dialog.second = TextField::default();
+        }
+    }
+
+    /// 按名称 `name` 说明新建标签对话框能不能创建：名称不能含空白或以 `-` 开头，也不能已经有了。
+    fn tag_plan(&self, name: &str) -> FormPlan {
+        let name = name.trim();
+        let problem = if invalid_revision(name) {
+            Some(t!("git-tag-new-invalid"))
+        } else if self.git.tags.iter().any(|tag| tag == name) {
+            Some(t!("git-tag-new-exists"))
+        } else {
+            None
+        };
+        FormPlan {
+            enabled: !name.is_empty() && problem.is_none(),
+            problem: problem.map(str::to_owned),
+            problem_in: None,
+            confirm: t!("git-form-create"),
+            base: String::new(),
+            base_enabled: false,
+            dir: None,
+        }
     }
 
     /// 打开推送对话框，列出 `preview` 中会送出的提交。
@@ -433,7 +483,7 @@ impl App {
     pub(crate) fn dialog_layout(&self) -> DialogLayout {
         let window = self.layout.window;
         let dialog = self.overlays.form_dialog.as_ref();
-        match dialog.map(|d| &d.kind) {
+        let mut layout = match dialog.map(|d| &d.kind) {
             Some(FormKind::Clone(_) | FormKind::NewPlugin) => {
                 DialogLayout::clone_form(window, dialog.map_or(0.0, confirm_shown))
             }
@@ -474,13 +524,21 @@ impl App {
                     Direction::Push(_) => &[DialogPart::Copy, DialogPart::Track],
                     Direction::Pull => &[DialogPart::Copy],
                 };
-                DialogLayout::push(window, form.rows, options)
+                let mut layout = DialogLayout::push(window, form.rows, options);
+                if form.direction == Direction::Pull {
+                    layout.place_choose(layout.branch);
+                }
+                layout
             }
             _ if self.config.git_worktree_copy.is_empty() => {
                 DialogLayout::compute(window, true, &[DialogPart::NewWindow])
             }
             _ => DialogLayout::compute(window, true, &[DialogPart::Copy, DialogPart::NewWindow]),
+        };
+        if dialog.is_some_and(|d| d.error.is_some()) {
+            layout.show_error(window);
         }
+        layout
     }
 
     /// 若当前新建分支对话框的「基于」是远程分支，返回该远程分支名（例如 `origin/main`）。
@@ -518,6 +576,7 @@ impl App {
             FormKind::Remote { editing } => {
                 self.remote_plan(editing.as_deref(), dialog.name.text(), dialog.second.text())
             }
+            FormKind::Tag { .. } => self.tag_plan(dialog.name.text()),
             FormKind::Connect => self.connect_plan(dialog),
             FormKind::ForwardPort(_) => self.forward_port_plan(dialog),
             FormKind::Transfer(form) => self.transfer_plan(dialog, form),
@@ -556,18 +615,6 @@ impl App {
                 base_enabled: false,
                 dir: None,
             },
-            FormKind::LogPath => {
-                let path = dialog.name.text().trim();
-                FormPlan {
-                    problem: None,
-                    problem_in: None,
-                    confirm: t!("git-log-path-button"),
-                    enabled: !path.is_empty(),
-                    base: String::new(),
-                    base_enabled: false,
-                    dir: None,
-                }
-            }
             FormKind::Question(prompt, _) => FormPlan {
                 problem: None,
                 problem_in: None,
@@ -824,16 +871,6 @@ impl App {
             }
             return;
         }
-        if matches!(dialog.kind, FormKind::LogPath) {
-            // 写成相对仓库根目录的样子：开头的 `./`、`/` 和末尾的 `/` 去掉。
-            let text = dialog.name.text().trim();
-            let path = text.trim_start_matches("./").trim_matches('/').to_owned();
-            self.close_form_dialog();
-            if !path.is_empty() {
-                self.toggle_log_path(path);
-            }
-            return;
-        }
         // 须在发起操作前记录编号：没有窗口时（测试中）后台操作会同步完成。
         let next = self.git.branch.started + 1;
         let kind = dialog.kind.clone();
@@ -861,7 +898,6 @@ impl App {
             | FormKind::GoToRevision
             | FormKind::CompareRevision { .. }
             | FormKind::RenameGroup(_)
-            | FormKind::LogPath
             | FormKind::AddRepository => {}
             FormKind::Clone(_) => self.submit_clone(),
             FormKind::Transfer(form) => {
@@ -886,6 +922,11 @@ impl App {
             }
             FormKind::Rebase(_) => self.submit_rebase(),
             FormKind::Remote { editing } => self.submit_remote(editing),
+            FormKind::Tag { at } => {
+                let name = dialog.name.text().to_owned();
+                let message = dialog.second.text().to_owned();
+                self.git_new_tag(&name, &message, at);
+            }
         }
         // 已发起 git 操作时，待其完成后再关闭（[`App::form_operation_done`]），期间按钮显示
         // 「正在创建…」；未发起操作（上一个操作未完成、直接打开已有的工作树）时不等待。
@@ -899,7 +940,7 @@ impl App {
 
     /// 处理后台完成的编号为 `id` 的 git 操作；操作由对话框发起时返回 `true`。
     ///
-    /// 由对话框发起的操作成功时关闭对话框，失败时保留对话框并在按钮左侧显示原因，
+    /// 由对话框发起的操作成功时关闭对话框，失败时保留对话框并在表单下方显示原因，
     /// 不再另行通知。
     pub(in crate::app) fn form_operation_done(&mut self, id: u64, error: Option<&str>) -> bool {
         let Some(dialog) = self
@@ -970,6 +1011,9 @@ impl App {
             order.push(DialogPart::Change);
         }
         order.extend(layout.options.iter().map(|&(part, _)| part));
+        if layout.error.is_some() {
+            order.push(DialogPart::ErrorDetails);
+        }
         order.push(DialogPart::Cancel);
         if plan.enabled && dialog.running.is_none() {
             order.push(DialogPart::Confirm);
@@ -1132,7 +1176,28 @@ impl App {
                     self.open_branch_picker(crate::app::GitAnchor::FormBase);
                 }
             }
+            DialogPart::ErrorDetails => {
+                if let Some(error) = self
+                    .overlays
+                    .form_dialog
+                    .as_ref()
+                    .and_then(|d| d.error.clone())
+                {
+                    if connecting {
+                        self.show_connection_error(error);
+                    } else {
+                        self.show_error_details(
+                            t!("common-dialog-error-title"),
+                            &error,
+                            error.lines(),
+                        );
+                    }
+                }
+            }
             DialogPart::Change if connecting => self.pick(crate::app::Pick::KeyFile),
+            DialogPart::Change if matches!(shown, Some(FormKind::Transfer(_))) => {
+                self.open_branch_picker(crate::app::GitAnchor::FormBase);
+            }
             DialogPart::Change => self.pick(crate::app::Pick::WorktreeFolder),
             DialogPart::RebaseList => self.submit_form_dialog(),
             part @ (DialogPart::RebaseRow(_)
@@ -1148,6 +1213,7 @@ impl App {
                         _ => &mut dialog.checkout,
                     };
                     *option = !*option;
+                    dialog.error = None;
                 }
             }
         }
@@ -1175,8 +1241,11 @@ impl App {
 
     /// 设置表单起点或传输目标。新建分支和工作树时，`None` 表示当前提交。
     pub(in crate::app) fn choose_form_base(&mut self, base: Option<String>) {
-        if let Some(dialog) = &mut self.overlays.form_dialog {
+        if let Some(dialog) = &mut self.overlays.form_dialog
+            && dialog.base != base
+        {
             dialog.base = base;
+            dialog.error = None;
         }
         self.refresh_transfer_list();
         self.request_redraw();
@@ -1248,8 +1317,11 @@ impl App {
 
     /// 目录按钮选好了目录：工作树建在它下面，克隆到它下面，新建的插件目录也建在它下面。
     pub(in crate::app) fn worktree_folder_picked(&mut self, folder: PathBuf) {
-        if let Some(dialog) = &mut self.overlays.form_dialog {
+        if let Some(dialog) = &mut self.overlays.form_dialog
+            && dialog.folder.as_ref() != Some(&folder)
+        {
             dialog.folder = Some(folder);
+            dialog.error = None;
         }
         self.refresh_clone_check();
         self.request_redraw();

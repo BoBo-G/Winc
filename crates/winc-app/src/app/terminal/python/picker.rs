@@ -149,6 +149,7 @@ impl App {
         }
         let picker = &mut self.overlays.picker;
         picker.places = None;
+        picker.log_choices = None;
         picker.branch_rows = None;
         picker.location_rows = None;
         picker.folders = false;
@@ -157,6 +158,7 @@ impl App {
         picker.remote = None;
         picker.languages = false;
         picker.wsl_distros = false;
+        picker.tab_windows = None;
         picker.snippets = false;
         picker.notices = false;
         picker.python = Some(list);

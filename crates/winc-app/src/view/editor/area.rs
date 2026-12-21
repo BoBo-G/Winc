@@ -274,6 +274,7 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
             blame_hover,
             line_blame,
             problems: app.latex_problem_lines(id),
+            breakpoints: app.debug_enabled(),
             http_requests: app.http_request_lines(doc),
             http_mark: app.http_mark(id),
             lsp_action: app
@@ -287,6 +288,7 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
         screen.draw_open_hunk(frame);
         screen.draw_diagnostic_tints(frame);
         screen.draw_current_lines(frame);
+        screen.draw_stopped_line(frame);
         screen.draw_selections(frame);
         screen.draw_rulers(frame);
 
@@ -335,11 +337,14 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
 
         screen.draw_conflict_markers(frame, &conflicts, &mut merge_hits);
     }
-    app.hits.merge = merge_hits;
-    app.hits.lsp_diagnostics.extend(scratch.lsp_hits);
-    app.hits.inlays.extend(scratch.inlay_hits);
-    if scratch.lsp_actions.is_some() {
-        app.hits.lsp_actions = scratch.lsp_actions;
+    let partial = app.frame.incremental.partial;
+    if !partial {
+        app.hits.merge = merge_hits;
+        app.hits.lsp_diagnostics.extend(scratch.lsp_hits);
+        app.hits.inlays.extend(scratch.inlay_hits);
+        if scratch.lsp_actions.is_some() {
+            app.hits.lsp_actions = scratch.lsp_actions;
+        }
     }
 
     // 主光标的移动动画在行都画完之后绘制：滑动途中经过其他行时不会被后面绘制的行遮住。
@@ -353,17 +358,22 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
             CaretDraw::Static => app.caret_hidden(),
             // 光标这一帧不在屏幕上，视口正随跳转滚向它：保留动画状态，滚到目标时从原来的位置
             // 滑过去。用滚轮滚出视野的光标不保留，回来时直接出现。
-            CaretDraw::Offscreen if app.focus == Focus::Editor && app.caret_scrolls() => {}
+            CaretDraw::Offscreen
+                if partial || (app.focus == Focus::Editor && app.caret_scrolls()) => {}
             CaretDraw::Offscreen => app.caret_hidden(),
         }
     }
 
-    app.hits.folded = scratch.folded_hits;
-    app.hits.long_lines = scratch.long_hits;
-    app.hits.inline_blame = scratch.inline_blame_hit;
-    app.hits.http_runs = scratch.http_hits;
+    if !partial {
+        app.hits.folded = scratch.folded_hits;
+        app.hits.long_lines = scratch.long_hits;
+        app.hits.inline_blame = scratch.inline_blame_hit;
+        app.hits.http_runs = scratch.http_hits;
+    }
     draw_sticky(app, frame, index);
-    minimap::draw_minimap(app, frame, index);
+    if !partial || frame.damaged(layout.minimap) {
+        minimap::draw_minimap(app, frame, index);
+    }
     // 滚动条绘制在固定行的上层，使滚动条从上到下是完整的一条。
     draw_editor_scrollbar(app, frame, index);
 
@@ -453,6 +463,8 @@ struct Screen<'a> {
     line_blame: Option<(usize, String)>,
     /// LaTeX 编译出错的行（从 0 起，从小到大）。
     problems: Vec<usize>,
+    /// 显示断点：调试模块已启用。
+    breakpoints: bool,
     /// `.http` 文件中请求行的行号（从 0 起，从小到大）；不是 `.http` 文件时为 `None`。
     http_requests: Option<std::rc::Rc<[usize]>>,
     /// 正在发送或刚结束的请求：（请求行的行号，按钮的样子）。
@@ -512,7 +524,7 @@ struct Scratch {
     lsp_hits: Vec<crate::app::hits::DiagnosticHit>,
     /// 本帧绘制的内联提示各部分的命中范围。
     inlay_hits: Vec<crate::app::hits::InlayHit>,
-    /// 逐行复用：本行标为未使用的诊断覆盖的列（相对 `Row::chars`），升序且互不重叠。
+    /// 逐行复用：本行需淡化的列（相对 `Row::chars`），升序且互不重叠。
     faded: Vec<Range<usize>>,
     /// 逐行复用：本行彩虹括号的列（相对 `Row::chars`）与颜色，按列升序。
     bracket_colors: Vec<(usize, Color)>,
@@ -836,6 +848,22 @@ impl Screen<'_> {
         let y = self.part_y(line, part);
         let row = Rect::new(editor.x + 6.0, y, editor.w - 12.0, self.lh);
         frame.rect_clipped(row, RADIUS_ROW, self.app.palette.current_line, editor);
+    }
+
+    /// 程序停在本文件中时给停下的行铺底色。
+    fn draw_stopped_line(&self, frame: &mut Frame<'_>) {
+        let path = self.doc.path.as_deref();
+        let Some(line) = path.and_then(|path| self.app.debug_line(path)) else {
+            return;
+        };
+        if !self.shown(line) {
+            return;
+        }
+        let editor = self.editor;
+        let height = self.lh * self.doc.line_breaks(line).rows() as f32;
+        let row = Rect::new(editor.x + 6.0, self.row_y(line), editor.w - 12.0, height);
+        let color = self.app.palette.warning;
+        frame.rect_clipped(row, RADIUS_ROW, color.alpha(color.a * 0.2), editor);
     }
 
     /// 绘制主选区和其余选区。

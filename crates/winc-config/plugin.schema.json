@@ -261,6 +261,11 @@
           "type": "array",
           "items": { "$ref": "#/$defs/relativePath" }
         },
+        "localizations": {
+          "description": "Interface languages for Winc.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/localization" }
+        },
         "languages": {
           "description": "File types for existing languages, or new language definitions.",
           "type": "array",
@@ -286,6 +291,11 @@
           "description": "Language server commands.",
           "type": "array",
           "items": { "$ref": "#/$defs/languageServer" }
+        },
+        "debuggers": {
+          "description": "Debug adapters for the experimental debugger. A debug configuration selects one by its type.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/debugger" }
         },
         "formatters": {
           "description": "Formatter commands that read the document on standard input.",
@@ -327,6 +337,26 @@
           "type": "array",
           "maxItems": 16,
           "items": { "$ref": "#/$defs/dialog" }
+        }
+      }
+    },
+    "localization": {
+      "type": "object",
+      "required": ["id", "name", "path"],
+      "properties": {
+        "id": {
+          "description": "BCP 47 language tag, such as pt-BR. The built-in languages cannot be overridden.",
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "description": "Name of the language written in that language.",
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "description": "Fluent file (.ftl), or a folder that contains .ftl files, relative to the plugin folder.",
+          "$ref": "#/$defs/relativePath"
         }
       }
     },
@@ -516,6 +546,43 @@
         "when": { "$ref": "#/$defs/tool/properties/when" }
       }
     },
+    "debugger": {
+      "type": "object",
+      "required": ["type", "language", "command"],
+      "properties": {
+        "type": {
+          "description": "Value of type in a debug configuration.",
+          "type": "string",
+          "minLength": 1
+        },
+        "language": { "$ref": "#/$defs/identifier" },
+        "command": {
+          "description": "Command line that starts the debug adapter.",
+          "type": "string",
+          "minLength": 1
+        },
+        "args": { "$ref": "#/$defs/stringList" },
+        "env": {
+          "description": "Environment variables for the debug adapter. Names that start with WINC_ are reserved for Winc.",
+          "$ref": "#/$defs/envVariables"
+        },
+        "port": {
+          "description": "Connects to the port the adapter listens on. The adapter prints the port on standard output. By default messages go through standard input and output.",
+          "type": "boolean"
+        },
+        "arguments": {
+          "description": "Default launch arguments. A debug configuration overrides them by name.",
+          "type": "object"
+        },
+        "program": {
+          "description": "Launch argument program for debugging the current file without a configuration. It may contain ${file}, ${fileDirname} and ${workspaceFolder}.",
+          "type": "string"
+        },
+        "platforms": { "$ref": "#/$defs/platforms" },
+        "localBin": { "$ref": "#/$defs/tool/properties/localBin" },
+        "when": { "$ref": "#/$defs/tool/properties/when" }
+      }
+    },
     "tool": {
       "type": "object",
       "required": ["language", "command"],
@@ -615,7 +682,11 @@
     "keybinding": {
       "type": "object",
       "required": ["key"],
-      "oneOf": [{ "required": ["command"] }, { "required": ["snippet"] }],
+      "oneOf": [
+        { "required": ["command"], "properties": { "snippet": false, "steps": false } },
+        { "required": ["snippet"], "properties": { "command": false, "steps": false } },
+        { "required": ["steps"], "properties": { "command": false, "snippet": false } }
+      ],
       "properties": {
         "command": {
           "description": "Command to run: a plugin command id, a Winc command, snippet:<plugin>.<name> or dialog:<plugin>.<dialog>.",
@@ -625,6 +696,12 @@
         "snippet": {
           "description": "Snippet body to insert, as text or as lines.",
           "anyOf": [{ "type": "string" }, { "$ref": "#/$defs/stringList" }]
+        },
+        "steps": {
+          "description": "Editor commands and snippets to run in order in the active editable document.",
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/keybindingStep" }
         },
         "language": {
           "description": "Language identifiers where the shortcut works.",
@@ -646,6 +723,22 @@
           "description": "Condition under which the shortcut works.",
           "$ref": "#/$defs/when"
         }
+      }
+    },
+    "keybindingStep": {
+      "type": "object",
+      "additionalProperties": false,
+      "oneOf": [
+        { "required": ["command"], "properties": { "snippet": false } },
+        { "required": ["snippet"], "properties": { "command": false } }
+      ],
+      "properties": {
+        "command": {
+          "description": "A Winc editor command or snippet:<plugin>.<name>. Plugin commands and dialogs are not allowed.",
+          "type": "string",
+          "pattern": "^(?:[a-z][A-Za-z0-9_]*|snippet:[a-z0-9._-]*[a-z0-9_-]\\.[\\s\\S]+)$"
+        },
+        "snippet": { "$ref": "#/$defs/keybinding/properties/snippet" }
       }
     },
     "command": {
@@ -701,7 +794,7 @@
           "enum": ["none", "selection", "document"]
         },
         "output": {
-          "description": "Where standard output goes after success. Background commands only.",
+          "description": "Where standard output goes after success. Background commands only. Use replaceSelectionAndKeep to keep the replacement text selected.",
           "$ref": "#/$defs/commandOutput"
         },
         "save": {
@@ -947,6 +1040,7 @@
           "enum": [
             "notify",
             "replaceSelection",
+            "replaceSelectionAndKeep",
             "insert",
             "replaceDocument",
             "newDocument",
@@ -966,6 +1060,7 @@
               "enum": [
                 "notify",
                 "replaceSelection",
+                "replaceSelectionAndKeep",
                 "insert",
                 "replaceDocument",
                 "newDocument",
@@ -1167,8 +1262,8 @@
           "minLength": 1
         },
         "where": {
-          "description": "Bar that shows the button. The plugin toolbar is below the tab bar and appears when the active document has at least one visible toolbar button.",
-          "enum": ["tabBar", "statusBar", "toolbar"]
+          "description": "Bar that shows the button. The plugin toolbar is below the tab bar and appears when the active document has at least one visible toolbar button. The sidebar shows its buttons above the file tree, also when no document is open.",
+          "enum": ["tabBar", "statusBar", "toolbar", "sidebar"]
         },
         "title": {
           "description": "Button text and tooltip.",

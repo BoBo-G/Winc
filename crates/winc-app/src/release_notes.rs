@@ -59,8 +59,7 @@ pub enum Scope {
 /// 返回语言 `locale` 的更新日志的地址。
 pub(crate) fn url(locale: Locale) -> String {
     let file = match locale {
-        // 站点暂无繁体中文的更新日志，沿用简体中文的。
-        Locale::ZhCn | Locale::ZhHant => "zh-cn.md",
+        Locale::ZhCn => "zh-cn.md",
         Locale::EnUs => "en.md",
     };
     format!("{}/{file}", NOTES.trim_end_matches('/'))

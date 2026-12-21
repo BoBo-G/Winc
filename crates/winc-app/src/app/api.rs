@@ -1131,7 +1131,7 @@ impl App {
             return;
         };
         let scroll = self.api_scroll_value(id);
-        let Some(thumb) = crate::layout::scrollbar_thumb(track, scroll, content_h) else {
+        let Some(thumb) = winc_layout::scrollbar_thumb(track, scroll, content_h) else {
             return;
         };
         let grab = if y >= thumb.y && y <= thumb.bottom() {
@@ -1153,7 +1153,7 @@ impl App {
         if max_scroll <= 0.0 || track.h <= 0.0 {
             return;
         }
-        let thumb_h = crate::layout::scrollbar_thumb(track, 0.0, content_h)
+        let thumb_h = winc_layout::scrollbar_thumb(track, 0.0, content_h)
             .map_or(24.0, |t| t.h);
         let travel = (track.h - thumb_h).max(1.0);
         let frac = ((y - grab - track.y) / travel).clamp(0.0, 1.0);

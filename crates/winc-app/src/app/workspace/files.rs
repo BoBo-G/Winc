@@ -182,7 +182,7 @@ impl App {
 
     /// 从窗口外（命令行、文件管理器、程序坞、拖入、「打开」面板）或最近列表打开了文件
     /// `path`：立即记入最近打开的文件。目录不记，设置中停用了记录最近打开的文件时也不记。
-    pub(in crate::app) fn note_opened_file(&mut self, path: &Path) {
+    pub(crate) fn note_opened_file(&mut self, path: &Path) {
         if !self.records_recent_files() {
             return;
         }
@@ -394,6 +394,7 @@ impl App {
     /// `⌘P` 的文件表只更新 `from` 和 `to` 这两项；全局搜索结果重新搜索。
     pub(in crate::app) fn paths_moved(&mut self, from: &Path, to: &Path) {
         self.editor.moved(from, to);
+        self.debug_paths_moved(from, to);
         self.lsp_documents_changed();
         let relocate = |path: &mut PathBuf| {
             if let Ok(rest) = path.strip_prefix(from) {
@@ -1033,7 +1034,7 @@ impl App {
             if candidate && doc.deleted_on_disk() {
                 if self.deleted_told.insert(id) {
                     let name = doc.name().into_owned();
-                    let message = match crate::keymap::shortcut(crate::keymap::Action::Save) {
+                    let message = match winc_keymap::shortcut(winc_keymap::Action::Save) {
                         Some(key) => t!("workspace-deleted-on-disk-key", name = name, key = key),
                         None => t!("workspace-deleted-on-disk", name = name),
                     };
@@ -1215,6 +1216,7 @@ impl App {
                 }
             }
         }
+        let old_path = saved_as.then(|| doc.path.clone()).flatten();
         let result = if user_config {
             doc.save_private(to)
         } else {
@@ -1231,10 +1233,17 @@ impl App {
                     self.flash(t!("workspace-saved", name = name));
                 }
                 self.blame_saved(id);
+                self.git_document_saved(id);
                 self.latex_saved(id);
                 let lost_origin = saved_as && self.forget_saved_lsp_origin(id);
                 self.lsp_saved(id);
                 self.run_file_saved(id);
+                if let Some(old) = old_path.as_deref()
+                    && self.editor.document(id).and_then(|d| d.path.as_deref()) != Some(old)
+                {
+                    self.clear_session_breakpoints(old);
+                }
+                self.send_breakpoints(id);
                 self.exclude_file_saved(id);
                 if let Some(snapshot) = self.config_snapshot(id) {
                     self.config_checked(id, snapshot.check(), true)
@@ -1315,6 +1324,7 @@ impl App {
         // `.git` 在监视范围内时分支、储藏的变化已由监视报告，只补查一次工作区状态；否则（打开的
         // 是仓库中的子目录、工作树或子模块，或没有监视）连同分支、储藏一起重读。
         if self.git_watched() {
+            self.git.others_wanted = true;
             self.git_refresh_status();
         } else {
             self.git_refresh();

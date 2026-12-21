@@ -19,8 +19,8 @@ use crate::app::api::{
 use crate::app::{App, Focus, Hover};
 use crate::field::TextField;
 use crate::icons;
-use crate::layout::scrollbar_thumb;
-use crate::theme::{Palette, RADIUS_CARD, RADIUS_POPUP, RADIUS_ROW};
+use winc_layout::scrollbar_thumb;
+use winc_theme::{Palette, RADIUS_CARD, RADIUS_POPUP, RADIUS_ROW};
 use crate::view::controls::segment_track;
 use crate::view::fields::{
     AREA_LINE, AreaSyntax, draw_area_field_mono, draw_form_field, draw_json_highlighted_line,
@@ -298,7 +298,7 @@ fn draw_request_bar(app: &mut App, frame: &mut Frame<'_>, bar: Rect, ep: &Endpoi
     } else {
         send_base
     };
-    let send_ink = crate::theme::readable(p.text_on_accent, send_bg, 4.5);
+    let send_ink = winc_theme::readable(p.text_on_accent, send_bg, 4.5);
     frame.rect_clipped(send_rect, RADIUS_ROW, send_bg, bar);
     let icon_center = (send_rect.x + 16.0, send_rect.y + send_rect.h / 2.0);
     if busy {

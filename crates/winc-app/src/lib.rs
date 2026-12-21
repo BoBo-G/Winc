@@ -23,10 +23,8 @@ mod frame_log;
 mod gnome;
 mod icons;
 mod instance;
-mod keymap;
 #[cfg(target_os = "macos")]
 mod large_alloc;
-mod layout;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -38,7 +36,6 @@ mod release_notes;
 mod shell_command;
 mod shell_integration;
 mod system;
-mod theme;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod trash;
 #[cfg(not(target_os = "macos"))]
@@ -98,7 +95,10 @@ pub fn run() {
         }
     });
     #[cfg(windows)]
-    windows::attach_console();
+    {
+        windows::set_app_user_model_id();
+        windows::attach_console();
+    }
     // `--help` 和无法识别的选项不需要窗口，先处理参数。用法与错误信息写到终端，按终端的语言
     // 环境变量选择语言。
     winc_i18n::set_locale(winc_i18n::Locale::terminal());
@@ -142,6 +142,7 @@ pub fn run() {
 
     // 配置中某个服务器的一项写了无法识别的键时，按内置服务器的设置节提示应写入的位置。
     winc_config::set_settings_sections(winc_lsp::settings_section);
+    winc_layout::set_shell_types_available(shell_integration::types_available);
 
     // 首次读取使用系统语言，确定界面语言后按需重新生成提示。
     let system = winc_i18n::Locale::system();
@@ -154,16 +155,19 @@ pub fn run() {
     // 在初始化 NSApplication 之前把界面语言同步到 AppleLanguages，使系统面板、菜单与 Sparkle 一致；
     // 须在确定界面语言之前，跟随系统时系统语言不再含上次写入的值。
     #[cfg(target_os = "macos")]
-    macos::sync_apple_languages(config.language.unwrap_or_default());
-    let locale = config.language.unwrap_or_default().resolve();
+    macos::sync_apple_languages(&config.language.clone().unwrap_or_default());
+    let locale = config
+        .language
+        .as_ref()
+        .map_or_else(winc_i18n::Locale::system, winc_i18n::LocaleChoice::resolve);
     set_locale(locale);
     winc_core::movement::set_word_separators(config.word_separators.as_deref());
-    let shortcuts = keymap::install_from(&config);
+    let shortcuts = winc_keymap::install_from(&config);
     if let Some(path) = &config_path {
         if locale != system && !problems.is_empty() && !source.is_empty() {
             problems = Config::parse_at(path, &source, false).1;
         }
-        keymap::locate_shortcuts(path, &source, &mut problems, shortcuts);
+        winc_keymap::locate_shortcuts(path, &source, &mut problems, shortcuts);
     }
     drop(source);
     app::install_extension_languages(&config);
@@ -253,13 +257,19 @@ pub fn run() {
         app::terminal::output::prune_in_background(dir, keep);
     }
 
-    // 在打开文件、恢复现场和建立事件循环的同时读取主题目录。
+    // 在打开文件、恢复现场和建立事件循环的同时读取主题目录并预加载字体。
     let themes_dir = winc_config::themes_dir();
     let theme_loader = {
         let dir = themes_dir.clone();
         std::thread::Builder::new()
             .name("winc-themes-load".to_owned())
-            .spawn(move || theme::Themes::load(dir.as_deref()))
+            .spawn(move || winc_theme::Themes::load(dir.as_deref()))
+    };
+    let font_loader = {
+        let set = app::font_set(&config);
+        std::thread::Builder::new()
+            .name("winc-fonts-load".to_owned())
+            .spawn(move || cpui_render::FontPreload::new(&set))
     };
 
     let opened = open_targets(&mut editor, &args);
@@ -388,7 +398,7 @@ pub fn run() {
         Ok(worker) => worker
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-        Err(_) => theme::Themes::load(themes_dir.as_deref()),
+        Err(_) => winc_theme::Themes::load(themes_dir.as_deref()),
     };
     let themes = Arc::new(themes);
     for problem in &theme_problems {
@@ -406,8 +416,14 @@ pub fn run() {
     winc.watch_themes(themes_dir);
     let (key, proxy) = winc.reserve();
     // 字体在建窗口之前加载，界面状态一开始就按真实的字体度量排版。
-    let fonts = match app::new_font_system(&app::font_set(&config)) {
-        Ok(fonts) => fonts,
+    let preloaded = match font_loader {
+        Ok(worker) => worker
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        Err(_) => cpui_render::FontPreload::new(&app::font_set(&config)),
+    };
+    let fonts = match preloaded {
+        Ok(preload) => app::font_system_from_preload(preload),
         Err(e) => {
             eprintln!("winc: 无法初始化渲染：{e}");
             std::process::exit(1);
@@ -461,8 +477,12 @@ pub fn run() {
         if app.store.state_path.is_some() {
             app.note_version();
         }
-        // 从命令行打开的目录同样记入「最近打开」。
+        // 从命令行打开的目录和文件同样记入「最近打开」。
         app.remember_workspace();
+        // 启动后显示第一个文件，最后记入使它排在最前。
+        for file in opened.files.iter().rev() {
+            app.note_opened_file(file);
+        }
         // 远端的目录启动时没有连接，无法像本机目录那样直接打开，在后台连接：命令行上的
         // `ssh://` 参数，或者上次开着的远端目录。
         match cli::remote_open(&args.targets) {
@@ -484,12 +504,15 @@ pub fn run() {
     // 指定了 `--new-instance` 的进程不接收之后启动的 winc 交来的目录和文件，这些仍交给原来
     // 运行着的 winc。
     winc.listen_for_launches(!args.new_instance, app_lock);
-    if let Err(e) = event_loop.run_app(&mut winc) {
+    let run_error = event_loop.run_app(&mut winc).err();
+    let failed = run_error.is_some() || winc.fails_on_exit();
+    if let Some(e) = run_error {
         eprintln!("winc: {e}");
-        std::process::exit(1);
     }
-    if winc.fails_on_exit() {
-        std::process::exit(1);
+    // 提前释放应用状态，确保会话、备份、单实例锁和后台线程都在结束进程前完成收尾。
+    drop(winc);
+    if failed {
+        exit_after_cleanup(1);
     }
     // 更新程序启动新版本时不再重复启动。
     #[cfg(not(target_os = "macos"))]
@@ -499,6 +522,25 @@ pub fn run() {
     if !relaunched {
         relaunch::after_exit();
     }
+    #[cfg(windows)]
+    if winc_preview::pdf::windows_pdf_used() {
+        exit_after_cleanup(0);
+    }
+}
+
+/// 清理完成后以 `code` 结束进程。
+///
+/// Windows 上只要本次运行调用过 `Windows.Data.Pdf`，就以 `TerminateProcess` 结束，绕过部分
+/// 显卡驱动在 `ExitProcess` 卸载 DLL 时的访问冲突；其余情况走标准退出流程。
+fn exit_after_cleanup(code: u32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(windows)]
+    if winc_preview::pdf::windows_pdf_used() {
+        windows::terminate_process(code);
+    }
+    std::process::exit(i32::try_from(code).unwrap_or(1));
 }
 
 /// 按命令行参数打开目录和文件的结果。
@@ -510,6 +552,8 @@ pub(crate) struct Opened {
     pub jumps: Vec<(winc_editor::DocumentId, winc_editor::goto::TargetPos)>,
     /// 要打开的项目文件，在窗口建好后打开（见 [`App::open_folder_now`]）。
     pub project: Option<PathBuf>,
+    /// 从命令行打开的文件（见 [`App::note_opened_file`]）。
+    pub files: Vec<PathBuf>,
 }
 
 /// 按命令行参数打开目录和文件。
@@ -523,6 +567,7 @@ pub(crate) fn open_targets(editor: &mut Editor, args: &cli::Args) -> Opened {
     let mut jumps = Vec::new();
     let mut first_file = None;
     let mut project = None;
+    let mut files = Vec::new();
     let local = args.targets.iter();
     for target in local.filter(|t| !winc_backend::is_remote(&t.path)) {
         if args.add {
@@ -572,6 +617,11 @@ pub(crate) fn open_targets(editor: &mut Editor, args: &cli::Args) -> Opened {
             continue;
         }
         let index = editor.open_tab_or_new(&target.path);
+        if let Some(path) = editor.documents[index].path.clone()
+            && !files.contains(&path)
+        {
+            files.push(path);
+        }
         if winc_editor::opens_as_large(&target.path) {
             if let Some(pos) = target.pos {
                 jumps.push((editor.documents[index].id, pos));
@@ -598,6 +648,7 @@ pub(crate) fn open_targets(editor: &mut Editor, args: &cli::Args) -> Opened {
         problems,
         jumps,
         project,
+        files,
     }
 }
 
@@ -680,18 +731,39 @@ pub(crate) fn set_locale(locale: winc_i18n::Locale) -> bool {
     #[cfg(not(test))]
     winc_i18n::set_locale(locale);
     #[cfg(test)]
-    TEST_LOCALE.set(Some(locale));
+    {
+        winc_i18n::clear_external_locale();
+        TEST_LOCALE.set(Some(locale));
+    }
     cjk_language() != before
+}
+
+/// 启用插件提供的外部界面语言，返回汉字字形所用的语言（[`cjk_language`]）是否随之变化。
+pub(crate) fn set_external_locale(
+    tag: &str,
+    name: &str,
+    sources: &[(String, String)],
+) -> Result<bool, Vec<String>> {
+    let before = cjk_language();
+    winc_i18n::set_external_locale(tag, name, sources)?;
+    #[cfg(test)]
+    TEST_LOCALE.set(Some(
+        winc_i18n::Locale::matching(tag).unwrap_or(winc_i18n::Locale::FALLBACK),
+    ));
+    Ok(cjk_language() != before)
 }
 
 /// 返回汉字字形所用的语言，按界面语言决定。
 ///
-/// 界面为中文时字形与界面文字的文字系统一致（简体或繁体）；界面为英文时界面上没有汉字，文件中的
-/// 汉字按系统语言选择字形（繁体中文、日文、韩文的地区各用本地字形），返回 `None`。
+/// 界面为中文时字形与界面文字的文字系统一致（简体，或插件提供的繁体）；界面为英文时界面上没有
+/// 汉字，文件中的汉字按系统语言选择字形（繁体中文、日文、韩文的地区各用本地字形），返回 `None`。
 pub(crate) fn cjk_language() -> Option<&'static str> {
+    if winc_i18n::external_tag().is_some_and(|tag| winc_i18n::Locale::is_traditional_chinese(&tag))
+    {
+        return Some("zh-hant");
+    }
     match current_locale() {
         winc_i18n::Locale::ZhCn => Some("zh-cn"),
-        winc_i18n::Locale::ZhHant => Some("zh-hant"),
         winc_i18n::Locale::EnUs => None,
     }
 }

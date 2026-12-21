@@ -10,6 +10,8 @@ mod plugin_watch;
 mod quit;
 mod settings;
 pub use settings::{EditorRequest, LspSettingsAction};
+mod tab_windows;
+pub use tab_windows::MovingTab;
 mod theme_watch;
 
 use std::cell::{Cell, RefCell};
@@ -31,8 +33,8 @@ use crate::app::{App, UserEvent, font_set};
 use crate::bench::Bench;
 use crate::cli::Target;
 use crate::instance::{AppLock, Listener};
-use crate::theme::Themes;
 use quit::Quitting;
+use winc_theme::Themes;
 
 /// 窗口在本进程里的编号：建 [`App`] 时就定下（那时系统窗口还没建，没有 [`WindowId`]），
 /// 后台任务送回的事件靠它找回自己的窗口。
@@ -95,13 +97,13 @@ pub enum SettingsTarget {
     /// 打开设置（如已打开则切到前台）。
     Default,
     /// 打开并切到指定分类页。
-    Page(crate::layout::SettingsPage),
+    Page(winc_layout::SettingsPage),
     /// 打开并定位到指定设置项。
-    Setting(crate::layout::Setting),
+    Setting(winc_layout::Setting),
     /// 打开并切到指定插件详情页。
     Plugin(usize),
     /// 打开「快捷键」页并直接开始编辑指定命令的快捷键。
-    Shortcut(crate::keymap::RowId),
+    Shortcut(winc_keymap::RowId),
 }
 
 /// 窗口要本层代做的事：新建窗口、切换到其他窗口等窗口自身无法完成的操作，先记录下来，
@@ -124,6 +126,10 @@ pub enum Request {
     OpenOutside(PathBuf),
     /// 新建一个窗口，把窗口 `.0` 交出的文档 `.1` 放进去；不能新建窗口时交还窗口 `.0`。
     MoveToNewWindow(WindowKey, Handoff),
+    /// 在来源窗口列出可接收所选文档的其他编辑器窗口。
+    PickTabWindow(WindowKey, Vec<winc_editor::DocumentId>),
+    /// 将来源窗口中仍然打开的文档移入目标窗口。
+    MoveTabs(WindowKey, WindowKey, Vec<MovingTab>),
     /// 启动时为上次开着的目录新建窗口：用该目录记下的大小和位置，不相对当前窗口错开。
     RestoreWindow(PathBuf),
     /// 把窗口 `.0` 切到前台（它开着要打开的目录）；有激活令牌 `.1` 时凭它切换（Wayland）。
@@ -940,12 +946,10 @@ impl Winc {
                         self.open_targets(event_loop, &[Target::path(file)], (&[], &[]), None);
                     }
                     Request::MoveToNewWindow(from, documents) => {
-                        // 不能新建窗口（临时打开）时放回原来的窗口，文档不会丢。
-                        let key = self.new_window(event_loop, None, None, true);
-                        if let Some(app) = self.by_key(key.unwrap_or(from)) {
-                            app.adopt_documents(documents.take());
-                        }
+                        self.move_to_new_window(event_loop, from, documents);
                     }
+                    Request::PickTabWindow(from, ids) => self.pick_tab_window(from, ids),
+                    Request::MoveTabs(from, to, tabs) => self.move_tabs(from, to, tabs),
                     Request::RestoreWindow(folder) => {
                         self.new_window(event_loop, Some(folder), None, false);
                     }

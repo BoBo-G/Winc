@@ -20,6 +20,7 @@ mod manifest;
 mod navigation;
 mod policy;
 mod probe;
+pub(crate) mod problems;
 mod prompt;
 mod pull;
 mod rename;
@@ -211,6 +212,8 @@ struct Sent {
     revision: u64,
     /// 本会话最近一次采用的 `publishDiagnostics` 版本号，用于拒绝乱序到达的旧诊断。
     diagnostic_version: Option<i32>,
+    /// 本会话最近一次采用的未启用代码范围的版本号，独立于诊断版本。
+    inactive_version: Option<i32>,
     /// 最近发布的诊断中的错误和警告数。
     counts: (usize, usize),
     /// 最近拉取的诊断中的错误和警告数。
@@ -299,6 +302,8 @@ pub(crate) struct Manager {
     workspace_symbols: workspace_symbols::WorkspaceSymbols,
     /// 正在后台读取预览行的定义或引用列表。
     previews: Option<navigation::PlacePreviews>,
+    /// 问题面板。
+    pub(in crate::app) panel: problems::ProblemsPanel,
     /// 按插件清单检查的文档。
     manifests: manifest::Manifests,
     projects: configured::Projects,
@@ -327,6 +332,11 @@ impl Manager {
     /// 递增本窗口诊断版本号，通知文件树惰性缓存重建。
     pub(super) fn bump_diagnostics(&mut self) {
         self.diagnostics_revision = self.diagnostics_revision.wrapping_add(1).max(1);
+    }
+
+    /// 文档 `id` 是否是通过 LSP 导航跳转到项目外打开的标签。
+    pub(in crate::app) fn has_navigation_origin(&self, id: DocumentId) -> bool {
+        self.origins.contains_key(&id)
     }
 }
 
@@ -784,6 +794,7 @@ impl App {
                         synced: caps.sync.change != winc_lsp::SyncKind::None,
                         revision: doc.revision,
                         diagnostic_version: None,
+                        inactive_version: None,
                         counts: (0, 0),
                         pulled: (0, 0),
                     };
@@ -912,6 +923,19 @@ impl App {
                         }
                     }
                 }
+                Delivery::InactiveRegions(key, id, regions) => {
+                    if let Some(session) = self.lsp.sessions.get_mut(&key)
+                        && let Some(sent) = session.documents.get_mut(&id)
+                        && sent.uri == regions.uri
+                        && !sent.version_stale(regions.version)
+                        && !regressed(sent.inactive_version, regions.version)
+                        && let Some(doc) = self.editor.document_mut(id)
+                        && doc.set_inactive_regions(sent.server, sent.revision, regions.regions)
+                    {
+                        sent.inactive_version = regions.version.or(sent.inactive_version);
+                        redraw |= visible.contains(&id);
+                    }
+                }
                 Delivery::Response {
                     key,
                     wake,
@@ -1000,6 +1024,11 @@ impl App {
     }
 }
 
+/// 同一类通知的版本是否早于最近采用的版本。未带版本的通知不参与比较。
+fn regressed(last: Option<i32>, version: Option<i32>) -> bool {
+    matches!((last, version), (Some(last), Some(v)) if v < last)
+}
+
 /// 采用未早于已接受诊断版本的诊断，返回诊断已更新的已打开文档，以及诊断是否应进入问题缓存。
 ///
 /// 乱序到达的旧诊断版本，或文档在已发送版本之后已经修改的诊断整条忽略。部分接收 `didChange` 的
@@ -1014,10 +1043,7 @@ fn take_diagnostics(
     else {
         return (None, true);
     };
-    if matches!(
-        (sent.diagnostic_version, diagnostics.version),
-        (Some(last), Some(v)) if v < last
-    ) {
+    if regressed(sent.diagnostic_version, diagnostics.version) {
         return (None, false);
     }
     let Some(doc) = editor.document_mut(id) else {

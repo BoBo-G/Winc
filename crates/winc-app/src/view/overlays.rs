@@ -1,6 +1,6 @@
 //! 浮在编辑区上的条和卡片：查找条、跳转条、快速打开卡片和右上角的提示条。
 //!
-//! 各元素的几何由 `crate::layout` 计算；本模块按当前状态绘制，并把可点击的按钮记入
+//! 各元素的几何由 `winc_layout` 计算；本模块按当前状态绘制，并把可点击的按钮记入
 //! `App` 上对应的 `*_hits` 表，点击处理在 `app` 各模块中。
 
 use winc_core::Lines;
@@ -12,7 +12,7 @@ use crate::app::{
     ConflictAction, Focus, Notice, NoticeAction, NoticeHit, NoticeKind, PICKER_ICON_X, PICKER_ROW,
     PICKER_TEXT_X, PickerPart, Recent,
 };
-use crate::layout::PickerParts;
+use winc_layout::PickerParts;
 
 mod notice;
 
@@ -49,7 +49,7 @@ pub(super) fn draw_goto(app: &mut App, frame: &mut Frame<'_>) {
                     t!("hex-goto-total", size = size),
                 )
             }
-            crate::app::PromptKind::Stash | crate::app::PromptKind::StashFiles(_) => (
+            crate::app::PromptKind::Stash | crate::app::PromptKind::StashFiles { .. } => (
                 t!("workspace-stash-title"),
                 t!("workspace-stash-placeholder"),
                 t!("workspace-stash-hint").to_owned(),
@@ -68,14 +68,6 @@ pub(super) fn draw_goto(app: &mut App, frame: &mut Frame<'_>) {
                 t!("git-changelist-rename-title"),
                 t!("git-changelist-rename-placeholder"),
                 t!("git-changelist-rename-hint").to_owned(),
-            ),
-            crate::app::PromptKind::NewTag { at } => (
-                t!("workspace-tag-title"),
-                t!("workspace-tag-placeholder"),
-                t!(
-                    "workspace-tag-hint",
-                    commit = crate::app::git::log::short(at)
-                ),
             ),
             // Vim 模式的命令行与查找画在状态栏所在的一行，不经此处。
             crate::app::PromptKind::VimSearch { .. } | crate::app::PromptKind::VimCommand => {
@@ -182,7 +174,9 @@ fn draw_picker_card(app: &mut App, frame: &mut Frame<'_>) {
         } else if app_mut.overlays.picker.remote.is_some() {
             // 目录阶段在右端显示正在浏览的主机。
             app_mut.remote_picker_host().unwrap_or_default().to_owned()
-        } else if app_mut.overlays.picker.vim_list.is_some() {
+        } else if app_mut.overlays.picker.vim_list.is_some()
+            || app_mut.overlays.picker.tab_windows.is_some()
+        {
             String::new()
         } else if app_mut.overlays.picker.snippets {
             let count = app_mut.overlays.picker.hits.len();
@@ -244,17 +238,23 @@ fn draw_picker_card(app: &mut App, frame: &mut Frame<'_>) {
         t!("workspace-picker-languages-placeholder")
     } else if app.overlays.picker.wsl_distros {
         t!("workspace-picker-wsl-placeholder")
+    } else if app.overlays.picker.tab_windows.is_some() {
+        t!("cmd-move-to-other-window")
     } else if app.overlays.picker.python.is_some() {
         t!("terminal-python-placeholder")
     } else if app.overlays.picker.notices {
         t!("workspace-picker-notices-placeholder")
     } else if app.overlays.picker.remote.is_some() {
-        match app.remote_picker_host() {
-            Some(_) => t!("workspace-picker-remote-folders-placeholder"),
-            None if app.remote_picker_for_terminal() => {
-                t!("workspace-picker-remote-terminal-placeholder")
+        if app.remote_picker_containers() {
+            t!("workspace-picker-remote-containers-placeholder")
+        } else {
+            match app.remote_picker_host() {
+                Some(_) => t!("workspace-picker-remote-folders-placeholder"),
+                None if app.remote_picker_for_terminal() => {
+                    t!("workspace-picker-remote-terminal-placeholder")
+                }
+                None => t!("workspace-picker-remote-hosts-placeholder"),
             }
-            None => t!("workspace-picker-remote-hosts-placeholder"),
         }
     } else if let Some(list) = &app.overlays.picker.vim_list {
         match list.kind {
@@ -298,8 +298,8 @@ fn draw_picker_card(app: &mut App, frame: &mut Frame<'_>) {
         app.hits.picker_parts = draw_remote_rows(app, frame, &parts);
         return;
     }
-    if app.overlays.picker.vim_list.is_some() {
-        draw_vim_rows(app, frame, &parts);
+    if app.overlays.picker.vim_list.is_some() || app.overlays.picker.tab_windows.is_some() {
+        draw_name_rows(app, frame, &parts);
         return;
     }
     if app.overlays.picker.languages {
@@ -550,18 +550,18 @@ fn draw_remote_rows(
     hits
 }
 
-/// 绘制 Vim 模式的寄存器、标记或文档的列表：名字，其后是淡色的内容预览。
-fn draw_vim_rows(app: &App, frame: &mut Frame<'_>, parts: &PickerParts) {
+/// 绘制窗口名称或 Vim 列表，后者在名称后显示淡色的内容预览。
+fn draw_name_rows(app: &App, frame: &mut Frame<'_>, parts: &PickerParts) {
     let p = &*app.palette;
     let list = parts.list;
-    let Some(rows) = app
-        .overlays
-        .picker
-        .vim_list
-        .as_ref()
-        .map(|shown| &shown.rows)
-    else {
-        return;
+    let picker = &app.overlays.picker;
+    let item = |index: usize| {
+        if let Some(windows) = &picker.tab_windows {
+            let (_, label) = windows.rows.get(index)?;
+            return Some((label.as_str(), ""));
+        }
+        let row = picker.vim_list.as_ref()?.rows.get(index)?;
+        Some((row.label.as_str(), row.text.as_str()))
     };
     if app.overlays.picker.hits.is_empty() {
         let row = Rect::new(list.x, list.y, list.w, list.h.min(PICKER_ROW));
@@ -579,24 +579,16 @@ fn draw_vim_rows(app: &App, frame: &mut Frame<'_>, parts: &PickerParts) {
     }
     let scroll = drawn_scroll(app.overlays.picker.scroll);
     for i in parts.visible(scroll, app.overlays.picker.hits.len()) {
-        let Some(item) = rows.get(app.overlays.picker.hits[i]) else {
+        let Some((label, detail)) = item(picker.hits[i]) else {
             continue;
         };
         let row = parts.row(i, scroll);
         let clip = row.intersect(list);
         draw_pick_row(app, frame, row, i, clip);
-        let x = ui_text(
-            frame,
-            app,
-            row.x + PICKER_TEXT_X,
-            row,
-            &item.label,
-            p.text,
-            clip,
-        );
+        let x = ui_text(frame, app, row.x + PICKER_TEXT_X, row, label, p.text, clip);
         let room = (row.right() - 14.0 - x - 12.0).max(0.0);
-        if room > 20.0 {
-            let text = ellipsize(frame, &item.text, app.fonts.ui_small, room);
+        if room > 20.0 && !detail.is_empty() {
+            let text = ellipsize(frame, detail, app.fonts.ui_small, room);
             ui_text_small(frame, app, x + 12.0, row, &text, p.text_dim, clip);
         }
     }
@@ -689,7 +681,7 @@ fn draw_palette_rows(
             ui_text_small(frame, app, right, row, &label, p.text_dim, clip);
             right -= 16.0;
         }
-        if let Some(shortcut) = action.and_then(keymap::shortcut) {
+        if let Some(shortcut) = action.and_then(winc_keymap::shortcut) {
             right -= frame.measure(Font::ui(app.fonts.ui_small), &shortcut);
             ui_text_small(frame, app, right, row, &shortcut, p.text_dim, clip);
             right -= 16.0;

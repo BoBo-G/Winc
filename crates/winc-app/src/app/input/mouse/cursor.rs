@@ -3,7 +3,7 @@
 use super::target::Target;
 use super::*;
 use crate::app::workspace::search_dialog::DialogPart;
-use crate::layout::PanelButton;
+use winc_layout::PanelButton;
 
 impl App {
     /// 根据鼠标位置和拖动状态更新鼠标指针的样式；鼠标在其他窗格上时按那个窗格判断。
@@ -216,6 +216,17 @@ impl App {
                 CursorIcon::RowResize
             } else {
                 CursorIcon::ColResize
+            }
+        } else if matches!(self.pointer.drag, Drag::DebugSplitter(_))
+            || matches!(
+                self.pointer.hover,
+                Hover::Debug(crate::app::debug::DebugHit::Splitter(_))
+            )
+        {
+            if self.debug_parts().wide {
+                CursorIcon::ColResize
+            } else {
+                CursorIcon::RowResize
             }
         } else if matches!(self.pointer.drag, Drag::GitPanelDivider { .. } | Drag::ApiSplit)
             || self.pointer.hover == Hover::GitPanel(crate::app::git::panel::PanelHit::Divider)
