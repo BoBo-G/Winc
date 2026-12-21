@@ -1,0 +1,389 @@
+name: Sync Upstream & Build Fork
+
+# 定时拉取官方 DEEIX-AI/Winc (dev) 更新并自动合并到 feat/api-debug，
+# 合并成功或手工推送新代码时自动编译打包 macOS 安装包，签名 Sparkle appcast，
+# 发布到个人仓库的 GitHub Releases 供客户端应用内自动更新。
+#
+# 仓库配置说明：
+# - 默认分支需设为 feat/api-debug（GitHub Actions 定时任务仅运行默认分支上的工作流）
+# - Secret `WINC_UPDATE_PRIVATE_KEY`：Sparkle Ed25519 私钥（32 字节 Base64），用于签名更新包和 appcast
+# - Secret `SYNC_PAT`（可选但推荐）：带 Contents + Workflows 写权限的 PAT，用于在上游改动 .github/workflows 时推送合并提交
+# - Variable `RELEASE_REPO`（可选）：默认为当前仓库；若源码库保持 Private，可填一个公开的 Release 仓库（如 BoBo-G/Winc-releases）
+# - Variable `EXTRA_UPDATE_CHANNELS`（可选）：额外更新镜像通道，格式如 `mirror=https://...`
+
+on:
+  schedule:
+    # 每天北京时间 04:00（UTC 20:00）检查一次上游更新
+    - cron: "0 20 * * *"
+  push:
+    branches:
+      - feat/api-debug
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
+    inputs:
+      sync_upstream:
+        description: "打包前先拉取并合并上游 DEEIX-AI/Winc (dev)"
+        type: boolean
+        default: true
+      force_build:
+        description: "即使上游无新提交也强制重新打包发布"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-and-build
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync upstream (DEEIX-AI/Winc)
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.sync.outputs.should_build }}
+      head_sha: ${{ steps.sync.outputs.head_sha }}
+      upstream_sha: ${{ steps.sync.outputs.upstream_sha }}
+      upstream_updated: ${{ steps.sync.outputs.upstream_updated }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'push' && github.sha || 'feat/api-debug' }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Sync & merge upstream/dev
+        id: sync
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          SYNC_UPSTREAM: ${{ inputs.sync_upstream }}
+          FORCE_BUILD: ${{ inputs.force_build }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "alark"
+          git config user.email "11764285+BoBo-G@users.noreply.github.com"
+
+          git remote add upstream https://github.com/DEEIX-AI/Winc.git 2>/dev/null || \
+            git remote set-url upstream https://github.com/DEEIX-AI/Winc.git
+          git fetch --no-tags upstream dev
+          UPSTREAM_SHA="$(git rev-parse --short upstream/dev)"
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+
+          # 手动向 feat/api-debug 推送代码：直接打包当前提交，不做额外合并
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            echo "upstream_updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 手动触发但关闭了同步上游
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$SYNC_UPSTREAM" != "true" ]]; then
+            echo "should_build=${FORCE_BUILD}" >> "$GITHUB_OUTPUT"
+            echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            echo "upstream_updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # 先尝试用 GITHUB_TOKEN 同步 dev 基线分支（用 GITHUB_TOKEN 推送不会触发官方 ci.yml 浪费额度）
+          GH_AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          if ! git -c "http.https://github.com/.extraheader=" -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${GH_AUTH_B64}" push origin "upstream/dev:refs/heads/dev"; then
+            echo "::notice::Skipped updating origin/dev (likely upstream modified .github/workflows); feat/api-debug will still merge upstream/dev directly."
+          fi
+
+          # 检查 upstream/dev 是否已经全部合入 feat/api-debug
+          if git merge-base --is-ancestor upstream/dev HEAD; then
+            echo "Already up to date with upstream/dev (${UPSTREAM_SHA})."
+            echo "upstream_updated=false" >> "$GITHUB_OUTPUT"
+            echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            if [[ "$EVENT_NAME" == "workflow_dispatch" && "$FORCE_BUILD" == "true" ]]; then
+              echo "should_build=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+
+          # 尝试自动合并 upstream/dev，提交消息带 [skip ci] 防止触发重复的 on:push 构建
+          if git merge --no-edit -m "chore: merge upstream/dev (${UPSTREAM_SHA}) [skip ci]" upstream/dev; then
+            if ! git push origin HEAD:refs/heads/feat/api-debug; then
+              echo "::error::Merged upstream/dev (${UPSTREAM_SHA}) cleanly, but git push failed. If upstream modified .github/workflows/*, add a Fine-Grained PAT with Contents+Workflows write permissions as repo secret SYNC_PAT."
+              exit 1
+            fi
+            NEW_SHA="$(git rev-parse HEAD)"
+            echo "Merged upstream/dev (${UPSTREAM_SHA}) -> ${NEW_SHA}."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "head_sha=${NEW_SHA}" >> "$GITHUB_OUTPUT"
+            echo "upstream_updated=true" >> "$GITHUB_OUTPUT"
+          else
+            CONFLICTS="$(git diff --name-only --diff-filter=U || true)"
+            git merge --abort || true
+            echo "::error::Merge conflict with upstream/dev (${UPSTREAM_SHA}). Conflicting files:"
+            echo "$CONFLICTS"
+
+            TITLE="上游同步冲突：DEEIX-AI/Winc@dev (${UPSTREAM_SHA})"
+            EXISTING="$(gh issue list --state open --search "\"${UPSTREAM_SHA}\" in:title" --json number --jq '.[0].number // empty' || true)"
+            if [[ -z "$EXISTING" ]]; then
+              BODY=$(cat <<EOF
+          自动同步上游 \`DEEIX-AI/Winc\`（\`dev\` @ \`${UPSTREAM_SHA}\`）到 \`feat/api-debug\` 时发生合并冲突，已自动中止合并并保持分支干净。
+
+          ### 冲突文件
+          \`\`\`
+          ${CONFLICTS}
+          \`\`\`
+
+          ### 本地解决步骤
+          \`\`\`bash
+          cd /Users/s/Documents/Code/Tools/apps/Winc
+          git fetch upstream
+          git checkout dev && git merge --ff-only upstream/dev && git push origin dev
+          git checkout feat/api-debug && git merge upstream/dev
+          # 解决冲突后：
+          git commit && git push
+          \`\`\`
+          推送后会自动触发新版编译打包与发布。
+          EOF
+              )
+              gh issue create --title "$TITLE" --body "$BODY" || true
+            fi
+            exit 1
+          fi
+
+  build-macos-arm64:
+    name: Build & Publish macOS (arm64)
+    needs: sync
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: always
+      TARGET: aarch64-apple-darwin
+      ARCH: arm64
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sync.outputs.head_sha }}
+          fetch-depth: 50
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26.12.1"
+          package-manager-cache: false
+
+      - name: Read Rust toolchain version
+        id: toolchain
+        run: |
+          version="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          [[ -n "$version" ]] || { echo "::error::rust-toolchain.toml names no channel"; exit 1; }
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+        id: rust
+        with:
+          toolchain: ${{ steps.toolchain.outputs.version }}
+          targets: ${{ env.TARGET }}
+
+      - name: Use pinned Rust toolchain
+        env:
+          TOOLCHAIN: ${{ steps.rust.outputs.name }}
+        run: echo "RUSTUP_TOOLCHAIN=${TOOLCHAIN}" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fork-release-macos-arm64
+          save-if: true
+
+      - name: Configure fork version & auto-update channel
+        env:
+          WINC_UPDATE_PRIVATE_KEY: ${{ secrets.WINC_UPDATE_PRIVATE_KEY }}
+          RELEASE_REPO: ${{ vars.RELEASE_REPO || github.repository }}
+          EXTRA_UPDATE_CHANNELS: ${{ vars.EXTRA_UPDATE_CHANNELS }}
+        run: |
+          set -euo pipefail
+
+          BASE_VERSION="$(node release/common/version.mjs)"
+          if [[ "$BASE_VERSION" == *-* ]]; then
+            FORK_VERSION="${BASE_VERSION}.alark.${GITHUB_RUN_NUMBER}"
+          else
+            FORK_VERSION="${BASE_VERSION}-alark.${GITHUB_RUN_NUMBER}"
+          fi
+          RELEASE_TAG="v${FORK_VERSION}"
+          DMG_NAME="Winc-${FORK_VERSION}-macos-${ARCH}.dmg"
+          UPDATE_BASE="https://github.com/${RELEASE_REPO}/releases/latest/download"
+          DOWNLOAD_URL="https://github.com/${RELEASE_REPO}/releases/download/${RELEASE_TAG}/${DMG_NAME}"
+
+          # 仅在构建工作区临时覆写 VERSION，不提交到 Git，确保未来同步上游 VERSION 零冲突
+          printf '%s\n' "$FORK_VERSION" > VERSION
+
+          {
+            echo "RELEASE_REPO=${RELEASE_REPO}"
+            echo "BASE_VERSION=${BASE_VERSION}"
+            echo "FORK_VERSION=${FORK_VERSION}"
+            echo "RELEASE_TAG=${RELEASE_TAG}"
+            echo "DMG_NAME=${DMG_NAME}"
+            echo "UPDATE_BASE=${UPDATE_BASE}"
+            echo "DOWNLOAD_URL=${DOWNLOAD_URL}"
+            echo "WINC_UPDATE_NOTES_URL=${UPDATE_BASE}/"
+            echo "WINC_DOWNLOADS_URL=https://github.com/${RELEASE_REPO}/releases"
+            echo "WINC_RELEASES_PAGE=https://github.com/${RELEASE_REPO}/releases"
+          } >> "$GITHUB_ENV"
+
+          if [[ -n "${WINC_UPDATE_PRIVATE_KEY:-}" ]]; then
+            PUB_KEY="$(node release/fork/sign-fork-update.mjs public-key)"
+            CHANNELS="github=${UPDATE_BASE}"
+            if [[ -n "${EXTRA_UPDATE_CHANNELS:-}" ]]; then
+              CHANNELS="${CHANNELS} ${EXTRA_UPDATE_CHANNELS}"
+            fi
+            {
+              echo "WINC_UPDATE_PUBLIC_KEY=${PUB_KEY}"
+              echo "WINC_UPDATE_CHANNELS=${CHANNELS}"
+              echo "UPDATES_ENABLED=true"
+            } >> "$GITHUB_ENV"
+            echo "Auto-update enabled -> ${CHANNELS}"
+          else
+            echo "UPDATES_ENABLED=false" >> "$GITHUB_ENV"
+            echo "::warning::Secret WINC_UPDATE_PRIVATE_KEY is not set; building DMG without in-app auto-update."
+          fi
+
+      - name: Compile release binaries
+        run: |
+          cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
+
+      - name: Bundle macOS .app & .dmg
+        run: |
+          set -euo pipefail
+          cargo xtask app --target "$TARGET" --no-build
+
+          BUNDLE="target/${TARGET}/release/bundle"
+          APP="${BUNDLE}/winc.app"
+          DMG="${BUNDLE}/dmg/${DMG_NAME}"
+          mkdir -p "${BUNDLE}/dmg"
+
+          # 校验 Info.plist 版本与更新通道配置
+          PLIST="${APP}/Contents/Info.plist"
+          actual_ver="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
+          [[ "$actual_ver" == "$FORK_VERSION" ]] || { echo "::error::CFBundleVersion mismatch: $actual_ver != $FORK_VERSION"; exit 1; }
+          if [[ "$UPDATES_ENABLED" == "true" ]]; then
+            feed_url="$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$PLIST")"
+            echo "Embedded SUFeedURL: ${feed_url}"
+            [[ "$feed_url" == "${UPDATE_BASE}/appcast-macos-${ARCH}.xml" ]] || { echo "::error::Unexpected SUFeedURL: $feed_url"; exit 1; }
+          fi
+
+          cargo xtask dmg --app "$APP" --output "$DMG"
+          echo "DMG_PATH=${DMG}" >> "$GITHUB_ENV"
+
+      - name: Verify mounted .app inside DMG
+        run: |
+          set -euo pipefail
+          MOUNT="$(mktemp -d)"
+          trap 'hdiutil detach -quiet "$MOUNT" || hdiutil detach -force -quiet "$MOUNT" || true; rmdir "$MOUNT" 2>/dev/null || true' EXIT
+          hdiutil attach -nobrowse -noautoopen -readonly -quiet -mountpoint "$MOUNT" "$DMG_PATH"
+          codesign --verify --deep --strict --verbose=2 "$MOUNT/winc.app"
+
+      - name: Stage release assets & sign Sparkle appcast
+        env:
+          WINC_UPDATE_PRIVATE_KEY: ${{ secrets.WINC_UPDATE_PRIVATE_KEY }}
+          UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/release-assets"
+          mkdir -p "$OUT"
+          cp "$DMG_PATH" "${OUT}/${DMG_NAME}"
+
+          if [[ "$UPDATES_ENABLED" == "true" ]]; then
+            APPCAST="${OUT}/appcast-macos-${ARCH}.xml"
+            node release/fork/sign-fork-update.mjs appcast \
+              --dmg "${OUT}/${DMG_NAME}" \
+              --version "$FORK_VERSION" \
+              --arch "$ARCH" \
+              --download-url "$DOWNLOAD_URL" \
+              --out "$APPCAST"
+
+            # 使用 Sparkle 官方 sign_update 工具交叉验签 DMG 与 appcast
+            KEY_FILE="${RUNNER_TEMP}/sparkle-update-key"
+            trap 'rm -f "$KEY_FILE"' EXIT
+            printf '%s' "$WINC_UPDATE_PRIVATE_KEY" > "$KEY_FILE"
+            chmod 600 "$KEY_FILE"
+            SPARKLE_BIN="$(cargo xtask sparkle)"
+            SIG="$(sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p' "$APPCAST" | head -1)"
+            "$SPARKLE_BIN/sign_update" --ed-key-file "$KEY_FILE" --verify "${OUT}/${DMG_NAME}" "$SIG"
+            "$SPARKLE_BIN/sign_update" --ed-key-file "$KEY_FILE" --verify "$APPCAST"
+            echo "Sparkle cross-verification passed for both DMG and appcast."
+          fi
+
+          # 拉取历史更新日志（尽力而为）并生成本次中英文更新说明
+          PREV_ZH="${RUNNER_TEMP}/prev-zh-cn.md"
+          PREV_EN="${RUNNER_TEMP}/prev-en.md"
+          curl -fsSL --max-time 15 "${UPDATE_BASE}/zh-cn.md" -o "$PREV_ZH" 2>/dev/null || rm -f "$PREV_ZH"
+          curl -fsSL --max-time 15 "${UPDATE_BASE}/en.md" -o "$PREV_EN" 2>/dev/null || rm -f "$PREV_EN"
+
+          COMMITS_FILE="${RUNNER_TEMP}/recent-commits.txt"
+          git log -n 10 --no-merges --pretty=format:'%h %s' > "$COMMITS_FILE"
+          BUILD_DATE="$(TZ=Asia/Shanghai date +%Y-%m-%d)"
+
+          node release/fork/sign-fork-update.mjs notes \
+            --version "$FORK_VERSION" \
+            --date "$BUILD_DATE" \
+            --upstream-sha "$UPSTREAM_SHA" \
+            --log-file "$COMMITS_FILE" \
+            --prev-zh "$PREV_ZH" \
+            --prev-en "$PREV_EN" \
+            --out-dir "$OUT"
+
+          (cd "$OUT" && shasum -a 256 "$DMG_NAME" > SHA256SUMS.txt)
+          ls -lh "$OUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PAT || secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+          UPSTREAM_SHA: ${{ needs.sync.outputs.upstream_sha }}
+          UPSTREAM_UPDATED: ${{ needs.sync.outputs.upstream_updated }}
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/release-assets"
+          NOTES_BODY="${RUNNER_TEMP}/release-body.md"
+
+          cat > "$NOTES_BODY" <<EOF
+          ## Winc Fork ${FORK_VERSION}
+
+          - **上游基线**：\`DEEIX-AI/Winc\` \`dev\` @ \`${UPSTREAM_SHA}\`（本次上游同步更新：\`${UPSTREAM_UPDATED}\`）
+          - **应用内自动更新**：\`${UPDATES_ENABLED}\`（更新源：\`${UPDATE_BASE}\`）
+          - **macOS 首次打开提示**：此构建使用 ad-hoc 签名，首次拖入 \`/Applications\` 后如遇系统拦截，在终端执行一次：
+            \`\`\`bash
+            xattr -cr /Applications/winc.app
+            \`\`\`
+
+          ### 近期提交
+          $(sed 's/^/- /' "${RUNNER_TEMP}/recent-commits.txt")
+          EOF
+
+          # 必须以 latest 正式发布（不能标记 prerelease），这样 /releases/latest/download/appcast-macos-arm64.xml 才能被 Sparkle 访问到
+          TARGET_ARGS=()
+          if [[ "$RELEASE_REPO" == "${{ github.repository }}" ]]; then
+            TARGET_ARGS=(--target "${{ needs.sync.outputs.head_sha }}")
+          fi
+          gh release create "$RELEASE_TAG" \
+            --repo "$RELEASE_REPO" \
+            "${TARGET_ARGS[@]}" \
+            --title "Winc ${FORK_VERSION}" \
+            --notes-file "$NOTES_BODY" \
+            --latest \
+            "${OUT}"/*
+
+          {
+            echo "### 发布成功：${RELEASE_TAG}"
+            echo "- Release 地址：https://github.com/${RELEASE_REPO}/releases/tag/${RELEASE_TAG}"
+            echo "- 安装包：\`${DMG_NAME}\`"
+            echo "- 自动更新通道：\`${UPDATES_ENABLED}\`（\`${UPDATE_BASE}/appcast-macos-${ARCH}.xml\`）"
+          } >> "$GITHUB_STEP_SUMMARY"

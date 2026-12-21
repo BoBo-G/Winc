@@ -10,8 +10,32 @@ use winc_i18n::Locale;
 #[cfg(test)]
 mod tests;
 
+/// 编译期环境变量非空时返回其值，否则返回默认值 `default`。
+const fn env_or(env: Option<&'static str>, default: &'static str) -> &'static str {
+    match env {
+        Some(value) if !value.is_empty() => value,
+        _ => default,
+    }
+}
+
 /// 更新日志所在的地址，其后接语言对应的文件名。
-const NOTES: &str = "https://winc.si/releases/notes/";
+const NOTES: &str = env_or(
+    option_env!("WINC_UPDATE_NOTES_URL"),
+    "https://github.com/BoBo-G/Winc/releases/latest/download/",
+);
+
+/// 下载页地址：不由应用自己更新的安装从这里取得新版本。
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+const DOWNLOADS_URL: &str = env_or(
+    option_env!("WINC_DOWNLOADS_URL"),
+    "https://github.com/BoBo-G/Winc/releases",
+);
+
+/// 在浏览器中查看完整更新日志的页面地址。
+const RELEASES_PAGE: &str = env_or(
+    option_env!("WINC_RELEASES_PAGE"),
+    "https://github.com/BoBo-G/Winc/releases",
+);
 
 /// 请求更新日志的等待上限（秒），与请求 appcast 的上限相同：两者是同一站点上大小相近的文件。
 const TIMEOUT: u64 = 15;
@@ -39,24 +63,18 @@ pub(crate) fn url(locale: Locale) -> String {
         Locale::ZhCn | Locale::ZhHant => "zh-cn.md",
         Locale::EnUs => "en.md",
     };
-    format!("{NOTES}{file}")
+    format!("{}/{file}", NOTES.trim_end_matches('/'))
 }
 
 /// 返回语言 `locale` 的下载页地址：不由应用自己更新的安装从这里取得新版本。
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-pub(crate) fn downloads(locale: Locale) -> &'static str {
-    match locale {
-        Locale::ZhCn | Locale::ZhHant => "https://winc.si/zh-cn/downloads",
-        Locale::EnUs => "https://winc.si/downloads",
-    }
+pub(crate) fn downloads(_locale: Locale) -> &'static str {
+    DOWNLOADS_URL
 }
 
 /// 返回语言 `locale` 的、在浏览器中查看完整更新日志的页面地址。
-pub(crate) fn page(locale: Locale) -> &'static str {
-    match locale {
-        Locale::ZhCn | Locale::ZhHant => "https://winc.si/zh-cn/downloads#changelog",
-        Locale::EnUs => "https://winc.si/downloads#changelog",
-    }
+pub(crate) fn page(_locale: Locale) -> &'static str {
+    RELEASES_PAGE
 }
 
 /// 取回语言 `locale` 的更新日志，返回其中 `scope` 范围内各版的 Markdown；`missing` 见
