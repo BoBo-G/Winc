@@ -263,6 +263,8 @@ jobs:
       - name: Bundle macOS .app & .dmg
         run: |
           set -euo pipefail
+          # 清理可能被 rust-cache 残损缓存的 Sparkle.framework，确保每次使用 SHA-256 校验过的完整框架
+          rm -rf target/sparkle
           cargo xtask app --target "$TARGET" --no-build
 
           BUNDLE="target/${TARGET}/release/bundle"
@@ -312,7 +314,7 @@ jobs:
 
             # 使用 Sparkle 官方 sign_update 工具交叉验签 DMG 与 appcast
             KEY_FILE="${RUNNER_TEMP}/sparkle-update-key"
-            trap 'rm -f "$KEY_FILE"' EXIT
+            trap 'rm -f "$KEY_FILE"; rm -rf target/sparkle "target/${TARGET}/release/bundle"' EXIT
             printf '%s' "$WINC_UPDATE_PRIVATE_KEY" > "$KEY_FILE"
             chmod 600 "$KEY_FILE"
             SPARKLE_BIN="$(cargo xtask sparkle)"
@@ -320,6 +322,8 @@ jobs:
             "$SPARKLE_BIN/sign_update" --ed-key-file "$KEY_FILE" --verify "${OUT}/${DMG_NAME}" "$SIG"
             "$SPARKLE_BIN/sign_update" --ed-key-file "$KEY_FILE" --verify "$APPCAST"
             echo "Sparkle cross-verification passed for both DMG and appcast."
+          else
+            rm -rf target/sparkle "target/${TARGET}/release/bundle"
           fi
 
           # 拉取历史更新日志（尽力而为）并生成本次中英文更新说明
