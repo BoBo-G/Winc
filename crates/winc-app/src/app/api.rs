@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use cpui_render::Rect;
 use winc_api::{
     ApiDocument, BodyFormat, CaptureRule, DetectionLevel, Endpoint, EnvStore, HttpRequestBlock,
-    ImportOptions, ImportResult, LiveResponse, ParamLocation, ParamRow, ParamTable,
-    ParamTableKind, RequiredFlag, ResponseSyncReport, TextEdit, apply_edits, compare_response,
-    detect_api_document, detect_body_format, extract_captures, extract_path_params,
-    format_form_pairs, format_multipart_pairs, import_bru_file, import_bruno_dir, import_openapi,
+    ImportOptions, ImportResult, LiveResponse, ParamLocation, ParamRow, ParamTable, ParamTableKind,
+    RequiredFlag, ResponseSyncReport, TextEdit, apply_edits, compare_response, detect_api_document,
+    detect_body_format, extract_captures, extract_path_params, format_form_pairs,
+    format_multipart_pairs, import_bru_file, import_bruno_dir, import_openapi,
     import_opencollection_yaml, list_env_profiles, parse_document, parse_form_pairs,
     parse_http_request_block, parse_multipart_pairs, patch_http_request, patch_request_params,
     patch_request_sync_both, patch_response_sync, resolve_endpoint_request, set_body_format,
@@ -30,9 +30,8 @@ use crate::app::workspace::files::Pick;
 use crate::field::TextField;
 
 /// 供方法下拉框与按钮循环使用的 HTTP 方法列表。
-pub(crate) const API_METHODS: &[&str] = &[
-    "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS",
-];
+pub(crate) const API_METHODS: &[&str] =
+    &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
 /// 请求区子标签页。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -342,10 +341,17 @@ impl App {
         }
         let doc_id = doc.id;
         let revision = doc.revision;
-        let doc_dir = doc.path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+        let doc_dir = doc
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
 
         if self.api.profiles_dir != doc_dir {
-            self.api.profiles = doc_dir.as_deref().map(list_env_profiles).unwrap_or_default();
+            self.api.profiles = doc_dir
+                .as_deref()
+                .map(list_env_profiles)
+                .unwrap_or_default();
             self.api.profiles_dir = doc_dir;
         }
 
@@ -507,9 +513,7 @@ impl App {
             if let Some(resp) = live_opt
                 && resp.is_binary()
             {
-                let mime = resp
-                    .content_type()
-                    .unwrap_or("application/octet-stream");
+                let mime = resp.content_type().unwrap_or("application/octet-stream");
                 let summary = format!("二进制响应 · {mime} · {}", resp.formatted_size());
                 self.api.resp_body_use_field = false;
                 if !self.api.resp_body_field.text().is_empty() {
@@ -596,10 +600,9 @@ impl App {
         {
             return level;
         }
-        let level = doc
-            .text()
-            .rope()
-            .map_or(DetectionLevel::None, |r| detect_api_document(&r.to_string()));
+        let level = doc.text().rope().map_or(DetectionLevel::None, |r| {
+            detect_api_document(&r.to_string())
+        });
         self.api
             .detection_cache
             .set(Some((doc.id, doc.revision, level)));
@@ -1153,8 +1156,7 @@ impl App {
         if max_scroll <= 0.0 || track.h <= 0.0 {
             return;
         }
-        let thumb_h = winc_layout::scrollbar_thumb(track, 0.0, content_h)
-            .map_or(24.0, |t| t.h);
+        let thumb_h = winc_layout::scrollbar_thumb(track, 0.0, content_h).map_or(24.0, |t| t.h);
         let travel = (track.h - thumb_h).max(1.0);
         let frac = ((y - grab - track.y) / travel).clamp(0.0, 1.0);
         self.set_api_scroll_value(id, frac * max_scroll);
@@ -1352,9 +1354,7 @@ impl App {
                             .as_ref()
                             .map_or_else(String::new, |(k, _)| k.clone())
                     } else {
-                        pairs
-                            .get(row)
-                            .map_or_else(String::new, |(k, _)| k.clone())
+                        pairs.get(row).map_or_else(String::new, |(k, _)| k.clone())
                     };
                     self.api.cell_field.set_text(&text);
                 }
@@ -1366,9 +1366,7 @@ impl App {
                             .as_ref()
                             .map_or_else(String::new, |(_, v)| v.clone())
                     } else {
-                        pairs
-                            .get(row)
-                            .map_or_else(String::new, |(_, v)| v.clone())
+                        pairs.get(row).map_or_else(String::new, |(_, v)| v.clone())
                     };
                     self.api.cell_field.set_text(&text);
                 }
@@ -1694,12 +1692,13 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
-        let resolved =
-            winc_api::env::resolve_http_block(&block, &path_params, default_auth, &env);
+        let resolved = winc_api::env::resolve_http_block(&block, &path_params, default_auth, &env);
         if let Some(missing) = resolved.unresolved_vars.first() {
             self.notify(
                 NoticeKind::Error,
-                format!("存在未定义变量 `{{{{{missing}}}}}`，请在 Frontmatter 或同目录 `.env` 中配置"),
+                format!(
+                    "存在未定义变量 `{{{{{missing}}}}}`，请在 Frontmatter 或同目录 `.env` 中配置"
+                ),
             );
             return;
         }
@@ -1882,7 +1881,8 @@ impl App {
                 }
 
                 if ctx.open_split_tab {
-                    self.show_response(title, &response);
+                    let text = crate::app::editor::http::response_text(&response);
+                    self.show_response(title, &response, &text);
                 }
                 self.flash(format!(
                     "{} · {} ms · {size_label}{sync_note}{capture_note}",
@@ -1918,7 +1918,12 @@ impl App {
         let Some(ep) = self.api_selected_endpoint().cloned() else {
             return;
         };
-        let Some(live) = self.api.live_responses.get(&(doc_id, ep.id.clone())).cloned() else {
+        let Some(live) = self
+            .api
+            .live_responses
+            .get(&(doc_id, ep.id.clone()))
+            .cloned()
+        else {
             self.flash("请先发送一次请求获取实测响应");
             return;
         };
@@ -1976,8 +1981,7 @@ impl App {
                 return;
             }
             let raw = live.body_text();
-            winc_api::json::JsonValue::parse_lenient(&raw)
-                .map_or(raw, |j| j.to_pretty_string())
+            winc_api::json::JsonValue::parse_lenient(&raw).map_or(raw, |j| j.to_pretty_string())
         } else if let Some(ex) = self
             .api_selected_endpoint()
             .and_then(|e| e.response_example.as_ref())
@@ -2027,7 +2031,10 @@ impl App {
         let options = ImportOptions::default();
         let imported: Result<(ImportResult, PathBuf), String> = if winc_backend::fs::is_dir(path) {
             if winc_backend::is_remote(path) {
-                self.notify(NoticeKind::Warning, "目录导入暂仅支持本机磁盘上的 Bruno 集合");
+                self.notify(
+                    NoticeKind::Warning,
+                    "目录导入暂仅支持本机磁盘上的 Bruno 集合",
+                );
                 return;
             }
             import_bruno_dir(path, &options)
@@ -2061,10 +2068,7 @@ impl App {
                 import_openapi(&content, &options).map_err(|e| e.to_string())
             };
             res.map(|r| {
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("api");
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("api");
                 let parent = path.parent().unwrap_or_else(|| Path::new("."));
                 (r, parent.join(format!("{stem}.api.md")))
             })
@@ -2141,11 +2145,7 @@ impl App {
     }
 
     fn active_doc_string(&self) -> Option<String> {
-        self.editor
-            .active()?
-            .text()
-            .rope()
-            .map(ToString::to_string)
+        self.editor.active()?.text().rope().map(ToString::to_string)
     }
 
     /// 直接用刚写回的文档字符串刷新解析缓存，避免再拷贝一遍 `Rope` 或重复扫描磁盘。

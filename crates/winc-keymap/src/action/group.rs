@@ -347,6 +347,8 @@ impl Action {
             | NextTerminal
             | PreviousTerminal
             | SplitTerminal
+            | SplitTerminalRight
+            | SplitTerminalDown
             | MoveTerminalToGroup
             | MoveTerminalToOtherDock
             | MoveTerminalToEditor
@@ -450,6 +452,8 @@ impl Action {
             | Action::NextTerminal
             | Action::PreviousTerminal
             | Action::SplitTerminal
+            | Action::SplitTerminalRight
+            | Action::SplitTerminalDown
             | Action::MoveTerminalToGroup
             | Action::MoveTerminalToOtherDock
             | Action::MoveTerminalToEditor

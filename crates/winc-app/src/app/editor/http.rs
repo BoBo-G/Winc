@@ -6,11 +6,13 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::io::{self, Write};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use winc_editor::Document;
+use winc_editor::format::json::{JsonFormatOptions, JsonStreamFormatter};
 use winc_editor::http::{self, Request, Response, SendError};
 use winc_editor::panes::{Axis, PaneId};
 use winc_editor::shell::Cancel;
@@ -52,8 +54,8 @@ struct Running {
     title: String,
     /// 取消入口。
     cancel: Cancel,
-    /// 后台线程送回结果的通道。
-    receive: mpsc::Receiver<Result<Response, SendError>>,
+    /// 后台线程送回结果的通道，成功时为响应和响应标签页的内容。
+    receive: mpsc::Receiver<Result<(Response, String), SendError>>,
     /// 若来自 Markdown API 调试模块，携带捕获规则与结果路由信息。
     api: Option<crate::app::api::ApiHttpContext>,
 }
@@ -107,7 +109,21 @@ impl App {
 
     /// 请求按钮是否在动画中：发送中且开着动画效果时转动，结束后淡回常态。
     pub(in crate::app) fn http_animating(&self) -> bool {
-        self.http.running.is_some() && self.animations_on() || self.http.finished.is_some()
+        // 发送期间可以切换或关闭标签。只有仍在某个窗格中显示的请求文件需要逐帧重绘。
+        let shown = |id| {
+            self.editor.active().is_some_and(|doc| doc.id == id)
+                || self
+                    .editor
+                    .panes
+                    .others
+                    .iter()
+                    .any(|pane| pane.active == Some(id))
+        };
+        self.http
+            .running
+            .as_ref()
+            .is_some_and(|r| shown(r.doc) && self.animations_on())
+            || self.http.finished.as_ref().is_some_and(|f| shown(f.doc))
     }
 
     /// 当前标签页是否为 `.http` 请求文件。
@@ -178,7 +194,10 @@ impl App {
         let proxy = self.link.proxy.clone();
         let stop = cancel.clone();
         std::thread::spawn(move || {
-            let result = http::send(&request, crate::web::curl(), &stop);
+            let result = http::send(&request, crate::web::curl(), &stop).map(|response| {
+                let text = response_text(&response);
+                (response, text)
+            });
             if send.send(result).is_ok()
                 && let Some(proxy) = proxy
             {
@@ -218,7 +237,8 @@ impl App {
         let proxy = self.link.proxy.clone();
         let stop = cancel.clone();
         std::thread::spawn(move || {
-            let result = http::send(&request, crate::web::curl(), &stop);
+            let result = http::send(&request, crate::web::curl(), &stop)
+                .map(|response| (response, String::new()));
             if send.send(result).is_ok()
                 && let Some(proxy) = proxy
             {
@@ -263,7 +283,7 @@ impl App {
             return;
         };
         let ok = match &result {
-            Ok(response) => response.status < 400,
+            Ok((response, _)) => response.status < 400,
             Err(SendError::Cancelled) => {
                 self.request_redraw();
                 return;
@@ -278,11 +298,16 @@ impl App {
             clock,
         });
         if let Some(api_ctx) = running.api {
-            self.on_api_http_done(doc, &running.title, api_ctx, result);
+            self.on_api_http_done(
+                doc,
+                &running.title,
+                api_ctx,
+                result.map(|(response, _)| response),
+            );
             return;
         }
         match result {
-            Ok(response) => self.show_response(&running.title, &response),
+            Ok((response, text)) => self.show_response(&running.title, &response, &text),
             Err(SendError::Cancelled) => {}
             Err(e) => {
                 let error = send_error(&e);
@@ -323,26 +348,25 @@ impl App {
         }
     }
 
-    /// 在标题为 `title` 的只读标签页中显示响应 `response`，并在状态栏提示状态和用时。
+    /// 在标题为 `title` 的只读标签页中显示响应 `response` 的内容 `text`，并在状态栏提示状态和用时。
     ///
     /// 开启了 `editor.httpResponseBeside` 时，响应放在请求文件旁边的窗格里（没有分屏时向右拆分，
     /// 再发送时更新那个窗格里的标签），焦点留在请求文件上。
-    pub(in crate::app) fn show_response(&mut self, title: &str, response: &Response) {
-        let text = response_text(response);
+    pub(in crate::app) fn show_response(&mut self, title: &str, response: &Response, text: &str) {
         let beside = self.config.http_split_response == Some(true);
         let origin = self.editor.panes.focused;
         let request = self.editor.active().map(|doc| doc.id);
         let language = winc_syntax::detect("response.http");
         // 上一次的响应已在旁边的窗格里：只更新它的内容，不把它换到这个窗格里来。
         let beside_already = beside && self.output_beside(title, origin).is_some();
-        if beside_already && self.editor.refresh_output(title, None, &text) {
+        if beside_already && self.editor.refresh_output(title, None, text) {
             let tab = (self.editor.documents.iter_mut())
                 .find(|d| !d.terminal && d.path.is_none() && d.title.as_deref() == Some(title));
             if let Some(doc) = tab {
                 doc.choose_language(language);
             }
         } else {
-            let index = self.editor.show_output(title, &text);
+            let index = self.editor.show_output(title, text);
             if let Some(doc) = self.editor.documents.get_mut(index) {
                 doc.choose_language(language);
             }
@@ -378,8 +402,9 @@ fn undefined_variable(request: &Request) -> Option<String> {
     })
 }
 
-/// 响应标签页的内容：状态行、响应头、空行和正文；正文不是 UTF-8 时只注明长度。
-fn response_text(response: &Response) -> String {
+/// 响应标签页的内容：状态行、响应头、空行和正文。完整的 JSON 正文按两空格缩进排版，
+/// 正文不是 UTF-8 时只注明长度。
+pub(in crate::app) fn response_text(response: &Response) -> String {
     let mut out = response.status_line.clone();
     for (name, value) in &response.headers {
         out.push('\n');
@@ -391,7 +416,15 @@ fn response_text(response: &Response) -> String {
     let size = response.body.len();
     let shown = &response.body[..size.min(SHOWN_BODY)];
     match std::str::from_utf8(shown) {
-        Ok(body) => out.push_str(body),
+        Ok(body) => {
+            if size <= SHOWN_BODY
+                && let Some(formatted) = pretty_json(body)
+            {
+                out.push_str(&formatted);
+            } else {
+                out.push_str(body);
+            }
+        }
         // 截断处可能落在多字节字符中间：只在截断时去掉末尾不完整的字符。
         Err(e) if size > SHOWN_BODY && e.error_len().is_none() => {
             out.push_str(&String::from_utf8_lossy(&shown[..e.valid_up_to()]));
@@ -407,6 +440,50 @@ fn response_text(response: &Response) -> String {
         ));
     }
     out
+}
+
+/// 把完整的 JSON 对象或数组正文排版为两空格缩进。不是 JSON 或超过显示上限时返回 `None`。
+fn pretty_json(body: &str) -> Option<String> {
+    let trimmed = body.trim_start_matches('\u{feff}').trim_start();
+    if !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+        return None;
+    }
+    let mut formatter = JsonStreamFormatter::new(
+        LimitedOutput {
+            bytes: Vec::new(),
+            limit: SHOWN_BODY,
+        },
+        JsonFormatOptions {
+            indent: "  ",
+            newline: "\n",
+            compact: false,
+        },
+    );
+    formatter.push(body.as_bytes()).ok()?;
+    let (output, _) = formatter.finish().ok()?;
+    String::from_utf8(output.bytes).ok()
+}
+
+/// 限制写入长度的缓冲区：排版后的正文超过响应标签页的显示上限时拒绝继续写入。
+struct LimitedOutput {
+    /// 已写入的字节。
+    bytes: Vec<u8>,
+    /// 最多写入的字节数。
+    limit: usize,
+}
+
+impl Write for LimitedOutput {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.bytes.len() + buf.len() > self.limit {
+            return Err(io::Error::other("formatted JSON exceeds display limit"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// 发送失败的原因（给用户看的）。
@@ -425,4 +502,58 @@ pub(crate) fn send_error(error: &SendError) -> String {
             crate::web::Failure::from_curl(*code, stderr, proxied).message()
         }
     }
+}
+
+#[test]
+fn http_response_json_body_is_pretty_printed() {
+    let response = Response {
+        status_line: "HTTP/1.1 200 OK".into(),
+        status: 200,
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: br#"{"name":"winc","tags":["http",true]}"#.to_vec(),
+        elapsed: Duration::ZERO,
+    };
+    assert_eq!(
+        response_text(&response),
+        concat!(
+            "HTTP/1.1 200 OK\n",
+            "Content-Type: application/json\n",
+            "\n",
+            "{\n",
+            "  \"name\": \"winc\",\n",
+            "  \"tags\": [\n",
+            "    \"http\",\n",
+            "    true\n",
+            "  ]\n",
+            "}\n",
+        )
+    );
+}
+
+#[test]
+fn http_animation_follows_the_request_across_panes() {
+    let mut editor = winc_editor::Editor::default();
+    editor.new_untitled();
+    let doc = editor.active().unwrap().id;
+    let original = editor.panes.focused;
+    editor.split(Axis::Row).unwrap();
+    editor.new_untitled();
+    let mut app = App::for_test(editor, winc_config::Config::default());
+    let (_send, receive) = mpsc::channel();
+    app.http.running = Some(Running {
+        doc,
+        line: 0,
+        title: String::new(),
+        cancel: Cancel::default(),
+        receive,
+        api: None,
+    });
+
+    assert!(app.http_animating());
+    assert!(app.editor.focus_pane(original));
+    app.editor.new_untitled();
+    assert!(!app.http_animating());
+    assert!(app.http_busy());
+    app.editor.close(app.editor.active.unwrap());
+    assert!(app.http_animating());
 }
