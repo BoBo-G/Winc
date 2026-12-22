@@ -224,12 +224,13 @@ impl App {
         self.config.close_tab_on_double_click == Some(true)
     }
 
-    /// 返回前台窗格中预览标签的序号；未启用预览标签、预览标签不在前台窗格、已固定、已关闭或已修改时
+    /// 返回前台窗格中预览标签的序号。没有预览标签，或者它不在前台窗格、已固定、已关闭或已修改时
     /// 为 `None`。
     ///
-    /// 修改过（有可撤销或重做的修改）的预览标签成为普通标签，撤销修改后仍是普通标签。
+    /// 未启用预览标签时，提交视图仍在预览标签中打开未跟踪的文件。修改过（有可撤销或重做的修改）
+    /// 的预览标签成为普通标签，撤销修改后仍是普通标签。
     pub(crate) fn preview_index(&self) -> Option<usize> {
-        let id = self.tabs.preview.filter(|_| self.preview_on_click())?;
+        let id = self.tabs.preview?;
         let index = self.tab_index(id)?;
         let doc = &self.editor.documents[index];
         (!doc.is_pinned() && !doc.history.has_changes()).then_some(index)
@@ -1234,8 +1235,12 @@ impl App {
         // 远端主机上的文档总是由后台线程写出：界面线程不发出远端的请求。必须等写完的保存在此
         // 等待后台完成。
         let remote = doc.path.as_deref().is_some_and(winc_backend::is_remote);
-        // 远端的改名、移动或删除尚未完成：文档的路径可能即将改变，后台保存推迟到它完成之后。
-        if remote && background && to.is_none() && self.file_work_pending() {
+        // 影响这个文档的改名、移动或删除尚未完成：文档的路径可能即将改变，文件可能正被删除，后台
+        // 保存推迟到它完成之后。
+        let affected = (self.editor.document(id))
+            .and_then(|doc| doc.path.as_deref())
+            .is_some_and(|path| self.file_work_affects(path));
+        if background && to.is_none() && affected {
             if !self
                 .disk
                 .file_work
