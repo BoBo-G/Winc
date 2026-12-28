@@ -76,8 +76,19 @@ jobs:
           UPSTREAM_SHA="$(git rev-parse --short upstream/dev)"
           echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
 
-          # 手动向 feat/api-debug 推送代码：直接打包当前提交，不做额外合并
+          close_conflict_issues() {
+            local nums
+            nums="$(gh issue list --state open --limit 50 --json number,title --jq '.[] | select(.title | startswith("上游同步冲突：")) | .number' || true)"
+            for num in $nums; do
+              gh issue close "$num" --comment "上游 \`DEEIX-AI/Winc@dev\`（\`${UPSTREAM_SHA}\`）已合入 \`feat/api-debug\`，冲突已解决，自动关闭。" || true
+            done
+          }
+
+          # 手动向 feat/api-debug 推送代码：直接打包当前提交，若已合入上游则顺手关闭旧冲突 Issue
           if [[ "$EVENT_NAME" == "push" ]]; then
+            if git merge-base --is-ancestor upstream/dev HEAD; then
+              close_conflict_issues
+            fi
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
             echo "upstream_updated=false" >> "$GITHUB_OUTPUT"
@@ -101,6 +112,7 @@ jobs:
           # 检查 upstream/dev 是否已经全部合入 feat/api-debug
           if git merge-base --is-ancestor upstream/dev HEAD; then
             echo "Already up to date with upstream/dev (${UPSTREAM_SHA})."
+            close_conflict_issues
             echo "upstream_updated=false" >> "$GITHUB_OUTPUT"
             echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
             if [[ "$EVENT_NAME" == "workflow_dispatch" && "$FORCE_BUILD" == "true" ]]; then
@@ -119,6 +131,7 @@ jobs:
             fi
             NEW_SHA="$(git rev-parse HEAD)"
             echo "Merged upstream/dev (${UPSTREAM_SHA}) -> ${NEW_SHA}."
+            close_conflict_issues
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             echo "head_sha=${NEW_SHA}" >> "$GITHUB_OUTPUT"
             echo "upstream_updated=true" >> "$GITHUB_OUTPUT"
@@ -129,9 +142,7 @@ jobs:
             echo "$CONFLICTS"
 
             TITLE="上游同步冲突：DEEIX-AI/Winc@dev (${UPSTREAM_SHA})"
-            EXISTING="$(gh issue list --state open --search "\"${UPSTREAM_SHA}\" in:title" --json number --jq '.[0].number // empty' || true)"
-            if [[ -z "$EXISTING" ]]; then
-              BODY=$(cat <<EOF
+            BODY=$(cat <<EOF
           自动同步上游 \`DEEIX-AI/Winc\`（\`dev\` @ \`${UPSTREAM_SHA}\`）到 \`feat/api-debug\` 时发生合并冲突，已自动中止合并并保持分支干净。
 
           ### 冲突文件
@@ -150,7 +161,11 @@ jobs:
           \`\`\`
           推送后会自动触发新版编译打包与发布。
           EOF
-              )
+            )
+            EXISTING="$(gh issue list --state open --limit 50 --json number,title --jq '[.[] | select(.title | startswith("上游同步冲突："))][0].number // empty' || true)"
+            if [[ -n "$EXISTING" ]]; then
+              gh issue edit "$EXISTING" --title "$TITLE" --body "$BODY" || true
+            else
               gh issue create --title "$TITLE" --body "$BODY" || true
             fi
             exit 1
