@@ -22,6 +22,7 @@ impl Setting {
             S::ItalicComments => "editor.italicComments",
             S::WheelZoom => "editor.wheelZoom",
             S::HttpResponseBeside => "editor.httpResponseBeside",
+            S::OpenPlacesBeside => "editor.openPlacesBeside",
             S::TabWidth => "editor.tabWidth",
             S::InsertSpaces => "editor.insertSpaces",
             S::MaxTabs => "editor.maxTabs",
@@ -62,6 +63,7 @@ impl Setting {
             S::OutlinePosition => "editor.outlinePosition",
             S::LineNumbers => "editor.lineNumbers",
             S::DiffInline => "editor.diffInline",
+            S::DiffAlign => "editor.diffAlignUnchanged",
             S::DiffCollapse => "editor.diffCollapseUnchanged",
             S::DiffIndentHeuristic => "editor.diffIndentHeuristic",
             S::RenderWhitespace => "editor.renderWhitespace",
@@ -72,6 +74,8 @@ impl Setting {
             S::HighlightActiveBracketPair => "editor.highlightActiveBracketPair",
             S::StatusBar => "editor.statusBar",
             S::FullTabNames => "editor.fullTabNames",
+            S::TabBarNavigation => "editor.tabBarNavigation",
+            S::TabActionCloseVisibility => "editor.tabActionCloseVisibility",
             S::CloseTabOnDoubleClick => "editor.closeTabOnDoubleClick",
             S::RenameOnTabClick => "editor.renameOnTabClick",
             S::NewFileOnDoubleClick => "editor.newFileOnDoubleClick",
@@ -79,6 +83,7 @@ impl Setting {
             S::OpenFolderInNewWindow => "editor.openFolderInNewWindow",
             S::OpenFilesInNewWindow => "editor.openFilesInNewWindow",
             S::SmoothScrolling => "editor.smoothScrolling",
+            S::MouseWheelSpeed => "editor.mouseWheelScrollSensitivity",
             S::DropFolder => "editor.dropFolder",
             S::FindInFiles => "editor.findInFiles",
             S::VimMode => "vim.enabled",
@@ -129,6 +134,7 @@ impl Setting {
             S::Proxy => "network.proxy",
             S::ProxyGit => "network.proxyGit",
             S::ProxyAi => "network.proxyAi",
+            S::Telemetry => "telemetry.enabled",
             S::TrimTrailingWhitespace => "files.trimTrailingWhitespace",
             S::InsertFinalNewline => "files.insertFinalNewline",
             S::FormatOnSave => "format.onSave",
@@ -137,6 +143,7 @@ impl Setting {
             S::LspProblems => "lsp.problems",
             S::LspInitializeTimeout => "lsp.initializeTimeout",
             S::FixOnSave => "format.fixOnSave",
+            S::OrganizeImportsOnSave => "format.organizeImportsOnSave",
             S::SkipOnSave => "format.onSaveExclude",
             S::TerminalShell => "terminal.shell",
             S::TerminalStartFolder => "terminal.startFolder",
@@ -166,6 +173,7 @@ impl Setting {
             S::GitTrustAllRepositories => "git.trustAllRepositories",
             S::GitTrustedRepo(_) | S::GitClearTrustedRepos => return None,
             S::GitInlineBlame => "git.inlineBlame",
+            S::GitInlineBlameHoverDelay => "git.inlineBlameHoverDelay",
             S::GitCommitHistory => "git.commitHistory",
             S::GitLineCounts => "git.lineCounts",
             S::GitAutoFetch => "git.autoFetch",
@@ -174,7 +182,6 @@ impl Setting {
             S::GitStagingArea => "git.stagingArea",
             S::GitConfirmCommitAll => "git.confirmCommitAll",
             S::PluginsModule => "plugins.enabled",
-            S::DebugModule => "debug.enabled",
             S::PluginCheckUpdates => "plugins.checkUpdates",
             S::GitCombinedDiff => "git.combinedDiff",
             S::GitOpenWorktree => "git.openWorktree",
@@ -192,7 +199,6 @@ impl Setting {
             S::AiVerifyCertificate => "ai.verifyCertificate",
             S::TerminalModule => "terminal.enabled",
             S::RemoteModule => "remote.enabled",
-            S::LspModule => "lsp.enabled",
             S::RemoteRememberPasswords => "remote.rememberPasswords",
             S::RemoteGitIdentity => "remote.gitIdentity",
             S::RemoteServerDir => "remote.serverDir",
@@ -206,7 +212,6 @@ impl Setting {
             S::FormatCommand(_)
             | S::FixCommand(_)
             | S::AddLanguage
-            | S::AddLspLanguage
             | S::LspCommand(..)
             | S::DebugAdapter(_) => return None,
             // 各请求头合在 `ai.headers` 一项中，清空值即移除这一项。
@@ -228,9 +233,11 @@ impl Setting {
             | S::CancelTheme => return None,
             S::ExplorerMenu | S::FileAssociations | S::DefaultApps => return None,
             S::OpenConfig
+            | S::OpenProjectConfig
             | S::ExportSettings
             | S::ImportSettings
             | S::InstallPlugin
+            | S::PluginCategory
             | S::PluginSearch => {
                 return None;
             }
@@ -243,6 +250,8 @@ impl Setting {
                 return None;
             }
             S::PluginRun(..) | S::PluginLog(_) | S::PluginShown(..) => return None,
+            // 保存在状态文件中。
+            S::PluginFilePage(..) | S::PluginOwnSettings(_) => return None,
             S::PluginShownNote => return None,
             S::PluginRememberedValue(..) | S::PluginEditInputs(_) => return None,
             S::PluginForgetInputs(_) | S::PluginUpdateAll => return None,
@@ -276,6 +285,7 @@ impl Setting {
             Setting::ItalicComments => t!("settings-italic-comments"),
             Setting::WheelZoom => t!("settings-wheel-zoom"),
             Setting::HttpResponseBeside => t!("settings-http-response-beside"),
+            Setting::OpenPlacesBeside => t!("settings-open-places-beside"),
             Setting::TabWidth => t!("settings-tab-width"),
             Setting::InsertSpaces => t!("settings-insert-spaces"),
             Setting::MaxTabs => t!("settings-max-tabs"),
@@ -320,6 +330,7 @@ impl Setting {
             Setting::PreviewImagesOnHover => t!("settings-preview-images-on-hover"),
             Setting::LineNumbers => t!("settings-line-numbers"),
             Setting::DiffInline => t!("settings-diff-inline"),
+            Setting::DiffAlign => t!("settings-diff-align"),
             Setting::DiffCollapse => t!("settings-diff-collapse"),
             Setting::DiffIndentHeuristic => t!("settings-diff-indent-heuristic"),
             Setting::RenderWhitespace => t!("settings-render-whitespace"),
@@ -332,6 +343,8 @@ impl Setting {
             Setting::WordSeparators => t!("settings-editor-word-separators"),
             Setting::StatusBar => t!("settings-status-bar"),
             Setting::FullTabNames => t!("settings-full-tab-names"),
+            Setting::TabBarNavigation => t!("settings-tab-bar-navigation"),
+            Setting::TabActionCloseVisibility => t!("settings-tab-action-close-visibility"),
             Setting::CloseTabOnDoubleClick => t!("settings-close-tab-on-double-click"),
             Setting::RenameOnTabClick => t!("settings-rename-on-tab-click"),
             Setting::NewFileOnDoubleClick => t!("settings-new-file-on-double-click"),
@@ -340,6 +353,7 @@ impl Setting {
             Setting::OpenFilesInNewWindow => t!("settings-open-files-in-new-window"),
             Setting::Animations => t!("settings-animations"),
             Setting::SmoothScrolling => t!("settings-smooth-scrolling"),
+            Setting::MouseWheelSpeed => t!("settings-mouse-wheel-speed"),
             Setting::BackgroundImage => t!("settings-background-image"),
             Setting::BackgroundFit => t!("settings-background-fit"),
             Setting::BackgroundOpacity => t!("settings-background-opacity"),
@@ -374,6 +388,7 @@ impl Setting {
             Setting::MarkdownImageFolder => t!("settings-markdown-image-folder"),
             Setting::MarkdownImageName => t!("settings-markdown-image-name"),
             Setting::CheckUpdates => t!("settings-check-updates"),
+            Setting::Telemetry => t!("settings-telemetry"),
             Setting::Version => t!("settings-version"),
             Setting::Website => t!("settings-website"),
             Setting::Repository => "GitHub",
@@ -387,6 +402,7 @@ impl Setting {
             Setting::InsertFinalNewline => t!("settings-insert-final-newline"),
             Setting::FormatOnSave => t!("settings-format-on-save"),
             Setting::FixOnSave => t!("settings-fix-on-save"),
+            Setting::OrganizeImportsOnSave => t!("settings-organize-imports-on-save"),
             Setting::SkipOnSave => t!("settings-skip-on-save"),
             Setting::LspAutoStart => t!("settings-lsp-auto-start"),
             Setting::LspInlayHints => t!("settings-lsp-inlay-hints"),
@@ -398,9 +414,7 @@ impl Setting {
             Setting::VimKey(c) => ctrl_label(c),
             Setting::AiHeader(name) => name,
             Setting::AddAiHeader => t!("settings-ai-add-header"),
-            Setting::AddLanguage | Setting::AddFixLanguage | Setting::AddLspLanguage => {
-                t!("settings-add-language")
-            }
+            Setting::AddLanguage | Setting::AddFixLanguage => t!("settings-add-language"),
             Setting::ImportTheme => t!("theme-import"),
             Setting::ThemePreview => t!("theme-import-preview"),
             Setting::SaveTheme => t!("theme-import-save"),
@@ -437,6 +451,7 @@ impl Setting {
             Setting::ProxyGit => t!("settings-proxy-git"),
             Setting::ProxyAi => t!("settings-proxy-ai"),
             Setting::GitInlineBlame => t!("settings-git-inline-blame"),
+            Setting::GitInlineBlameHoverDelay => t!("settings-git-inline-blame-hover-delay"),
             Setting::GitCommitHistory => t!("settings-git-commit-history"),
             Setting::GitLineCounts => t!("settings-git-line-counts"),
             Setting::GitAutoFetch => t!("settings-git-auto-fetch"),
@@ -453,9 +468,9 @@ impl Setting {
             Setting::GitGenerateCommitMessage => t!("settings-git-generate-commit-message"),
             Setting::AiBaseUrl => t!("settings-ai-base-url"),
             Setting::PluginsModule => t!("settings-plugins-module"),
-            Setting::DebugModule => t!("settings-debug-module"),
             Setting::InstallPlugin => t!("settings-plugin-install"),
             Setting::PluginSearch => t!("settings-plugin-search"),
+            Setting::PluginCategory => t!("settings-plugin-category"),
             Setting::PluginUpdateAll => t!("settings-plugin-update-all-title"),
             Setting::PluginCheckUpdates => t!("settings-plugin-check-updates"),
             Setting::GithubToken => t!("settings-plugin-github-token"),
@@ -467,6 +482,7 @@ impl Setting {
             Setting::PluginActions(_) => t!("settings-plugin-settings"),
             Setting::PluginReset(..) => t!("settings-reset"),
             Setting::PluginResetAll(_) => t!("settings-plugin-reset-all"),
+            Setting::PluginOwnSettings(_) => t!("settings-plugin-own"),
             Setting::PluginGlobalScope => t!("settings-plugin-global-scope"),
             Setting::PluginProject => t!("settings-plugin-project-none"),
             Setting::PluginProblem(..) => t!("settings-plugin-problems"),
@@ -475,6 +491,7 @@ impl Setting {
             Setting::PluginRun(..) => t!("settings-plugin-run-stop"),
             Setting::PluginLog(_) => t!("settings-plugin-log"),
             Setting::PluginShown(..) | Setting::PluginShownNote => t!("settings-plugin-shown"),
+            Setting::PluginFilePage(..) => t!("settings-plugin-file-pages"),
             Setting::PluginRememberedEmpty(_) => t!("settings-plugin-remembered-empty"),
             Setting::PluginRememberedValue(..) => t!("settings-plugin-remembered-title"),
             Setting::PluginEditInputs(_) => t!("settings-plugin-remembered-edit"),
@@ -500,7 +517,6 @@ impl Setting {
             Setting::LatexPath => t!("settings-latex-path"),
             Setting::TerminalModule => t!("settings-terminal-module"),
             Setting::RemoteModule => t!("settings-remote-module"),
-            Setting::LspModule => t!("settings-lsp-module"),
             Setting::RemoteRememberPasswords => t!("settings-remote-remember-passwords"),
             Setting::RemoteGitIdentity => t!("settings-remote-git-identity"),
             Setting::RemoteServerDir => t!("settings-host-server-dir"),
@@ -514,6 +530,7 @@ impl Setting {
             Setting::FileAssociations => t!("settings-file-associations"),
             Setting::DefaultApps => t!("settings-default-apps"),
             Setting::OpenConfig => t!("settings-open-config"),
+            Setting::OpenProjectConfig => t!("settings-open-project-config"),
             Setting::ExportSettings => t!("settings-export"),
             Setting::ImportSettings => t!("settings-import"),
             Setting::KeySearch => t!("settings-key-search"),

@@ -64,9 +64,9 @@ impl NavigationOrigin {
             Phase::Pending | Phase::WaitingRoot => match &self.source {
                 OriginSource::Server(key) => found.compatible_origin(key),
                 OriginSource::Root(root) => {
-                    !found.vue
+                    !found.paired
                         && found.server.as_ref().is_ok_and(|own| {
-                            !vue::hosts_plugin(own)
+                            !companion::hosts_plugin(own)
                                 && ToolPlace::of(&own.root).same(&ToolPlace::of(root))
                         })
                 }
@@ -239,11 +239,11 @@ impl Found {
         }
     }
 
-    /// Vue 与加载 Vue 插件的 TypeScript 服务器必须留在同一项目。
+    /// 互相配合的两个服务器必须留在同一项目。
     fn compatible_origin(&self, origin: &ServerKey) -> bool {
-        !self.vue
+        !self.paired
             && self.server.as_ref().is_ok_and(|own| {
-                !vue::hosts_plugin(own)
+                !companion::hosts_plugin(own)
                     // 已验证的来源继续使用自己的项目选项；目标没有选项不代表来源失效。
                     && (own.same_command(origin)
                         || own.project.is_none()
@@ -722,7 +722,7 @@ mod tests {
             servers: vec![Found {
                 server: Ok(server(root)),
                 project: false,
-                vue: false,
+                paired: false,
                 reuse: None,
                 install: None,
             }],
@@ -748,7 +748,7 @@ mod tests {
         let (mut app, mut target) = pending_navigation();
         target.servers.push(Found {
             server: Err("missing executable".into()),
-            vue: false,
+            paired: false,
             reuse: None,
             project: false,
             install: None,

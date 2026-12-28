@@ -560,6 +560,32 @@ fn a_file_opened_while_tabs_are_restored_stays_current() {
 }
 
 #[test]
+fn startup_prunes_missing_recents_but_keeps_the_session_and_remote_paths() {
+    let dir = sample_folder("prune-recents");
+    let gone = dir.join("gone");
+    let file = dir.join("a.txt");
+    let target = winc_backend::Target::new("host").unwrap();
+    let remote = winc_backend::virtual_path(&target, b"/project");
+    let mut app = blank_app(false);
+    app.state.recent = vec![gone.clone(), remote.clone(), dir.clone()];
+    app.state.recent_files = vec![gone.join("a.txt"), file.clone()];
+    app.state.set_session(Session {
+        folder: gone.clone(),
+        tabs: vec![Tab::File(gone.join("a.txt"))],
+        ..Session::default()
+    });
+    app.state.set_recent_alias(&gone, "Project");
+    app.open_recent_folders();
+    app.check_recent_paths();
+
+    assert_eq!(app.state.recent, [remote, dir]);
+    assert_eq!(app.state.recent_files, [file]);
+    assert_eq!(app.overlays.picker.hits, [0, 1, 2]);
+    assert_eq!(app.state.session_for(&gone).unwrap().tabs.len(), 1);
+    assert_eq!(app.state.recent_alias(&gone), Some("Project"));
+}
+
+#[test]
 fn workspace_recent_files_survive_closing_tabs_and_restarting() {
     let dir = search_folder("persist-recent-files");
     let first = dir.join("src/main.rs");

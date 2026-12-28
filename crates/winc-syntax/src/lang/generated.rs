@@ -138,6 +138,7 @@ pub(super) static LANGUAGES: &[&Language] = &[
     &COMMON_LISP,
     &TSX,
     &TYPST,
+    &AUTOHOTKEY,
     &DEVICE_TREE,
     &GDSCRIPT,
     &MERMAID,

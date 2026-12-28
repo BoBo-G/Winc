@@ -213,8 +213,12 @@ pub fn probe(
     layers: Option<usize>,
     cancel: &AtomicBool,
 ) -> Vec<Probe> {
-    // 各目录下收录的名字，同一目录里的多个变化只列一次。
-    let mut listed: HashMap<&str, HashSet<String>> = HashMap::new();
+    // 同一目录只列一次，只检查本批变化中出现过的名字。
+    let wanted: HashSet<_> = paths
+        .iter()
+        .filter_map(|rel| rel.rsplit('/').next())
+        .collect();
+    let mut listed = HashMap::new();
     // 上一个收录的目录：路径排好了序，其下的路径紧随其后。
     let mut gathered: Option<&str> = None;
     let mut found = Vec::with_capacity(paths.len());
@@ -244,7 +248,7 @@ pub fn probe(
         let allowed = rel.is_empty()
             || listed
                 .entry(parent)
-                .or_insert_with(|| listed_names(&root.join(parent)))
+                .or_insert_with(|| listed_names(&root.join(parent), &wanted))
                 .contains(name)
             // 被上级忽略的版本库按自身的规则收录（见 [`nested_repositories`]），排除的除外。
             || is_dir && !excluded(&path, true) && is_repository(&path);
@@ -264,15 +268,32 @@ pub fn probe(
     found
 }
 
-/// 返回目录 `dir` 下收录的直接子项的名字。
-fn listed_names(dir: &Path) -> HashSet<String> {
-    walker(dir)
-        .max_depth(Some(1))
-        .build()
-        .flatten()
-        .filter(|entry| entry.depth() == 1)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect()
+/// 按目录项的实际大小写核对名字，再对命中的项应用遍历时的排除和忽略规则。
+fn listed_names<'a>(dir: &Path, wanted: &HashSet<&'a str>) -> HashSet<&'a str> {
+    let mut found = HashSet::new();
+    let Ok(entries) = winc_backend::fs::read_dir(dir) else {
+        return found;
+    };
+    let (_, rules) = rules_for(dir);
+    let mut matcher = walker(dir).build_matchers().pop();
+    for entry in entries.flatten() {
+        let Some(&name) = entry.name.to_str().and_then(|name| wanted.get(name)) else {
+            continue;
+        };
+        let is_dir = entry.kind.is_dir()
+            || entry.kind.is_symlink() && is_listed_dir(entry.kind, dir, &entry.path());
+        if !rules.excludes_child(dir, name, is_dir)
+            && !matcher
+                .as_mut()
+                .is_some_and(|m| m.matched(name, is_dir).is_ignore())
+        {
+            found.insert(name);
+            if found.len() == wanted.len() {
+                break;
+            }
+        }
+    }
+    found
 }
 
 /// 收录 `dir`（相对路径，空串是根目录）下面的文件和遍历过的目录，最多到第 `layers` 层（为

@@ -1,5 +1,13 @@
 name: Release · macOS
 
+# Cross-compile the Rust binaries on Ubuntu with macos-cross-action, then assemble the lossless
+# .app bundle (Assets.car, Sparkle.framework, custom ULFO DMG), sign/notarize, and verify on a
+# real macOS runner.
+#
+# Splitting compile and package into two jobs keeps Apple signing secrets off Linux and lets a
+# failed signing step be retried via "Re-run failed jobs" without recompiling Rust, or completed
+# locally using the unsigned fallback artifact and `Release · Finalize`.
+
 on:
   workflow_call:
     inputs:
@@ -11,7 +19,7 @@ on:
         required: true
         type: string
       runner:
-        description: The runner label, chosen by the release workflow
+        description: The macOS runner label, chosen by the release workflow
         required: true
         type: string
       environment:
@@ -24,10 +32,11 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    runs-on: ${{ inputs.runner }}
-    # The signing keys are secrets of the release environment: a job gets them only on a v* tag
-    # and after a maintainer approves the run. No deployment is recorded.
+  compile:
+    name: Compile
+    runs-on: ubuntu-24.04
+    # Needs the environment only to derive the public update key embedded into the binary; Apple
+    # signing secrets are never referenced in this job.
     environment:
       name: ${{ inputs.environment }}
       deployment: false
@@ -49,22 +58,20 @@ jobs:
         with:
           target: ${{ env.TARGET }}
           source-sha: ${{ inputs.source-sha }}
-      - name: Configure Apple signing
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          SIGN_AND_NOTARIZE_SCRIPT_URL: ${{ secrets.SIGN_AND_NOTARIZE_SCRIPT_URL }}
-          SIGN_AND_NOTARIZE_BASE_URL: ${{ secrets.SIGN_AND_NOTARIZE_BASE_URL }}
-          SIGN_AND_NOTARIZE_API_TOKEN: ${{ secrets.SIGN_AND_NOTARIZE_API_TOKEN }}
-          SIGN_AND_NOTARIZE_HELPER_URL: ${{ secrets.SIGN_AND_NOTARIZE_HELPER_URL }}
-        run: bash release/macos/configure-signing.sh
+      # Derive public update config before running any third-party setup action so the private
+      # update key is never in scope after this step.
       - name: Configure build
         env:
           WINC_UPDATE_PRIVATE_KEY: ${{ secrets.WINC_UPDATE_PRIVATE_KEY }}
+          WINC_TELEMETRY_ENDPOINT: ${{ vars.WINC_TELEMETRY_ENDPOINT }}
         run: |
           node release/common/config.mjs --output "$RUNNER_TEMP/build-config.json"
+      - name: Setup macOS cross toolchain
+        uses: ShintoKosei/macos-cross-action/actions/setup@a4c4c3e84a9d6df1bd506a610ba6386792dfc956 # v1.2.0
+        with:
+          accept-apple-sdk-license: "true"
+          deployment-target: "11.0"
+          install-codesign-shim: "false"
       # The packages do not carry the remote servers. The build records their sizes and SHA-256
       # (WINC_REMOTE_SERVERS), and the app downloads the one an SSH host needs; the remote-servers
       # and windows-servers jobs build them once, and the server-assets job publishes them.
@@ -77,14 +84,112 @@ jobs:
       - name: Record remote servers
         run: node release/common/servers.mjs manifest --dir target/remote-server
       - name: Compile
+        run: cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
+      - name: Check compiled Mach-O binaries
         run: |
-          cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
-          cargo xtask icons "target/$TARGET/release/bundle/icons"
+          expected_arch=$([[ "$ARCH" == arm64 ]] && echo arm64 || echo x86_64)
+          for binary in "target/$TARGET/release/winc" "target/$TARGET/release/winc-pty"; do
+            desc="$(file -b "$binary")"
+            echo "$(basename "$binary"): $desc"
+            echo "$desc" | grep -Eq "Mach-O 64-bit (executable $expected_arch|$expected_arch executable)"
+          done
+      - name: Stage compiled binaries
+        run: |
+          out="$RUNNER_TEMP/macos-compiled"
+          mkdir -p "$out"
+          cp "target/$TARGET/release/winc" "target/$TARGET/release/winc-pty" "$RUNNER_TEMP/build-config.json" "$out/"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-compiled-${{ inputs.arch }}
+          path: ${{ runner.temp }}/macos-compiled
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  package:
+    name: Package and sign
+    needs: [compile]
+    runs-on: ${{ inputs.runner }}
+    # The signing keys are secrets of the release environment: a job gets them only on a v* tag
+    # and after a maintainer approves the run. No deployment is recorded.
+    environment:
+      name: ${{ inputs.environment }}
+      deployment: false
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
+      ARCH: ${{ inputs.arch }}
+      TARGET: ${{ inputs.arch == 'arm64' && 'aarch64-apple-darwin' || 'x86_64-apple-darwin' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - name: Validate architecture
+        run: '[[ "$ARCH" == arm64 || "$ARCH" == x64 ]]'
+      - uses: ./.github/actions/build-setup
+        with:
+          target: aarch64-apple-darwin
+          source-sha: ${{ inputs.source-sha }}
+      - name: Configure Apple signing
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          SIGN_AND_NOTARIZE_SCRIPT_URL: ${{ secrets.SIGN_AND_NOTARIZE_SCRIPT_URL }}
+          SIGN_AND_NOTARIZE_BASE_URL: ${{ secrets.SIGN_AND_NOTARIZE_BASE_URL }}
+          SIGN_AND_NOTARIZE_API_TOKEN: ${{ secrets.SIGN_AND_NOTARIZE_API_TOKEN }}
+          SIGN_AND_NOTARIZE_HELPER_URL: ${{ secrets.SIGN_AND_NOTARIZE_HELPER_URL }}
+        run: bash release/macos/configure-signing.sh
+      - name: Download compiled binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: macos-compiled-${{ inputs.arch }}
+          path: ${{ runner.temp }}/macos-compiled
+      - name: Restore compiled binaries and build config
+        run: |
+          mkdir -p "target/$TARGET/release"
+          cp "$RUNNER_TEMP/macos-compiled/winc" "$RUNNER_TEMP/macos-compiled/winc-pty" "target/$TARGET/release/"
+          chmod +x "target/$TARGET/release/winc" "target/$TARGET/release/winc-pty"
+          node --input-type=module <<'JS'
+          import { appendFileSync, readFileSync } from "node:fs";
+          const config = JSON.parse(readFileSync(`${process.env.RUNNER_TEMP}/macos-compiled/build-config.json`, "utf8"));
+          appendFileSync(
+            process.env.GITHUB_ENV,
+            `WINC_UPDATE_CHANNELS=${config.updateChannels}\nWINC_UPDATE_PUBLIC_KEY=${config.updatePublicKey}\n`,
+          );
+          JS
+      - name: Download remote servers
+        uses: actions/download-artifact@v8
+        with:
+          pattern: remote-servers*
+          merge-multiple: true
+          path: target/remote-server
+      # The Darwin remote servers were cross-compiled on Ubuntu; verify their deployment target
+      # and smoke-run the arm64 server on real macOS here.
+      - name: Check Darwin remote servers on macOS
+        if: inputs.arch == 'arm64'
+        run: |
+          for binary in target/remote-server/winc-server-Darwin-arm64 target/remote-server/winc-server-Darwin-x86_64; do
+            minos="$(vtool -show-build "$binary" | awk '$1 == "minos" || $1 == "version" { print $2; exit }')"
+            [[ -n "$minos" ]] || { echo "::error::$binary declares no minimum macOS"; exit 1; }
+            echo "$(basename "$binary"): macOS ${minos}+"
+            awk -v v="$minos" 'BEGIN { split(v, a, "."); exit !(a[1] + 0 < 11 || (a[1] + 0 == 11 && (a[2] + 0) == 0 && (a[3] + 0) == 0)) }' \
+              || { echo "::error::$binary requires macOS $minos (> 11.0)"; exit 1; }
+          done
+          chmod +x target/remote-server/winc-server-Darwin-arm64
+          # An empty input ends the server at once; a killed or failed process would not exit 0.
+          target/remote-server/winc-server-Darwin-arm64 </dev/null
+      # Export WINC_REMOTE_SERVERS so `cargo xtask app` omits winc-server-* from Contents/Resources.
+      - name: Record remote servers
+        run: node release/common/servers.mjs manifest --dir target/remote-server
       - name: Bundle app
         # The external provider receives an ad-hoc app; local Apple signing is
         # completed here before either final container is assembled.
-        run: |
-          bash release/macos/package.sh app "$TARGET"
+        run: bash release/macos/package.sh app "$TARGET"
       - name: Sign and notarize app (external service)
         if: env.SIGNING_MODE == 'external'
         timeout-minutes: 20
@@ -125,4 +230,59 @@ jobs:
           path: ${{ runner.temp }}/release-assets
           compression-level: 0
           if-no-files-found: error
+          overwrite: true
+      # If signing/notarization fails, stage an Apple-Sign-ready ZIP as a clearly named Actions
+      # artifact (never pushed to the release) so a maintainer can either re-run only this job or
+      # drag it directly into Apple Sign and finish via `release/macos/manual-sign.sh` + `Release · Finalize`.
+      - name: Prepare unsigned fallback artifacts
+        id: unsigned_fallback
+        if: failure()
+        run: |
+          version="$(node release/common/version.mjs 2>/dev/null || true)"
+          [[ -n "$version" ]] || exit 0
+          bundle="target/$TARGET/release/bundle"
+          app="$bundle/macos/winc.app"
+          dmg="$bundle/dmg/Winc-$version-macos-$ARCH.dmg"
+          out="$RUNNER_TEMP/macos-unsigned"
+          stage="$RUNNER_TEMP/macos-unsigned-stage"
+          rm -rf "$out" "$stage"
+          mkdir -p "$out" "$stage"
+          has_files=false
+          dmg_ready=false
+          if [[ -s "$dmg" ]]; then
+            # Outer DMG signing failed: inner .app is already signed; wrap the single .dmg directly
+            # at the ZIP root so it can be dragged straight into Apple Sign.
+            zip -q -j "$out/Winc-$version-macos-$ARCH.dmg.zip" "$dmg"
+            has_files=true
+            dmg_ready=true
+          elif [[ -d "$app" ]]; then
+            # App signing failed before DMG creation: wrap the .app at the ZIP root with ditto.
+            ditto "$app" "$stage/Winc-$version-macos-$ARCH.app"
+            ditto -c -k --keepParent "$stage/Winc-$version-macos-$ARCH.app" "$out/Winc-$version-macos-$ARCH.app.zip"
+            has_files=true
+          fi
+          echo "has_files=$has_files" >> "$GITHUB_OUTPUT"
+          if [[ "$has_files" == true ]]; then
+            if [[ "$dmg_ready" == true ]]; then
+              hint="Inner \`winc.app\` is already signed. Download \`macos-unsigned-$ARCH\`, upload \`Winc-$version-macos-$ARCH.dmg.zip\` directly to Apple Sign (or check Apple Sign history), then run \`bash release/macos/manual-sign.sh submit ${GITHUB_RUN_ID} <signed-dmg.zip>\`."
+            else
+              hint="Download \`macos-unsigned-$ARCH\`, upload \`Winc-$version-macos-$ARCH.app.zip\` directly to Apple Sign, run \`bash release/macos/manual-sign.sh wrap-dmg <signed-app.zip>\`, upload the resulting \`.dmg.zip\` to Apple Sign, then run \`bash release/macos/manual-sign.sh submit ${GITHUB_RUN_ID} <signed-dmg.zip>\`."
+            fi
+            cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ### macOS ($ARCH) signing fallback
+
+          The Rust binaries are already compiled in artifact \`macos-compiled-$ARCH\`.
+
+          - **Retry in CI**: Click **Re-run failed jobs** to retry only \`Package and sign\` without recompiling.
+          - **Sign manually**: ${hint}
+          EOF
+          fi
+      - name: Upload unsigned fallback artifacts
+        if: failure() && steps.unsigned_fallback.outputs.has_files == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-unsigned-${{ inputs.arch }}
+          path: ${{ runner.temp }}/macos-unsigned
+          compression-level: 0
+          if-no-files-found: ignore
           overwrite: true

@@ -173,11 +173,7 @@ fn windows_shells(
 }
 
 /// MSYS2 的默认安装目录：（环境变量，其下的相对路径）。
-const MSYS2_DIRS: [(&str, &str); 3] = [
-    ("SystemDrive", "msys64"),
-    ("SystemDrive", r"tools\msys64"),
-    ("UserProfile", r"scoop\apps\msys2\current"),
-];
+const MSYS2_DIRS: [(&str, &str); 2] = [("SystemDrive", "msys64"), ("SystemDrive", r"tools\msys64")];
 
 /// MSYS2 中可以列出的 shell：（名称，`/usr/bin` 下的程序名）。
 const MSYS2_SHELLS: [(&str, &str); 3] = [
@@ -186,14 +182,57 @@ const MSYS2_SHELLS: [(&str, &str); 3] = [
     ("MSYS2 fish", "fish"),
 ];
 
+/// 返回程序可能的安装目录：`defaults` 中的默认安装目录，以及由 Scoop 安装的 `app` 所在的目录
+/// （依次按 `PATH` 中的 `shims`、`SCOOP` / `SCOOP_GLOBAL` 与 `%USERPROFILE%\scoop` 查找，去重）。
+/// `var` 读取环境变量。
+fn install_dirs(
+    var: impl Fn(&str) -> Option<String>,
+    defaults: &[(&str, &str)],
+    app: &str,
+) -> Vec<String> {
+    let clean = winc_editor::shell::clean_windows_path;
+    let defaults = defaults.iter().filter_map(|(key, dir)| {
+        let base = clean(&var(key)?);
+        (!base.is_empty()).then(|| format!(r"{base}\{dir}"))
+    });
+    let path = var("PATH").unwrap_or_default();
+    let scoop_from_path = winc_editor::shell::split_windows_path(&path).filter_map(|dir| {
+        let (root, name) = dir.rsplit_once('\\')?;
+        let root = root.trim_end_matches('\\');
+        (name.eq_ignore_ascii_case("shims") && !root.is_empty())
+            .then(|| format!(r"{root}\apps\{app}\current"))
+    });
+    let scoop_from_env = ["SCOOP", "SCOOP_GLOBAL"].into_iter().filter_map(|key| {
+        let root = clean(&var(key)?);
+        (!root.is_empty()).then(|| format!(r"{root}\apps\{app}\current"))
+    });
+    let scoop_default = var("UserProfile").and_then(|profile| {
+        let base = clean(&profile);
+        (!base.is_empty()).then(|| format!(r"{base}\scoop\apps\{app}\current"))
+    });
+    let mut out = Vec::new();
+    for dir in defaults
+        .chain(scoop_from_path)
+        .chain(scoop_from_env)
+        .chain(scoop_default)
+    {
+        if !out
+            .iter()
+            .any(|seen: &String| seen.eq_ignore_ascii_case(&dir))
+        {
+            out.push(dir);
+        }
+    }
+    out
+}
+
 /// 返回 MSYS2 中装了的 shell，以 UCRT64 环境在当前目录启动登录 shell。
 fn msys2_shells(
     var: impl Fn(&str) -> Option<String>,
     exists: impl Fn(&str) -> bool,
 ) -> Vec<ShellChoice> {
-    let root = MSYS2_DIRS
+    let root = install_dirs(var, &MSYS2_DIRS, "msys2")
         .into_iter()
-        .filter_map(|(key, dir)| Some(format!(r"{}\{dir}", var(key)?.trim_end_matches('\\'))))
         .find(|root| exists(&format!(r"{root}\usr\bin\env.exe")));
     let Some(root) = root else {
         return Vec::new();
@@ -210,13 +249,12 @@ fn msys2_shells(
 }
 
 /// Git for Windows 的默认安装目录，每项为（环境变量，其下的相对路径）：全局安装（64 位、
-/// 32 位）、当前用户安装和 Scoop。
-const GIT_DIRS: [(&str, &str); 5] = [
+/// 32 位）和当前用户安装。
+const GIT_DIRS: [(&str, &str); 4] = [
     ("ProgramW6432", "Git"),
     ("ProgramFiles", "Git"),
     ("ProgramFiles(x86)", "Git"),
     ("LocalAppData", r"Programs\Git"),
-    ("UserProfile", r"scoop\apps\git\current"),
 ];
 
 /// 返回 Git Bash（Git for Windows 安装目录下的 `bin\bash.exe`）的路径；找不到时返回 `None`。
@@ -224,7 +262,8 @@ const GIT_DIRS: [(&str, &str); 5] = [
 /// `path` 是 `PATH` 中的目录，`var` 读取环境变量，`installed` 是安装程序在注册表中登记的安装
 /// 目录，`exists` 判断文件是否存在。先查 `PATH` 中含 `git.exe` 的 `cmd` 目录（安装程序将
 /// `<安装目录>\cmd` 加入 `PATH`）；再查登记的目录，以找到自定义位置、又没有加入 `PATH` 的安装；
-/// 最后查 [`GIT_DIRS`] 中的默认安装目录。登记的目录下没有 Git Bash（已卸载或移走）时继续往下查。
+/// 最后查默认安装目录和 Scoop 的目录（[`install_dirs`]）。登记的目录下没有 Git Bash（已卸载或
+/// 移走）时继续往下查。
 fn git_bash(
     path: &[String],
     var: impl Fn(&str) -> Option<String>,
@@ -232,32 +271,27 @@ fn git_bash(
     exists: impl Fn(&str) -> bool,
 ) -> Option<String> {
     let on_path = path.iter().filter_map(|dir| {
-        let dir = dir.trim_end_matches('\\');
+        let dir = winc_editor::shell::clean_windows_path(dir);
         let (parent, name) = dir.rsplit_once('\\')?;
         let git = name.eq_ignore_ascii_case("cmd") && exists(&format!(r"{dir}\git.exe"));
-        git.then(|| parent.to_owned())
+        git.then(|| parent.trim_end_matches('\\').to_owned())
     });
-    let defaults = GIT_DIRS
-        .into_iter()
-        .filter_map(|(key, dir)| Some(format!(r"{}\{dir}", var(key)?)));
     let mut bash = on_path
         .chain(installed)
-        .chain(defaults)
+        .chain(install_dirs(var, &GIT_DIRS, "git"))
         .map(|dir| format!(r"{dir}\bin\bash.exe"));
     bash.find(|bash| exists(bash))
 }
 
 /// Windows 主机上查找 shell 时可能要判断是否存在的文件：`PATH` 各目录中的 `pwsh.exe` 等和
-/// `git.exe`，Git for Windows 与 MSYS2 默认安装目录中的程序。
+/// `git.exe`，Git for Windows 与 MSYS2 各安装目录（[`install_dirs`]）中的程序。
 ///
 /// `var` 读取那台主机上的环境变量。结果交给那台主机判断哪些存在，再用
 /// [`remote_windows_shells`] 列出 shell：本机不能直接访问那台主机上的文件。
 pub(crate) fn remote_windows_candidates(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let path = var("PATH").unwrap_or_default();
-    let dirs: Vec<&str> = path.split(';').filter(|dir| !dir.is_empty()).collect();
     let mut found = Vec::new();
-    for dir in &dirs {
-        let dir = dir.trim_end_matches('\\');
+    for dir in winc_editor::shell::split_windows_path(&path) {
         for name in ["pwsh.exe", "powershell.exe", "cmd.exe", "git.exe"] {
             found.push(format!(r"{dir}\{name}"));
         }
@@ -265,18 +299,13 @@ pub(crate) fn remote_windows_candidates(var: impl Fn(&str) -> Option<String>) ->
             found.push(format!(r"{parent}\bin\bash.exe"));
         }
     }
-    for (key, dir) in GIT_DIRS {
-        if let Some(base) = var(key) {
-            found.push(format!(r"{base}\{dir}\bin\bash.exe"));
-        }
+    for root in install_dirs(&var, &GIT_DIRS, "git") {
+        found.push(format!(r"{root}\bin\bash.exe"));
     }
-    for (key, dir) in MSYS2_DIRS {
-        if let Some(base) = var(key) {
-            let root = format!(r"{}\{dir}", base.trim_end_matches('\\'));
-            found.push(format!(r"{root}\usr\bin\env.exe"));
-            for (_, program) in MSYS2_SHELLS {
-                found.push(format!(r"{root}\usr\bin\{program}.exe"));
-            }
+    for root in install_dirs(&var, &MSYS2_DIRS, "msys2") {
+        found.push(format!(r"{root}\usr\bin\env.exe"));
+        for (_, program) in MSYS2_SHELLS {
+            found.push(format!(r"{root}\usr\bin\{program}.exe"));
         }
     }
     found
@@ -290,10 +319,7 @@ pub(crate) fn remote_windows_shells(
     exists: impl Fn(&str) -> bool,
 ) -> Vec<ShellChoice> {
     let path = var("PATH").unwrap_or_default();
-    let dirs: Vec<String> = (path.split(';'))
-        .filter(|dir| !dir.is_empty())
-        .map(|dir| dir.trim_end_matches('\\').to_owned())
-        .collect();
+    let dirs: Vec<String> = winc_editor::shell::split_windows_path(&path).collect();
     let has = |name: &str| dirs.iter().any(|dir| exists(&format!(r"{dir}\{name}")));
     let git_bash = git_bash(&dirs, &var, [], &exists);
     let msys2 = msys2_shells(&var, &exists);
@@ -365,22 +391,31 @@ impl App {
         });
     }
 
+    /// 本机可选的 shell：检测到的在前，`terminal.shells` 中的在后。名称相同时用配置的。
+    pub(crate) fn local_shells(&self) -> Vec<ShellChoice> {
+        let custom = &self.config.terminal_shells;
+        let detected = (self.terminal.shells.iter())
+            .filter(|shell| !custom.contains_key(&shell.name))
+            .cloned();
+        let custom = custom.iter().map(|(name, command)| ShellChoice {
+            name: name.clone(),
+            command: command.clone(),
+        });
+        detected.chain(custom).collect()
+    }
+
     /// 返回配置的 `terminal.shell`，未设置时返回 `None`。
     ///
-    /// 命令与检测到的某个 shell 相同时沿用其名称（如「Git Bash」）。
+    /// 命令与本机可选的某个 shell 相同时沿用其名称（如「Git Bash」）。
     pub(crate) fn configured_shell(&self) -> Option<ShellChoice> {
         let command = self.config.terminal_shell.as_deref()?;
         let command = command.trim();
         if command.is_empty() {
             return None;
         }
-        let known = self
-            .terminal
-            .shells
-            .iter()
-            .find(|shell| shell.command == command);
+        let known = (self.local_shells().into_iter()).find(|shell| shell.command == command);
         Some(ShellChoice {
-            name: known.map_or_else(|| program_name(command), |shell| shell.name.clone()),
+            name: known.map_or_else(|| program_name(command), |shell| shell.name),
             command: command.to_owned(),
         })
     }
@@ -388,17 +423,22 @@ impl App {
     /// 菜单里的 shell：设置了 `terminal.shell` 时它是默认的，排在最前面。
     ///
     /// 打开的目录在远端主机上时列出那台主机的 shell，登录 shell 排在最前；`terminal.shell` 是
-    /// 本机的命令，对远端不适用。检测完成之前为空。
+    /// 本机的命令，对远端不适用。检测完成之前只有配置的。
     pub(crate) fn terminal_shell_list(&self) -> Vec<ShellChoice> {
         if let Some(at) = self.editor.root().and_then(winc_backend::locate) {
             return crate::app::remote::shells(&at.target);
         }
-        let first = self.configured_shell();
-        let name = first.as_ref().map(|shell| shell.name.clone());
-        let others = (self.terminal.shells.iter())
-            .filter(|shell| Some(&shell.name) != name.as_ref())
-            .cloned();
-        first.into_iter().chain(others).collect()
+        let mut shells = self.local_shells();
+        if let Some(first) = self.configured_shell() {
+            // 与默认 shell 同名而命令不同的，只略去检测到的，用户配置的仍然列出。
+            let custom = &self.config.terminal_shells;
+            shells.retain(|shell| {
+                shell.command != first.command
+                    && (shell.name != first.name || custom.contains_key(&shell.name))
+            });
+            shells.insert(0, first);
+        }
+        shells
     }
 
     /// 正在看的终端在远端主机上、而打开的目录不在那台主机时，返回这个终端的当前目录。
@@ -425,14 +465,38 @@ impl App {
         self.terminal_menu_shells().len() > 1 || self.remote_enabled()
     }
 
-    /// 打开「+」右边的 shell 菜单。
-    pub(in crate::app) fn open_terminal_shell_menu(&mut self) {
-        let menu = (self.hits.terminal.iter()).find(|(_, hit)| *hit == HeaderHit::ShellMenu);
-        let Some(&(menu, _)) = menu else {
+    /// 打开辅助栏右上角的「⋯」更多菜单。
+    pub(in crate::app) fn open_terminal_more_menu(&mut self) {
+        let more = (self.hits.terminal.iter()).find(|(_, hit)| *hit == HeaderHit::More);
+        let Some(&(more, _)) = more else {
             return;
         };
-        let at = menu_below(menu);
-        self.open_button_menu(MenuButton::TerminalShells, MenuTarget::TerminalShells, at);
+        let dock = self.terminal.group_dock(self.terminal.group_at);
+        let aux = self
+            .shown_aux_tab_in(dock)
+            .filter(|_| self.aux_tab_shown_in_group(self.terminal.group_at));
+        let (_, y) = menu_below(more);
+        self.open_button_menu(
+            MenuButton::TerminalMore,
+            MenuTarget::TerminalMore(dock, aux),
+            (more.right(), y),
+        );
+    }
+
+    /// 打开右侧窄栏竖向模式的下拉终端会话列表。
+    pub(in crate::app) fn open_terminal_picker_menu(&mut self) {
+        if self.terminal.tabs.is_empty() {
+            return;
+        }
+        let picker = (self.hits.terminal.iter()).find(|(_, hit)| *hit == HeaderHit::TerminalPicker);
+        let Some(&(picker, _)) = picker else {
+            return;
+        };
+        self.open_button_menu(
+            MenuButton::TerminalPicker,
+            MenuTarget::TerminalPicker,
+            menu_below(picker),
+        );
     }
 
     /// 用菜单里第 `index` 个 shell 新建一个终端标签。菜单列的是别的主机的 shell 时，新终端在
@@ -444,3 +508,6 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

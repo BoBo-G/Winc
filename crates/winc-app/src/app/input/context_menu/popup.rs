@@ -56,6 +56,8 @@ pub(crate) struct PopupCell {
 pub(crate) enum PopupRow {
     /// 分隔线。
     Separator,
+    /// 分组标题，不能选中。
+    Header(String),
     /// 一条命令：文字、左边的图标、快捷键的显示文字、是否可用、是否打勾、是否为可以打勾的选项
     /// 或开关、是否危险样式、编号（同系统菜单的 tag）、文字是否为字体名（见 [`FontSamples`]）。
     Item {
@@ -95,7 +97,7 @@ impl PopupRow {
     /// 是否可以悬停和选中；分隔线和不可用的命令返回 `false`。
     pub(crate) fn selectable(&self) -> bool {
         match self {
-            PopupRow::Separator | PopupRow::Query(_) => false,
+            PopupRow::Separator | PopupRow::Header(_) | PopupRow::Query(_) => false,
             PopupRow::Item { enabled, .. } => *enabled,
             PopupRow::Grid(cells) => !cells.is_empty(),
             PopupRow::Submenu { .. } | PopupRow::Entry { .. } => true,
@@ -138,6 +140,15 @@ pub(crate) struct PopupLevel {
     pub loading: Option<(PathBuf, bool)>,
 }
 
+impl PopupLevel {
+    /// 换上各行 `rows`，清除按原来的各行记下的位置，下一次绘制时重新记下。
+    fn set_rows(&mut self, rows: Vec<PopupRow>) {
+        self.rows = rows;
+        self.row_rects.clear();
+        self.cell_rects.clear();
+    }
+}
+
 /// 窗口内绘制的菜单。
 #[derive(Debug, Clone)]
 pub(crate) struct PopupMenu {
@@ -156,6 +167,9 @@ pub(crate) struct PopupMenu {
     /// 时落在上边界，不遮挡该行，也不切过相邻一行字形的中部；两边都放不下时放在空间较大的一边，
     /// 菜单限在这一边的高度内滚动。见 [`App::align_popup`]；状态栏的菜单附在整个状态栏上。
     pub line: Option<(f32, f32)>,
+    /// 菜单外框下沿的纵坐标（逻辑像素）：设置时菜单放在这条线上方，上方放不下时按 `at` 和
+    /// `line` 的规则放置。
+    pub above: Option<f32>,
     /// 目录菜单：当前文件的路径，展开目录时据此给它的各级上层目录打勾；其他菜单为 `None`。
     pub current: Option<PathBuf>,
     /// 键入的筛选文字；没有筛选时为空。
@@ -186,6 +200,7 @@ impl PopupMenu {
             min_width: 0.0,
             text_x: None,
             line: None,
+            above: None,
             current: None,
             query: String::new(),
             fonts: FontSamples::default(),
@@ -194,20 +209,46 @@ impl PopupMenu {
         }
     }
 
-    /// 换上第一级菜单的各行：收起子菜单，停留的一行超出范围时取消，正在筛选时按新的各行重新筛选。
-    pub(crate) fn replace_rows(&mut self, rows: Vec<PopupRow>) {
+    /// 换上第一级菜单的各行：收起子菜单，正在筛选时按新的各行重新筛选。
+    ///
+    /// 停留的一行按名称找到新的位置（名称相同的几行再比较小字），不再列出时取消停留，正在筛选时
+    /// 改为停在第一个能选的行上。指针 `(x, y)` 就在停留的一行上时位置不变，与点击的一行一致。
+    pub(crate) fn replace_rows(&mut self, rows: Vec<PopupRow>, (x, y): (f32, f32)) {
+        fn label(row: &PopupRow) -> Option<&MenuLabel> {
+            match row {
+                PopupRow::Item { label, .. } => Some(label),
+                _ => None,
+            }
+        }
         self.pressed = None;
+        let hover = self.levels[0].hover;
+        let kept = hover
+            .filter(|_| self.hit(x, y) != Some((0, hover)))
+            .and_then(|row| label(self.levels[0].rows.get(row)?))
+            .cloned();
+        let find = |rows: &[PopupRow]| {
+            let kept = kept.as_ref()?;
+            let named = |row: &PopupRow| {
+                row.selectable() && label(row).is_some_and(|l| l.title == kept.title)
+            };
+            let same = |row: &PopupRow| label(row).is_some_and(|l| l.subtitle == kept.subtitle);
+            (rows.iter().position(|row| named(row) && same(row)))
+                .or_else(|| rows.iter().position(named))
+        };
         self.levels.truncate(1);
         let level = &mut self.levels[0];
-        level.hover = level
-            .hover
-            .filter(|&row| rows.get(row).is_some_and(PopupRow::selectable));
         if self.query.is_empty() {
-            level.rows = rows;
+            level.hover = match kept {
+                Some(_) => find(&rows),
+                None => hover.filter(|&row| rows.get(row).is_some_and(PopupRow::selectable)),
+            };
+            level.set_rows(rows);
         } else {
             self.all = Some(rows);
             let query = std::mem::take(&mut self.query);
             self.set_query(query);
+            let level = &mut self.levels[0];
+            level.hover = find(&level.rows).or(level.hover);
         }
     }
 
@@ -258,7 +299,7 @@ impl PopupMenu {
         };
         self.query = query;
         let level = &mut self.levels[0];
-        level.rows = rows;
+        level.set_rows(rows);
         level.scroll = 0.0;
         level.hover = level.rows.iter().position(PopupRow::selectable);
     }
@@ -518,7 +559,7 @@ impl App {
                 level.loading.as_ref().is_some_and(|(path, _)| *path == dir)
             };
             if let Some(level) = popup.levels.iter_mut().find(waiting) {
-                level.rows = entry_rows(entries);
+                level.set_rows(entry_rows(entries));
                 level.loading = None;
             }
         }
@@ -585,6 +626,9 @@ impl App {
                         checked: false,
                         rows: children,
                     });
+                }
+                MenuEntry::Header(title) => {
+                    rows.push(PopupRow::Header(title.clone()));
                 }
                 MenuEntry::Separator => {
                     // 开头、结尾和连着的分隔线不画。

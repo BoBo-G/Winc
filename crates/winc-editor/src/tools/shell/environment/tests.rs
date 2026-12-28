@@ -60,3 +60,65 @@ fn a_fake_login_shell_is_asked_and_waited_for() {
     let odd = fake_tool(&dir, "odd", "echo hello");
     assert!(login_shell(odd.as_os_str(), SHELL_TIMEOUT).is_err());
 }
+
+#[test]
+fn fnm_path_respects_fnm_dir_order_and_deduplicates() {
+    let make_vars = |pairs: &[(&str, &str)]| -> Vars {
+        pairs
+            .iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+            .collect()
+    };
+    let path_of = |vars: &Vars| -> String {
+        super::super::value_of(vars, "PATH", true)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    // 显式设置非空 FNM_DIR 时只查该目录，不回退到历史残留的 APPDATA\fnm。
+    let mut vars = make_vars(&[
+        ("Path", r"C:\Windows\System32;"),
+        ("FNM_DIR", r"D:\custom-fnm"),
+        ("APPDATA", r"C:\Users\alice\AppData\Roaming"),
+    ]);
+    let appdata_default = Path::new(r"C:\Users\alice\AppData\Roaming")
+        .join("fnm")
+        .join("aliases")
+        .join("default");
+    add_fnm_with(&mut vars, |dir| dir == appdata_default);
+    assert_eq!(path_of(&vars), r"C:\Windows\System32;");
+
+    // FNM_DIR 为空时按 APPDATA\fnm -> USERPROFILE\.fnm 查找，且不产生多余的 `;;`。
+    let mut vars = make_vars(&[
+        ("Path", r"C:\Windows\System32;"),
+        ("FNM_DIR", ""),
+        ("APPDATA", r"C:\Users\alice\AppData\Roaming"),
+        ("USERPROFILE", r"C:\Users\alice"),
+    ]);
+    add_fnm_with(&mut vars, |dir| dir == appdata_default);
+    assert_eq!(
+        path_of(&vars),
+        format!(r"C:\Windows\System32;{}", appdata_default.display())
+    );
+
+    // 已在 PATH 中（不同大小写、带引号与末尾斜杠）时不重复追加；PATH 为空时不带前导 `;`。
+    let mut vars = make_vars(&[
+        (
+            "Path",
+            &format!(r#""{}\""#, appdata_default.display()).to_uppercase(),
+        ),
+        ("APPDATA", r"C:\Users\alice\AppData\Roaming"),
+    ]);
+    let before = path_of(&vars);
+    add_fnm_with(&mut vars, |dir| dir == appdata_default);
+    assert_eq!(path_of(&vars), before);
+
+    let mut empty_path = make_vars(&[("Path", ""), ("USERPROFILE", r"C:\Users\alice")]);
+    let legacy = Path::new(r"C:\Users\alice")
+        .join(".fnm")
+        .join("aliases")
+        .join("default");
+    add_fnm_with(&mut empty_path, |dir| dir == legacy);
+    assert_eq!(path_of(&empty_path), legacy.display().to_string());
+}

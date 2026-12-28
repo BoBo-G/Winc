@@ -68,7 +68,7 @@ pub fn app(target: Option<&str>, prebuilt: bool) -> Result<(PathBuf, String), St
     std::fs::copy(built.join("winc"), contents.join("MacOS/winc")).map_err(io)?;
     std::fs::copy(built.join("winc-pty"), &helper).map_err(io)?;
     // 主程序不链接 Sparkle，运行时从 `Contents/Frameworks` 加载；没有更新配置时也带着。
-    sparkle::embed(&contents)?;
+    sparkle::embed(&contents, &app_arch(&app)?)?;
     let updates = sparkle::UpdateConfig::load();
     // 图标必须在签名之前放进去：签名会封存 Resources 里的全部文件。
     let icon = contents.join("Resources").join(format!("{ICON_NAME}.icns"));

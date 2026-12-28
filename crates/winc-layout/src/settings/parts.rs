@@ -153,7 +153,7 @@ impl SettingsLayout {
                 } else if parts.plus.contains(x, y) {
                     Some(SettingsPart::Increase(row.setting))
                 } else {
-                    None
+                    (row.setting.is_font_weight()).then_some(SettingsPart::Field(row.setting))
                 }
             }
             SettingControl::Themes => (0..THEME_CHOICES.len())

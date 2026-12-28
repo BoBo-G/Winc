@@ -197,7 +197,7 @@ pub fn delivery() -> Option<Delivery> {
     clippy::disallowed_methods,
     reason = "只访问本机：程序自身和 pacman 的数据库在本机"
 )]
-fn from_pacman() -> bool {
+pub(crate) fn from_pacman() -> bool {
     cfg!(unix)
         && std::env::current_exe().is_ok_and(|exe| exe == Path::new("/usr/bin/winc"))
         && std::fs::read_dir("/var/lib/pacman/local").is_ok_and(|entries| {
@@ -210,7 +210,7 @@ fn from_pacman() -> bool {
 /// 程序 `exe` 是否由 Scoop 安装：Scoop 在所装程序的目录里留下安装记录，新版叫
 /// `scoop-install.json`，旧版叫 `install.json` 和 `manifest.json`。
 #[allow(clippy::disallowed_methods, reason = "只访问本机：程序自身所在的目录")]
-fn from_scoop(exe: &Path) -> bool {
+pub(crate) fn from_scoop(exe: &Path) -> bool {
     let Some(dir) = exe.parent() else {
         return false;
     };
@@ -585,6 +585,12 @@ pub fn newer(version: &str, current: &str) -> bool {
 #[cfg(windows)]
 pub(crate) fn installed_per_user() -> bool {
     matches!(installer::current_kind(), Some(installer::Kind::Nsis))
+}
+
+/// 返回主程序旁的安装包类型名称（`nsis` / `msi`）；便携版返回 `None`。
+#[cfg(windows)]
+pub(crate) fn installer_kind(exe: &Path) -> Option<&'static str> {
+    installer::kind_at(exe).map(installer::Kind::name)
 }
 
 #[cfg(unix)]

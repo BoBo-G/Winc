@@ -33,6 +33,9 @@ pub(super) fn draw_header(
                 icons::refresh_turned(frame, c, icons::spin_turn(), color, header);
             }
             CommitTarget::Refresh => icons::refresh(frame, c, color, header),
+            CommitTarget::CollapseAll if app.commit_all_collapsed() => {
+                icons::expand_all(frame, c, color, header);
+            }
             CommitTarget::CollapseAll => icons::collapse_all(frame, c, color, header),
             _ => icons::more(frame, c, color, header),
         }
@@ -362,7 +365,7 @@ pub(super) fn draw_banner(
     };
     let p = &*app.palette;
     let clip = app.layout.sidebar.intersect(rect);
-    let unresolved = status.unresolved.len();
+    let unresolved = status.unresolved.len() + status.unmarked_conflicts().count();
     let conflicted = status
         .entries
         .iter()

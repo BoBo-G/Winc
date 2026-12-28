@@ -151,9 +151,25 @@ async function main() {
     return;
   }
   const gh = (args, input) => execFileSync("gh", args, { encoding: "utf8", input, maxBuffer: 16 * 1024 * 1024 });
-  // Resolve the actual tag, including annotated tags, never a same-named branch.
-  const commit = JSON.parse(gh(["api", `repos/${repository}/commits/${encodeURIComponent(`refs/tags/${tag}`)}`]));
-  if (commit.sha !== sha) throw new Error(`${tag} moved since the build started (${sha} -> ${commit.sha})`);
+  const ref = process.env.GITHUB_REF ?? "";
+  let tagSha = null;
+  try {
+    // Resolve the actual tag, including annotated tags, never a same-named branch.
+    const commit = JSON.parse(gh(["api", `repos/${repository}/commits/${encodeURIComponent(`refs/tags/${tag}`)}`]));
+    tagSha = commit.sha;
+  } catch {
+    tagSha = null;
+  }
+  const untaggedMain = ref === "refs/heads/main";
+  if (ref === `refs/tags/${tag}`) {
+    if (!tagSha) throw new Error(`${tag} does not exist on GitHub`);
+    if (tagSha !== sha) throw new Error(`${tag} moved since the build started (${sha} -> ${tagSha})`);
+  } else if (untaggedMain) {
+    if (publish) throw new Error("--publish requires a tag ref; main builds always assemble a draft release");
+    if (tagSha) throw new Error(`${tag} is already tagged on GitHub (${tagSha}); raise VERSION before releasing`);
+  } else {
+    throw new Error(`refusing to publish ${tag} from ${ref || "(unknown ref)"}; expected refs/heads/main or refs/tags/${tag}`);
+  }
   const pages = JSON.parse(gh(["api", `repos/${repository}/releases?per_page=100`, "--paginate", "--slurp"]));
   const allReleases = pages.flat();
   let release = existingDraft(allReleases, tag);
@@ -161,14 +177,46 @@ async function main() {
   if (unexpected.length) {
     throw new Error(`draft contains assets outside this build; remove or reconcile them before retrying: ${unexpected.map(({ name }) => name).join(", ")}`);
   }
+  let needsManualTarget = false;
+  const upsertDraft = (method, endpoint, payload) => {
+    try {
+      return JSON.parse(gh(["api", "--method", method, endpoint, "--input", "-"], JSON.stringify(payload)));
+    } catch (error) {
+      const detail = `${error.message ?? ""}\n${error.stderr ?? ""}`;
+      if (untaggedMain && payload.target_commitish && /403|Resource not accessible by integration/i.test(detail)) {
+        // GITHUB_TOKEN cannot set `target_commitish` when the commit modifies `.github/workflows/*`.
+        // Retry without `target_commitish` so all verified assets and checksums still land in the draft.
+        const { target_commitish: _omitted, ...fallback } = payload;
+        needsManualTarget = true;
+        console.warn(`::warning::GITHUB_TOKEN could not set target_commitish=${sha} (likely workflow changes). Verify the draft Target is set to main (${sha.slice(0, 12)}) before publishing.`);
+        return JSON.parse(gh(["api", "--method", method, endpoint, "--input", "-"], JSON.stringify(fallback)));
+      }
+      throw error;
+    }
+  };
   if (!release) {
-    // The tag already exists and was verified above. An explicit target_commitish
-    // can require workflow-write permission, which GITHUB_TOKEN cannot grant.
+    // On `refs/heads/main`, the Git tag does not exist yet: setting `target_commitish` to the
+    // immutable commit SHA keeps the release in Draft without publishing a tag, and GitHub creates
+    // the tag atomically when a maintainer publishes the draft.
     const body = {
       tag_name: tag, name: tag, draft: true,
       prerelease: version.includes("-"), body: releaseNotes(version, { tag, repository }),
+      ...(untaggedMain ? { target_commitish: sha } : {}),
     };
-    release = JSON.parse(gh(["api", "--method", "POST", `repos/${repository}/releases`, "--input", "-"], JSON.stringify(body)));
+    release = upsertDraft("POST", `repos/${repository}/releases`, body);
+  } else if (untaggedMain) {
+    // Only PATCH when needed; always include `tag_name` because PATCHing an untagged draft without
+    // it resets `tag_name` to `untagged-<hash>`.
+    const needsTarget = release.target_commitish !== sha;
+    const needsBody = !release.body?.trim();
+    if (needsTarget || needsBody) {
+      const patch = {
+        tag_name: tag,
+        ...(needsTarget ? { target_commitish: sha } : {}),
+        ...(needsBody ? { body: releaseNotes(version, { tag, repository }) } : {}),
+      };
+      release = upsertDraft("PATCH", `repos/${repository}/releases/${release.id}`, patch);
+    }
   }
   gh(["release", "upload", tag, ...files.map((name) => join(directory, name)), "--repo", repository, "--clobber"]);
   if (publish) {
@@ -191,7 +239,10 @@ async function main() {
   }
   console.log(`${publish ? "Nightly prerelease published" : "Draft release ready"}: ${release.html_url}`);
   if (process.env.GITHUB_STEP_SUMMARY) {
-    appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${publish ? "Nightly prerelease" : "Draft release"}: ${release.html_url}\n\nBuilt from ${sha}; uploaded ${files.length} files.\n`);
+    const warning = needsManualTarget
+      ? `\n\n> **Action required before publishing**: \`GITHUB_TOKEN\` could not set \`target_commitish\` (commit touched \`.github/workflows/\`). Confirm the draft's **Target** is set to \`main\` (\`${sha.slice(0, 12)}\`) before clicking Publish.\n`
+      : "";
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${publish ? "Nightly prerelease" : "Draft release"}: ${release.html_url}\n\nBuilt from ${sha}; uploaded ${files.length} files.${warning}\n`);
   }
 }
 

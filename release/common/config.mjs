@@ -32,24 +32,44 @@ export const channelBase = (version) => {
   return `https://winc.si/releases${channel === "stable" ? "" : `/${channel}`}`;
 };
 
-function releaseConfig({ version, thumbprint, key }) {
+const DEFAULT_TELEMETRY_ENDPOINT = "https://api.winc.si/api/v1/telemetry";
+
+function releaseConfig({ version, thumbprint, key, telemetryEndpoint }) {
   if (thumbprint && !/^[0-9A-Fa-f]{40}$/.test(thumbprint)) throw new Error("--thumbprint must be a 40-digit SHA-1 certificate thumbprint");
+  const rawEndpoint = telemetryEndpoint?.trim();
+  const lower = rawEndpoint?.toLowerCase();
+  const endpoint = lower === "off" || lower === "none"
+    ? ""
+    : (rawEndpoint || DEFAULT_TELEMETRY_ENDPOINT);
+  if (endpoint && !/^https:\/\/[^\s"'\\@]+$/.test(endpoint)) {
+    throw new Error(`invalid WINC_TELEMETRY_ENDPOINT: ${endpoint}`);
+  }
   return {
     version, channel: channelOf(version), productName: "winc", identifier: "com.deeix.winc",
     msiVersion: msiVersion(version), certificateThumbprint: thumbprint?.toUpperCase() ?? "",
     updateChannels: `${channelOf(version)}=${channelBase(version)}`, updatePublicKey: publicKey(key),
+    telemetryEndpoint: endpoint,
   };
 }
 
 function main() {
   const args = process.argv.slice(2);
   const value = (flag) => args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined;
-  const config = releaseConfig({ version: version(), thumbprint: value("--thumbprint"), key: signingKey() });
+  const config = releaseConfig({
+    version: version(),
+    thumbprint: value("--thumbprint"),
+    key: signingKey(),
+    telemetryEndpoint: process.env.WINC_TELEMETRY_ENDPOINT,
+  });
   if (value("--output")) writeFileSync(value("--output"), `${JSON.stringify(config)}\n`);
   else process.stdout.write(`${JSON.stringify(config)}\n`);
   if (process.env.GITHUB_ENV) {
-    appendFileSync(process.env.GITHUB_ENV,
-      `WINC_UPDATE_CHANNELS=${config.updateChannels}\nWINC_UPDATE_PUBLIC_KEY=${config.updatePublicKey}\n`);
+    let envLines =
+      `WINC_UPDATE_CHANNELS=${config.updateChannels}\nWINC_UPDATE_PUBLIC_KEY=${config.updatePublicKey}\n`;
+    if (config.telemetryEndpoint) {
+      envLines += `WINC_TELEMETRY_ENDPOINT=${config.telemetryEndpoint}\n`;
+    }
+    appendFileSync(process.env.GITHUB_ENV, envLines);
   }
 }
 

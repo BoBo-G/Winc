@@ -1,0 +1,389 @@
+name: Release · Finalize
+
+# Complete a release after signing one or both macOS DMGs locally:
+#   1. Download `macos-unsigned-{arm64,x64}` from the failed `Release` run (or sign your own copy).
+#   2. Sign and notarize locally into `Winc-<version>-macos-{arm64,x64}.dmg` and upload them to the
+#      draft release for `v<version>`.
+#   3. Run this workflow with `run_id` (the `Release` workflow run ID). Leave `release_tag` empty
+#      for standard `main` draft releases (where the public tag does not exist yet), or pass a tag
+#      explicitly (e.g. a nightly tag).
+#
+# For each macOS architecture, CI reuses `release-assets-macos-<arch>` from `run_id` when it
+# already succeeded; otherwise it downloads the locally signed DMG from the draft release, runs
+# strict Developer ID + notarization + Gatekeeper + remote-server-manifest verification on macOS,
+# signs and cross-verifies the Sparkle appcast, merges the Linux/Windows/Server assets from
+# `run_id`, recomputes SHA256SUMS, and updates the draft release (pinning `target_commitish` to
+# `run_id`'s commit so GitHub creates the public tag atomically only when published).
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "Workflow run ID of the Release run (leave empty to auto-select the latest matching run)"
+        required: false
+        type: string
+        default: ""
+      release_tag:
+        description: "Optional tag (e.g. v0.4.0); leave empty to finalize the current main draft release"
+        required: false
+        type: string
+        default: ""
+      macos_runner:
+        description: "Runner for macOS verification and appcast signing; auto follows RELEASE_MACOS_RUNNER"
+        type: choice
+        options: [auto, github, avrea]
+        default: auto
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-finalize-${{ inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    name: Dispatch finalize on release ref
+    if: >-
+      github.repository == 'DEEIX-AI/Winc'
+      && github.ref != 'refs/heads/main' && github.ref_type != 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RUN_ID: ${{ inputs.run_id }}
+          MACOS_RUNNER: ${{ inputs.macos_runner }}
+        run: |
+          set -euo pipefail
+          target_ref="refs/heads/main"
+          if [[ -n "$RELEASE_TAG" ]] && gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+            target_ref="refs/tags/$RELEASE_TAG"
+          fi
+          gh workflow run release-finalize.yml --ref "$target_ref" \
+            -f run_id="$RUN_ID" \
+            -f release_tag="$RELEASE_TAG" \
+            -f macos_runner="$MACOS_RUNNER"
+          echo "Finalize for run ${RUN_ID:-auto} dispatched on $target_ref." >> "$GITHUB_STEP_SUMMARY"
+
+  prepare:
+    name: Prepare shared inputs
+    if: >-
+      github.repository == 'DEEIX-AI/Winc'
+      && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+    uses: ./.github/workflows/release-prepare.yml
+    with:
+      release-tag: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+      publish-main: ${{ github.ref == 'refs/heads/main' }}
+
+  validate:
+    name: Validate source release run
+    needs: prepare
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run-id: ${{ steps.check.outputs.run-id }}
+      run-sha: ${{ steps.check.outputs.run-sha }}
+      has-macos-arm64: ${{ steps.check.outputs.has-macos-arm64 }}
+      has-macos-x64: ${{ steps.check.outputs.has-macos-x64 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Verify source Release run and inspect artifacts
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source-sha }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'JS'
+          import { execFileSync } from "node:child_process";
+          import { appendFileSync } from "node:fs";
+          import { workspaceVersion } from "./release/common/version.mjs";
+
+          const gh = (args) => execFileSync("gh", args, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+          const repo = process.env.GH_REPO;
+          const sourceSha = process.env.SOURCE_SHA;
+          const currentVersion = workspaceVersion();
+          const required = [
+            "remote-servers",
+            "remote-servers-windows",
+            "release-assets-servers",
+            "release-assets-linux-x64",
+            "release-assets-linux-arm64",
+            "release-assets-windows-x64",
+            "release-assets-windows-arm64",
+          ];
+
+          const isCompatibleSha = (runSha) => {
+            if (!/^[0-9a-f]{40}$/.test(runSha ?? "")) return false;
+            if (runSha === sourceSha) return true;
+            if (process.env.GITHUB_REF !== "refs/heads/main") return false;
+            try {
+              execFileSync("git", ["merge-base", "--is-ancestor", runSha, "HEAD"], { stdio: "ignore" });
+              const runVersion = execFileSync("git", ["show", `${runSha}:VERSION`], { encoding: "utf8" }).trim();
+              return runVersion === currentVersion;
+            } catch {
+              return false;
+            }
+          };
+
+          const artifactNames = (runId) => {
+            const pages = JSON.parse(gh(["api", `repos/${repo}/actions/runs/${runId}/artifacts?per_page=100`, "--paginate", "--slurp"]));
+            return new Set(
+              pages.flatMap((page) => page.artifacts ?? [])
+                .filter((artifact) => !artifact.expired)
+                .map((artifact) => artifact.name),
+            );
+          };
+
+          let run;
+          let names;
+          const requested = (process.env.RUN_ID ?? "").trim();
+          if (requested) {
+            if (!/^[0-9]+$/.test(requested)) throw new Error("run_id must be a numeric workflow run ID");
+            run = JSON.parse(gh(["api", `repos/${repo}/actions/runs/${requested}`]));
+            if (run.path !== ".github/workflows/release.yml") {
+              throw new Error(`run ${run.id} is ${run.path}, expected .github/workflows/release.yml`);
+            }
+            if (!isCompatibleSha(run.head_sha)) {
+              throw new Error(`run ${run.id} built ${run.head_sha}, which does not match release commit ${sourceSha} / VERSION ${currentVersion}`);
+            }
+            names = artifactNames(run.id);
+            const missing = required.filter((name) => !names.has(name));
+            if (missing.length) {
+              throw new Error(`run ${run.id} is missing required artifacts: ${missing.join(", ")}`);
+            }
+          } else {
+            const query = process.env.GITHUB_REF === "refs/heads/main" ? "branch=main&per_page=20" : "per_page=20";
+            const list = JSON.parse(gh(["api", `repos/${repo}/actions/workflows/release.yml/runs?${query}`]));
+            for (const candidate of list.workflow_runs ?? []) {
+              if (!isCompatibleSha(candidate.head_sha)) continue;
+              const candidateNames = artifactNames(candidate.id);
+              if (required.every((name) => candidateNames.has(name))) {
+                run = candidate;
+                names = candidateNames;
+                break;
+              }
+            }
+            if (!run) {
+              throw new Error(`no recent Release run found for VERSION ${currentVersion} with all required non-macOS artifacts`);
+            }
+          }
+
+          const hasArm64 = names.has("release-assets-macos-arm64");
+          const hasX64 = names.has("release-assets-macos-x64");
+          appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            `run-id=${run.id}\nrun-sha=${run.head_sha}\nhas-macos-arm64=${hasArm64}\nhas-macos-x64=${hasX64}\n`,
+          );
+          appendFileSync(
+            process.env.GITHUB_STEP_SUMMARY,
+            `Validated Release run \`${run.id}\` (${run.head_sha.slice(0, 12)}${requested ? "" : ", auto-selected"}).\n\n- macOS arm64: ${hasArm64 ? "reuse CI artifact" : "verify locally signed DMG from draft release"}\n- macOS x64: ${hasX64 ? "reuse CI artifact" : "verify locally signed DMG from draft release"}\n`,
+          );
+          JS
+
+  verify-macos:
+    name: Verify macOS (${{ matrix.arch }})
+    needs: [prepare, validate]
+    runs-on: >-
+      ${{ (inputs.macos_runner == 'avrea'
+      || (inputs.macos_runner != 'github' && vars.RELEASE_MACOS_RUNNER == 'avrea'))
+      && 'avrea-macos-26-8-vcpu' || 'macos-26' }}
+    environment:
+      name: ${{ needs.prepare.outputs.channel == 'nightly' && 'nightly' || 'release' }}
+      deployment: false
+    timeout-minutes: 30
+    # GitHub's REST API hides draft releases from tokens with `contents: read`; `contents: write`
+    # is required solely to list and download assets from the draft release.
+    permissions:
+      contents: write
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
+    env:
+      CARGO_INCREMENTAL: 0
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.arch == 'arm64' && 'aarch64-apple-darwin' || 'x86_64-apple-darwin' }}
+      REUSE_CI_ARTIFACT: ${{ needs.validate.outputs[format('has-macos-{0}', matrix.arch)] }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - name: Reuse verified macOS release assets from source run
+        if: env.REUSE_CI_ARTIFACT == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ needs.validate.outputs.run-id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-assets"
+          gh run download "$RUN_ID" -n "release-assets-macos-$ARCH" -D "$RUNNER_TEMP/release-assets"
+      - uses: ./.github/actions/build-setup
+        if: env.REUSE_CI_ARTIFACT != 'true'
+        with:
+          target: aarch64-apple-darwin
+          source-sha: ${{ needs.prepare.outputs.source-sha }}
+      - name: Download remote servers from source run
+        if: env.REUSE_CI_ARTIFACT != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ needs.validate.outputs.run-id }}
+        run: |
+          mkdir -p target/remote-server
+          for artifact in remote-servers remote-servers-windows; do
+            gh run download "$RUN_ID" -n "$artifact" -D target/remote-server
+          done
+          node release/common/servers.mjs manifest --dir target/remote-server
+      - name: Download locally signed DMG from draft release
+        if: env.REUSE_CI_ARTIFACT != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release-tag }}
+        run: |
+          set -euo pipefail
+          version="$(node release/common/version.mjs)"
+          name="Winc-$version-macos-$ARCH.dmg"
+          bundle="target/$TARGET/release/bundle"
+          mkdir -p "$bundle/dmg"
+          asset_id="$(gh api "repos/$GH_REPO/releases?per_page=100" --paginate --slurp | ASSET_NAME="$name" node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const releases = JSON.parse(readFileSync(0, "utf8")).flat();
+            const matches = releases.filter((r) => r.tag_name === process.env.RELEASE_TAG);
+            if (matches.length !== 1) throw new Error(`expected one draft release for ${process.env.RELEASE_TAG}, found ${matches.length}`);
+            if (!matches[0].draft) throw new Error(`${process.env.RELEASE_TAG} is already published`);
+            const asset = (matches[0].assets ?? []).find((a) => a.name === process.env.ASSET_NAME);
+            if (!asset) throw new Error(`missing ${process.env.ASSET_NAME} in draft release ${process.env.RELEASE_TAG}`);
+            process.stdout.write(String(asset.id));
+          ')"
+          gh api -H "Accept: application/octet-stream" "repos/$GH_REPO/releases/assets/$asset_id" > "$bundle/dmg/$name"
+          [[ -s "$bundle/dmg/$name" ]] || { echo "::error::Downloaded DMG is empty"; exit 1; }
+      - name: Verify locally signed DMG
+        if: env.REUSE_CI_ARTIFACT != 'true'
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          version="$(node release/common/version.mjs)"
+          dmg="target/$TARGET/release/bundle/dmg/Winc-$version-macos-$ARCH.dmg"
+          mount="$(mktemp -d)"
+          trap 'hdiutil detach -quiet "$mount" || hdiutil detach -force -quiet "$mount" || true; rmdir "$mount" 2>/dev/null || true' EXIT
+          hdiutil attach -nobrowse -noautoopen -readonly -quiet -mountpoint "$mount" "$dmg"
+          apps=("$mount"/*.app)
+          ((${#apps[@]} == 1)) && [[ -d "${apps[0]}" ]] || { echo "::error::Expected one .app in $dmg"; exit 1; }
+          app="${apps[0]}"
+          team="$(codesign -dv "$app" 2>&1 | sed -n 's/^TeamIdentifier=//p' || true)"
+          [[ "$team" =~ ^[A-Z0-9]{10}$ ]] || {
+            echo "::error::The DMG in the draft release is not signed with a Developer ID team (got '${team:-none}')"
+            exit 1
+          }
+          # Confirm the locally signed app matches the exact remote-server hashes built by the source run.
+          LC_ALL=C grep -aqF -- "$WINC_REMOTE_SERVERS" "$app/Contents/MacOS/winc" || {
+            echo "::error::The locally signed winc binary does not match the WINC_REMOTE_SERVERS manifest from run ${{ needs.validate.outputs.run-id }}"
+            exit 1
+          }
+          hdiutil detach -quiet "$mount"
+          rmdir "$mount"
+          trap - EXIT
+          APPLE_TEAM_ID="$team" bash release/macos/package.sh verify "$TARGET"
+      - name: Sign the update feed
+        if: env.REUSE_CI_ARTIFACT != 'true'
+        env:
+          WINC_UPDATE_PRIVATE_KEY: ${{ secrets.WINC_UPDATE_PRIVATE_KEY }}
+        run: bash release/macos/package.sh appcast "$TARGET"
+      - name: Stage release assets
+        if: env.REUSE_CI_ARTIFACT != 'true'
+        run: |
+          node release/common/collect-assets.mjs --platform "macos-$ARCH" \
+            --bundle "target/$TARGET/release/bundle" --out "$RUNNER_TEMP/release-assets"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-assets-macos-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release-assets
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    name: Assemble draft release
+    needs: [prepare, validate, verify-macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - name: Verify publication source
+        env:
+          SOURCE_SHA: ${{ needs.prepare.outputs.source-sha }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release-tag }}
+        run: node release/common/source.mjs
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26.12.1"
+          package-manager-cache: false
+      - name: Download verified macOS release assets
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-assets-macos-*
+          path: release-assets
+          merge-multiple: true
+      - name: Download Linux, Windows, and server assets from source run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ needs.validate.outputs.run-id }}
+        run: |
+          set -euo pipefail
+          for artifact in \
+            release-assets-servers \
+            release-assets-linux-x64 \
+            release-assets-linux-arm64 \
+            release-assets-windows-x64 \
+            release-assets-windows-arm64; do
+            gh run download "$RUN_ID" -n "$artifact" -D release-assets
+          done
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release-tag }}
+          SOURCE_SHA: ${{ needs.validate.outputs.run-sha }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+        run: |
+          args=(--tag "$RELEASE_TAG" --sha "$SOURCE_SHA" --dir release-assets)
+          if [[ "$CHANNEL" == nightly ]]; then
+            args+=(--publish --keep-nightly 14)
+          fi
+          node release/common/publish.mjs "${args[@]}"
+      - name: Notify Winc.si for nightly release
+        if: needs.prepare.outputs.channel == 'nightly'
+        env:
+          GH_TOKEN: ${{ secrets.WINC_SITE_DISPATCH_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.release-tag }}
+        run: |
+          if [[ -z "${GH_TOKEN:-}" ]]; then
+            echo "::notice::WINC_SITE_DISPATCH_TOKEN is not set; skipping automatic Winc.si dispatch."
+            exit 0
+          fi
+          gh api --method POST repos/DEEIX-AI/Winc.si/dispatches \
+            -f event_type=winc-release \
+            -f "client_payload[tag]=$TAG"

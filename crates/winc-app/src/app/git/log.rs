@@ -65,6 +65,7 @@ use winc_editor::{DocumentId, LARGE_FILE};
 use winc_i18n::t;
 use winit::keyboard::{Key, NamedKey};
 
+use super::branch::run_switch;
 use super::unusable;
 use crate::app::input::context_menu::{MenuCommand, MenuTarget};
 use crate::app::{App, Focus, UserEvent};
@@ -276,8 +277,8 @@ pub enum LogConfirmed {
     DeleteTag(String, winc_editor::git::TagTarget),
     /// 移除一个远程仓库。
     RemoveRemote(String),
-    /// 删除范围里的第一个提交，之后的提交重新应用（[`App::drop_commit`]）。
-    DropCommit(Box<winc_editor::git::RebasePlan>),
+    /// 删除范围里指定的提交，其余提交重新应用（[`App::drop_commit`]）。
+    DropCommit(Box<winc_editor::git::RebasePlan>, Vec<String>),
 }
 
 /// 一个提交上的本地分支；签出时优先签出该分支，不进入分离的 `HEAD`。
@@ -295,6 +296,12 @@ pub(crate) fn history_title(path: &Path) -> String {
 
 /// 后台返回的结果。
 enum Loaded {
+    /// 远端单文件按需查找所属 Git 仓库的结果。
+    HistoryRoot {
+        path: PathBuf,
+        lines: Option<(usize, usize)>,
+        root: Option<PathBuf>,
+    },
     Choices {
         cancel: Cancel,
         result: Result<Vec<String>, String>,
@@ -314,6 +321,15 @@ enum Loaded {
         generation: u64,
         result: Result<Vec<Commit>, String>,
         stream: Option<RepositoryLog>,
+        unmerged: Option<std::collections::HashSet<String>>,
+        /// 第一批提交（`skip == 0`）的实际耗时，用于判断是否提示建立 `commit-graph` 索引。
+        elapsed: Option<Duration>,
+    },
+    /// 在后台为本地仓库建立 `commit-graph` 索引的结果。
+    CommitGraph {
+        root: PathBuf,
+        cancel: Cancel,
+        result: Result<(), String>,
     },
     /// 从头读取时按提交号找到的提交（[`RepositoryLog::take_pinned`]），先于第一批交回。
     Pinned {
@@ -625,8 +641,15 @@ pub(crate) struct LogState {
     /// 条件变了而后台仍在读取作废的一批时取消，不必等它读完这一批（按说明筛选时可能要走完整段
     /// 历史）才按新的条件读取。
     reading: HashMap<DocumentId, Cancel>,
-    /// 全部分支日志首次加载时等待仓库状态，以便定位 HEAD。
-    waiting_head: bool,
+    /// 不可见（面板收起或非当前标签）时跳过立即重拉的日志文档，重新可见时再按需刷新。
+    dirty: HashSet<DocumentId>,
+    /// 最近查看过的单仓库默认日志缓存（按最近使用顺序，最多保留 3 个仓库），
+    /// 多仓库来回切换时直接恢复，避免反复重扫提交历史。
+    repo_cache: Vec<CachedLogView>,
+    /// 本次会话中已提示过建立 `commit-graph` 索引的仓库，避免重复弹窗打扰。
+    commit_graph_prompted: HashSet<PathBuf>,
+    /// 正在后台建立 `commit-graph` 索引的仓库与取消句柄。
+    commit_graph_building: Option<(PathBuf, Cancel)>,
     /// 详情栏中已折行的提交说明，绘制时填入（见 [`Wrapped`]）。
     pub(crate) wrapped: std::cell::RefCell<Option<std::rc::Rc<Wrapped>>>,
     /// 选中提交在已读取的提交中的子提交，绘制详情时填入（见 [`Children`]）。
@@ -643,6 +666,14 @@ pub(super) struct Children {
     parent: CommitKey,
     /// 子提交的完整提交号，按日志中的顺序。
     oids: Rc<[String]>,
+}
+
+/// 缓存的单仓库默认日志快照，切回最近查看过的仓库时瞬间恢复。
+pub(super) struct CachedLogView {
+    pub root: PathBuf,
+    pub head: Option<String>,
+    pub view: LogView,
+    pub scroll: f64,
 }
 
 /// 详情栏中已折行的提交说明：各行在原文中的字节范围。
@@ -732,7 +763,10 @@ impl Default for LogState {
             branches_due: None,
             streams: HashMap::new(),
             reading: HashMap::new(),
-            waiting_head: false,
+            dirty: HashSet::new(),
+            repo_cache: Vec::new(),
+            commit_graph_prompted: HashSet::new(),
+            commit_graph_building: None,
             wrapped: Default::default(),
             children: Default::default(),
         }
@@ -1209,14 +1243,7 @@ impl App {
                 let target = name.clone();
                 self.git_operate(
                     t!("git-op-checkout", name = target.as_str()),
-                    move |git, root| {
-                        let args: &[&str] = if is_remote {
-                            &["switch", "--track", "--end-of-options", &target]
-                        } else {
-                            &["switch", "--end-of-options", &target]
-                        };
-                        git.operate(root, args)
-                    },
+                    move |git, root| run_switch(git, root, &target, &target, is_remote),
                 );
             }
             Ref::Tag(name) => {

@@ -196,6 +196,11 @@ fn hang_up(master: File, shell: libc::pid_t, ended: BorrowedFd<'_>) {
         }
         thread::sleep(HANGUP_POLL);
     }
+    // shell 退出后，同组的子进程仍可忽略挂断。保留组长的进程号直到宽限期结束。
+    if signal_group(shell, 0) {
+        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        signal_group(shell, libc::SIGKILL);
+    }
 }
 
 /// 向进程组 `group` 发信号，返回组中是否有进程。信号 0 只检查，不发送。

@@ -54,6 +54,7 @@ jobs:
       - name: Configure build
         env:
           WINC_UPDATE_PRIVATE_KEY: ${{ secrets.WINC_UPDATE_PRIVATE_KEY }}
+          WINC_TELEMETRY_ENDPOINT: ${{ vars.WINC_TELEMETRY_ENDPOINT }}
         run: |
           node release/common/config.mjs --output "$RUNNER_TEMP/build-config.json"
       # The packages do not carry the remote servers. The build records their sizes and SHA-256

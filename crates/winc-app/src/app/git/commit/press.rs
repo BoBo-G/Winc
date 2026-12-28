@@ -108,7 +108,9 @@ impl App {
                 self.git.commit.refreshed = Some(Instant::now());
                 self.git_refresh();
             }
-            CommitTarget::CollapseAll => self.set_all_commit_collapsed(true),
+            CommitTarget::CollapseAll => {
+                self.set_all_commit_collapsed(!self.commit_all_collapsed());
+            }
             CommitTarget::More => {
                 let tools = self.commit_parts().tools;
                 let more = tools.iter().find(|(_, t)| *t == CommitTarget::More);

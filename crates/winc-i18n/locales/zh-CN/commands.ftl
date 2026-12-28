@@ -20,6 +20,7 @@ cmd-jump-history = 显示跳转历史
 cmd-settings = 设置
 cmd-export-settings = 导出设置…
 cmd-open-config = 打开全局配置文件
+cmd-open-project-config = 打开项目配置文件
 cmd-import-settings = 导入设置…
 cmd-release-notes = 更新日志
 cmd-recent-notices = 最近的提示
@@ -57,6 +58,7 @@ cmd-split-down = 向下拆分
 cmd-move-to-split-right = 移到右侧新窗格
 cmd-move-to-split-down = 移到下方新窗格
 cmd-move-to-new-window = 移到新窗口
+cmd-copy-to-new-window = 复制到新窗口
 cmd-move-to-other-window = 移到其他窗口…
 cmd-unsplit = 合并全部窗格
 cmd-next-pane = 下一个窗格
@@ -84,6 +86,7 @@ cmd-tab-6 = 转到第 6 个标签页
 cmd-tab-7 = 转到第 7 个标签页
 cmd-tab-8 = 转到第 8 个标签页
 cmd-tab-9 = 转到第 9 个标签页
+cmd-tab-last = 转到最后一个标签页
 cmd-switch-tab = 按最近使用切换标签页
 cmd-switch-tab-back = 按最近使用反向切换标签页
 cmd-close-folder = 关闭目录
@@ -157,6 +160,8 @@ cmd-insert-line-break = 插入换行，光标不动
 cmd-insert-line-below = 在下方插入行
 cmd-insert-line-above = 在上方插入行
 cmd-scroll-to-center = 光标所在行滚到中间
+cmd-scroll-line-up = 向上滚动一行
+cmd-scroll-line-down = 向下滚动一行
 cmd-indent-lines = 增加缩进
 cmd-outdent-lines = 减少缩进
 cmd-move-lines-up = 向上移动行
@@ -254,7 +259,7 @@ cmd-find-in-folder = 在目录中查找…
 cmd-collapse-all-folders = 折叠所有目录
 cmd-toggle-sidebar = 显示或隐藏侧栏
 cmd-focus-sidebar = 聚焦到侧栏
-cmd-show-files = 显示文件
+cmd-show-files = 显示或隐藏文件
 cmd-show-outline = 显示或隐藏大纲
 cmd-toggle-problems = 显示或隐藏问题面板
 cmd-open-in-browser = 在浏览器中打开
@@ -399,6 +404,10 @@ cmd-toggle-preview = 切换预览
 cmd-show-preview-source = 仅显示源代码
 cmd-show-preview-split = 分栏显示源代码与预览
 cmd-show-preview-only = 仅显示预览
+cmd-preview-with = 选择预览方式…
+cmd-preview-reveal = 在预览中显示
+cmd-preview-source = 转到源代码
+cmd-preview-builtin = Winc 内置预览
 
 ## 执行命令时的提示
 
@@ -424,8 +433,8 @@ cmd-cli-usage =
       winc ssh://主机/目录 [ssh://主机/文件:行[:列]]
                             打开远端主机上的目录和其中的文件（需要启用远程模块）
       winc -                读取标准输入（例如 cargo build 2>&1 | winc -）
-      winc plugin new 插件标识 [-o 目录]
-                            创建含示例命令、插件栏按钮和翻译的插件目录（默认以标识命名）
+      winc plugin new [--code] 插件标识 [-o 目录]
+                            创建含示例命令、插件栏按钮和翻译的插件目录（默认以标识命名）。加上 --code 则创建代码插件：页面由 Python 脚本绘制，含标签栏按钮、选项和键盘动作
       winc plugin check [目录]
                             检查插件目录（默认为当前目录）并列出问题
       winc plugin pack [目录] [-o 文件.zip]
@@ -475,6 +484,8 @@ cmd-cli-plugin-summary = { $errors } 个错误，{ $warnings } 个警告
 cmd-cli-plugin-pack-stopped = 插件存在错误，未打包
 cmd-cli-plugin-pack-several = 此目录包含多个插件，请分别打包每个插件目录
 cmd-cli-plugin-checking = 检查 { $path }
+cmd-cli-plugin-entry-uncertain = main.command 中的选项使 Winc 无法确定脚本入口。如果插件需要「{ $file }」，请在 main.files 中列出该文件。
+cmd-cli-plugin-entry-file = 「{ $file }」必须是插件目录内的普通文件。请在 main.command 中写明脚本路径，在 main.files 中列出依赖文件。
 cmd-cli-plugin-pack-unpackable = 无法打包「{ $file }」：以点号开头的文件、符号链接和插件目录之外的文件不会打包
 cmd-cli-plugin-pack-case = 「{ $file }」与「{ $other }」仅大小写不同，安装时会被拒绝
 cmd-cli-plugin-pack-too-large = 插件过大，无法打包为压缩包
@@ -526,6 +537,7 @@ cmd-clear-recent = 清空最近列表
 
 cmd-insert-snippet = 插入代码片段…
 cmd-new-plugin = 插件：新建插件…
+cmd-new-code-plugin = 插件：新建代码插件…
 cmd-edit-snippets = 编辑代码片段
 cmd-edit-project-snippets = 编辑项目代码片段
 completion-kind-snippet = 代码片段

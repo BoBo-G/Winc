@@ -34,14 +34,22 @@ fn main() -> ExitCode {
         return ExitCode::from(winc_backend::remote::serve_terminal());
     }
     if command.is_some_and(|arg| arg == "watch") {
+        let first = args.next();
+        let (shallow, root) = match first.as_deref() {
+            Some(flag) if flag == "--shallow" => (true, args.next()),
+            _ => (false, first),
+        };
         // 目录按协议中的写法给出。
-        let root = args
-            .next()
-            .map(|root| host_path::native(&host_path::bytes(&root)));
+        let root = root.map(|root| host_path::native(&host_path::bytes(&root)));
         let Some(Ok(root)) = root else {
             return ExitCode::FAILURE;
         };
-        return match winc_watch::run(&root, false) {
+        let result = if shallow {
+            winc_watch::run_shallow(&root)
+        } else {
+            winc_watch::run(&root)
+        };
+        return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("winc-server: {error}");

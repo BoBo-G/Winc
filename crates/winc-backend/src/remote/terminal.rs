@@ -88,11 +88,14 @@ pub fn open_terminal(
         true => "xterm",
         false => "xterm-256color",
     };
-    let exec = Exec::this_server()
-        .arg("terminal")
-        .env("TERM", term)
-        .stdin(first)
-        .keep_stdin();
+    let mut exec = Exec::this_server().arg("terminal").env("TERM", term);
+    if !super::env(target)
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("COLORTERM"))
+    {
+        exec = exec.env("COLORTERM", "truecolor");
+    }
+    let exec = exec.stdin(first).keep_stdin();
     let mut running = start(target, exec)?;
     let mut counts = Vec::new();
     running.forward_stderr(move |bytes| {

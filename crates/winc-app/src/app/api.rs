@@ -1882,7 +1882,7 @@ impl App {
 
                 if ctx.open_split_tab {
                     let text = crate::app::editor::http::response_text(&response);
-                    self.show_response(title, &response, &text);
+                    self.show_response(title.to_owned(), &response, &text);
                 }
                 self.flash(format!(
                     "{} · {} ms · {size_label}{sync_note}{capture_note}",

@@ -784,10 +784,10 @@ pub fn line_break(before: &str, hard: bool) -> String {
 /// 插入后光标位于两行围栏之间的空行。不是围栏、光标后还有文字、下方已有闭围栏时返回 `None`。
 /// `below` 是下方的各行：短于开围栏的标记属于代码内容。第一个足够长的同类围栏行只含标记时
 /// 为闭围栏，带语言标识时是下一个代码块的开头。公式在下一个空行之前出现 `$$` 即为已闭合。
-pub fn fence<'a>(
+pub fn fence(
     before: &str,
     after: &str,
-    below: impl Iterator<Item = &'a str>,
+    below: impl Iterator<Item = impl AsRef<str>>,
 ) -> Option<(String, String)> {
     if !after.trim().is_empty() {
         return None;
@@ -798,21 +798,32 @@ pub fn fence<'a>(
         return None;
     }
     let body = body.trim_end();
-    let strip = |line: &'a str| line.trim_start_matches([' ', '\t', '>']);
+    let quotes = depth(p.quote);
     let fence = if body == "$$" {
         let closed = below
-            .take_while(|l| !l.trim().is_empty())
-            .any(|l| l.trim_end().ends_with("$$"));
+            .take_while(|l| !l.as_ref().trim().is_empty())
+            .any(|l| l.as_ref().trim_end().ends_with("$$"));
         (!closed).then(|| "$$".to_owned())?
     } else {
         let n = winc_core::text::fence::info_at(body)?.start;
         let marker = &body[..n];
         let c = body.chars().next()?;
-        let closed = below
-            .map(strip)
-            .find(|l| l.starts_with(marker))
-            .is_some_and(|l| l.trim_end().chars().all(|x| x == c));
-        (!closed).then(|| marker.to_owned())?
+        for line in below {
+            let line = line.as_ref();
+            // 引用层数少于开围栏的行不在这段代码之内。
+            let (at, found) = super::cells::strip_quote_prefix(line, quotes);
+            if found != quotes {
+                break;
+            }
+            let rest = line[at..].trim_start_matches([' ', '\t']);
+            if rest.starts_with(marker) {
+                if rest.trim_end().chars().all(|x| x == c) {
+                    return None;
+                }
+                break;
+            }
+        }
+        marker.to_owned()
     };
     let prefix = &line_break(before, false)[1..];
     Some((format!("\n{prefix}"), format!("\n{prefix}{fence}")))

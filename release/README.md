@@ -1,25 +1,27 @@
 # Releasing winc
 
-Every merge into `main` is a release. It creates the annotated tag `v<version>`, explicitly
-dispatches the Release workflow on that tag, builds six native targets, and assembles one
-**draft** GitHub Release. A maintainer reviews and publishes the draft. No platform job uploads
-directly to a Release.
+Every merge into `main` starts the Release workflow on `refs/heads/main`, builds six native
+targets, and assembles one **draft** GitHub Release whose `target_commitish` pins that commit. No
+public `v<version>` Git tag is pushed ahead of time: GitHub creates the tag atomically only when a
+maintainer reviews and publishes the draft. No platform job uploads directly to a Release.
 
 Raise the version on `dev` before opening the pull request into `main`: its "Release version" check
 fails while the version is already tagged, and a push to `main` with such a version fails instead
-of releasing it again. To retry a failed build, rerun the Release workflow on the existing tag.
+of releasing it again. To retry a failed build, rerun the Release workflow on `main` (or use
+"Re-run failed jobs" / `Release · Finalize` if only macOS signing failed).
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
-| `.github/workflows/release-tag.yml` | Tags each merge into `main` and starts the Release workflow |
+| `.github/workflows/release-tag.yml` | Checks `VERSION` on each merge into `main` and dispatches the Release workflow on `main` |
 | `.github/workflows/nightly.yml` | Daily automated nightly tag from `dev` (04:00 UTC+8) when new commits exist |
 | `.github/workflows/release.yml` | Entry point: prepare, the six platform builds, and the draft (or nightly prerelease) |
+| `.github/workflows/release-finalize.yml` | Verifies locally signed macOS DMGs from a draft release, signs appcasts, and merges assets from a prior Release run |
 | `.github/workflows/release-arch-repo.yml` | Stages the signed Arch repository after a stable release is published |
 | `.github/workflows/release-{prepare,macos,linux,windows}.yml` | Reusable jobs called by `release.yml` |
 | `.github/actions/build-setup/` | Shared source check and toolchain setup; pins the release Rust version |
-| `release/macos/` | `package.sh` (app, dmg, appcast), `verify.sh`, and Apple signing setup |
+| `release/macos/` | `package.sh` (app, dmg, appcast), `verify.sh`, `manual-sign.sh` (local signing fallback), and Apple signing setup |
 | `release/linux/` | `package.sh` (AppImage and deb), the glibc baseline (`baseline.*`), pinned packaging tools, desktop entry and AppRun |
 | `release/linux/arch/` | Arch package recipe, repository staging and installer template |
 | `release/windows/` | `package.ps1` (NSIS, MSI, portable zip), `sign.ps1`, `signpath.ps1`, `verify.ps1`, installer templates |
@@ -55,9 +57,10 @@ older nightly releases and tags beyond the newest 14.
 
 Apart from the update key, names are identical to DEEIX Chat. Store private values as **Secrets**
 of the `release` environment (**Settings → Environments → release**), not as repository Secrets,
-Variables or committed files. The environment admits only `v*` tags and needs a maintainer's
-approval, so a workflow changed on a branch cannot read the keys. Each release run waits for that
-approval before the platform builds start, and the Arch repository run waits again.
+Variables or committed files. The environment admits only the protected `main` branch and `v*` tags
+(for `release-arch-repo.yml` on release publication) and needs a maintainer's approval, so a
+workflow changed on another branch cannot read the keys. Each release run waits for that approval
+before the platform builds start, and the Arch repository run waits again.
 
 | Secrets | Purpose |
 | --- | --- |
@@ -98,8 +101,10 @@ version (see below). Neither needs a repository Variable.
 | Windows x86_64 | `windows-x64-setup.exe`, `windows-x64.msi`, `windows-x64-portable.zip` |
 | Windows ARM64 | `windows-arm64-setup.exe`, `windows-arm64.msi`, `windows-arm64-portable.zip` |
 
-All packages include the terminal helper. They do not include the remote servers, the programs
-Winc uploads to an SSH host. The **Remote servers** jobs build them once for every host system, each
+All packages include the terminal helper. macOS and Linux packages do not include the remote
+servers, the programs Winc uploads to an SSH host; Windows packages bundle only the
+matching-architecture Linux server (`winc-server-Linux-x86_64` or `winc-server-Linux-aarch64`)
+so WSL workspaces work offline. The **Remote servers** jobs build them once for every host system, each
 build records their sizes and SHA-256 (`WINC_REMOTE_SERVERS`, from `release/common/servers.mjs`),
 and they become six release assets of their own, `winc-server-<version>-<system>`
 (`Linux-x86_64`, `Linux-aarch64`, `Darwin-arm64`, `Darwin-x86_64`, `Windows-x86_64`,

@@ -36,21 +36,34 @@ pub fn reveal_label() -> &'static str {
 ///
 /// # Errors
 ///
-/// 无法启动系统的打开命令（`open`、`rundll32`、`xdg-open`）时返回 `io::Error`。
+/// 无法启动系统的打开命令（`open`、`xdg-open`）或创建后台线程时返回 `io::Error`。Windows 上没有
+/// 对应的应用或文件不存在时由系统提示。
 pub fn open_with_default_app(path: &Path) -> io::Result<()> {
     // 交给本机的程序，只接受本机路径：远端主机上的文件无法由本机的程序打开。
     winc_backend::ensure_local(path)?;
+    let safe = if !path.is_absolute() && path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+        std::borrow::Cow::Owned(std::path::PathBuf::from(".").join(path))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    };
+    let path = safe.as_ref();
     if cfg!(target_os = "macos") {
         spawn(Command::new("open").arg(path))
     } else if cfg!(windows) {
-        // 不经过 `cmd /C start`：`cmd` 会解释参数中的 `&`、`|`、`%`，网址或文件名中的这些
-        // 字符可以拼出另一条命令。`url.dll` 的 `FileProtocolHandler` 按默认应用打开网址和文件，
-        // 参数原样交给它，不再经过任何解释。
-        spawn(
-            Command::new("rundll32.exe")
-                .arg("url.dll,FileProtocolHandler")
-                .arg(path),
-        )
+        #[cfg(windows)]
+        if !cfg!(test) {
+            // 不经过 `cmd /C start`：`cmd` 会解释参数中的 `&`、`|`、`%`，网址或文件名中的这些
+            // 字符可以拼出另一条命令。外壳的接口原样接收网址和文件的路径，不再经过任何解释。
+            let path = path.to_path_buf();
+            std::thread::Builder::new()
+                .name("winc-open".to_owned())
+                .spawn(move || {
+                    if let Err(e) = crate::windows::shell_open(&path, None) {
+                        eprintln!("winc: 无法用默认应用打开：{e}");
+                    }
+                })?;
+        }
+        Ok(())
     } else {
         spawn(Command::new("xdg-open").arg(path))
     }
@@ -106,10 +119,84 @@ pub(crate) fn no_browser() -> io::Error {
 /// 应用。因此只放行网页和邮件，本地文件由调用方在编辑区中打开。
 const URL_SCHEMES: &[&str] = &["http", "https", "mailto"];
 
-/// 链接 `url` 的协议是否在 [`URL_SCHEMES`] 中（不区分大小写）。
+enum UrlError {
+    UnsupportedScheme,
+    Invalid,
+}
+
+fn check_openable_url(url: &str) -> Result<(), UrlError> {
+    if url.is_empty() {
+        return Err(UrlError::Invalid);
+    }
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return Err(UrlError::Invalid);
+    };
+    if !URL_SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(scheme)) {
+        return Err(UrlError::UnsupportedScheme);
+    }
+    if url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\\'))
+    {
+        return Err(UrlError::Invalid);
+    }
+    if scheme.eq_ignore_ascii_case("mailto") {
+        if let Some((_, query)) = rest.split_once('?') {
+            for pair in query.split('&') {
+                let raw_key = pair.split_once('=').map_or(pair, |(k, _)| k);
+                let key = percent_decode_ascii(raw_key);
+                if key.eq_ignore_ascii_case("attach") || key.eq_ignore_ascii_case("attachment") {
+                    return Err(UrlError::Invalid);
+                }
+            }
+        }
+        return if rest.is_empty() {
+            Err(UrlError::Invalid)
+        } else {
+            Ok(())
+        };
+    }
+    if rest.strip_prefix("//").is_some_and(|after| {
+        let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        !after[..end].is_empty()
+    }) {
+        Ok(())
+    } else {
+        Err(UrlError::Invalid)
+    }
+}
+
+/// 链接 `url` 的协议是否在 [`URL_SCHEMES`] 中（不区分大小写）且格式合法。
 pub fn openable_url(url: &str) -> bool {
-    url.split_once(':')
-        .is_some_and(|(scheme, _)| URL_SCHEMES.iter().any(|s| s.eq_ignore_ascii_case(scheme)))
+    check_openable_url(url).is_ok()
+}
+
+fn percent_decode_ascii(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push(((hi << 4) | lo) as char);
+            i += 3;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// 用系统的默认应用打开链接 `url`，只打开 [`URL_SCHEMES`] 中的协议。
@@ -119,13 +206,17 @@ pub fn openable_url(url: &str) -> bool {
 /// - 协议不在 [`URL_SCHEMES`] 中时返回 `io::ErrorKind::PermissionDenied`。
 /// - 无法启动系统的打开命令时返回 `io::Error`。
 pub fn open_url(url: &str) -> io::Result<()> {
-    if !openable_url(url) {
-        return Err(io::Error::new(
+    match check_openable_url(url) {
+        Ok(()) => open_with_default_app(Path::new(url)),
+        Err(UrlError::UnsupportedScheme) => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             winc_i18n::t!("common-link-scheme-not-allowed"),
-        ));
+        )),
+        Err(UrlError::Invalid) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            winc_i18n::t!("common-link-invalid"),
+        )),
     }
-    open_with_default_app(Path::new(url))
 }
 
 /// 已注册的 WSL 发行版名称，默认发行版在最前，其余按注册表中的顺序；未安装 WSL 时为空。
@@ -299,39 +390,11 @@ pub fn remove_many(paths: Vec<std::path::PathBuf>) -> Vec<(std::path::PathBuf, i
             })
             .collect();
     }
-    let mut outcomes: Vec<Option<io::Result<()>>> = (0..paths.len()).map(|_| None).collect();
-    // 每个发行版一组：（发行版名，[(原始下标, 发行版内路径)]）。
-    let mut wsl_groups: Vec<(String, Vec<(usize, String)>)> = Vec::new();
-    for (index, path) in paths.iter().enumerate() {
-        if !winc_backend::is_remote(path)
-            && let Some(place) = winc_editor::wsl::locate(path)
-        {
-            match wsl_groups
-                .iter_mut()
-                .find(|(distro, _)| distro.eq_ignore_ascii_case(&place.distro))
-            {
-                Some((_, group)) => group.push((index, place.path)),
-                None => wsl_groups.push((place.distro, vec![(index, place.path)])),
-            }
-        } else {
-            outcomes[index] = Some(winc_backend::fs::remove_all(path));
-        }
-    }
-    for (distro, group) in wsl_groups {
-        let linux_paths: Vec<String> = group.iter().map(|(_, p)| p.clone()).collect();
-        let batch = winc_editor::wsl::remove_entries(&distro, &linux_paths);
-        for ((index, _), result) in group.into_iter().zip(batch) {
-            outcomes[index] = Some(result);
-        }
-    }
     paths
         .into_iter()
-        .zip(outcomes)
-        .map(|(path, result)| {
-            (
-                path,
-                result.unwrap_or_else(|| Err(io::Error::other("missing remove result"))),
-            )
+        .map(|path| {
+            let result = winc_backend::fs::remove_all(&path);
+            (path, result)
         })
         .collect()
 }
@@ -364,11 +427,14 @@ pub fn trash_many(
         if !local_batch.is_empty() {
             match crate::windows::move_all_to_recycle_bin(&local_batch) {
                 Ok(()) => results.extend(local_batch.into_iter().map(|p| (p, Ok(())))),
-                Err(e) => {
-                    if let Some(first) = local_batch.into_iter().next() {
-                        results.push((first, Err(e)));
-                    }
-                }
+                // 系统只返回一个错误：已不在原处的项算移走了，其余各项都报这个错误。
+                Err(e) => results.extend(local_batch.into_iter().map(|path| {
+                    let result = match is_gone(&path) {
+                        true => Ok(()),
+                        false => Err(io::Error::new(e.kind(), e.to_string())),
+                    };
+                    (path, result)
+                })),
             }
         }
         return results;
@@ -447,16 +513,21 @@ fn show_items(path: &Path) -> zbus::Result<()> {
 
 /// 未指定终端程序时依次尝试的终端程序名。
 ///
-/// 顺序即优先级：先是发行版设置的默认终端（Debian 系的替代项），再是各桌面环境自带的，
-/// 最后是 X 自带的。取第一个在环境变量 `PATH` 的目录中存在可执行文件的项；数量由这些候选项
-/// 决定。
-const TERMINALS: [&str; 6] = [
+/// 顺序即优先级：先是发行版设置的默认终端（Debian 系的替代项），再是各桌面环境自带的和 X
+/// 自带的，最后是其他常见的终端。取第一个在环境变量 `PATH` 的目录中存在可执行文件的项。数量由
+/// 这些候选项决定。
+const TERMINALS: [&str; 11] = [
     "x-terminal-emulator",
     "gnome-terminal",
     "konsole",
     "xfce4-terminal",
     "mate-terminal",
     "xterm",
+    "ptyxis",
+    "kitty",
+    "alacritty",
+    "foot",
+    "ghostty",
 ];
 
 /// `path` 所在的位置是否没有废纸篓，删除后无法恢复：远端主机上的路径，以及 Windows
@@ -469,6 +540,33 @@ pub fn has_no_trash(path: &Path, windows: bool) -> bool {
 pub(crate) fn is_gone(path: &Path) -> bool {
     !winc_backend::is_remote(path)
         && winc_backend::fs::symlink_metadata(path).is_err_and(|e| winc_backend::fs::is_absent(&e))
+}
+
+/// 启动时能否确定最近列表中的本机路径已不存在。网络路径不探测，磁盘未挂载时保留记录。
+pub(crate) fn missing_recent(path: &Path) -> bool {
+    if !path.is_absolute() || winc_backend::names_host(&path.to_string_lossy()) || !is_gone(path) {
+        return false;
+    }
+    #[cfg(windows)]
+    if !path.ancestors().last().is_some_and(Path::is_dir) {
+        return false;
+    }
+    // 外接磁盘卸载后挂载点可能仍在。常用挂载目录下，最近的现有上级目录应在另一文件系统上。
+    #[cfg(unix)]
+    for root in ["/Volumes", "/media", "/run/media", "/mnt"] {
+        if path.starts_with(root) {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(base) = std::fs::metadata(root) else {
+                return false;
+            };
+            return path
+                .ancestors()
+                .skip(1)
+                .find_map(|dir| std::fs::metadata(dir).ok())
+                .is_some_and(|dir| dir.dev() != base.dev());
+        }
+    }
+    true
 }
 
 /// 在外部终端中打开 `dir`。
@@ -490,7 +588,16 @@ pub fn open_terminal(dir: &Path, app: Option<&str>) -> io::Result<()> {
     } else if cfg!(windows) {
         let (args, cwd) = windows_terminal(dir, app);
         let mut command = Command::new("cmd");
-        command.args(["/C", "start", ""]).args(args);
+        command.args(["/C", "start", ""]);
+        // 标准库只给含空白的参数加引号，`cmd` 会把引号外的 `&` 等字符当作命令分隔符。
+        for arg in args {
+            #[cfg(windows)]
+            if arg.contains(['&', '|', '<', '>', '^', '(', ')']) {
+                std::os::windows::process::CommandExt::raw_arg(&mut command, format!("\"{arg}\""));
+                continue;
+            }
+            command.arg(arg);
+        }
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
@@ -511,7 +618,21 @@ pub fn open_terminal(dir: &Path, app: Option<&str>) -> io::Result<()> {
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| TERMINALS[0].to_owned());
-        spawn(Command::new(app).current_dir(dir))
+        let mut command = Command::new(&app);
+        command.current_dir(dir);
+        // 这两个程序由已经运行的实例打开窗口，不使用新进程的工作目录，目录须以参数给出。
+        match Path::new(&app).file_name().and_then(|name| name.to_str()) {
+            Some("ptyxis") => {
+                command.args(["--new-window", "-d"]).arg(dir);
+            }
+            Some("ghostty") => {
+                let mut option = std::ffi::OsString::from("--working-directory=");
+                option.push(dir);
+                command.arg(option);
+            }
+            _ => {}
+        }
+        spawn(&mut command)
     }
 }
 

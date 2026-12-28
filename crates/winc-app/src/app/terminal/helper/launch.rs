@@ -73,7 +73,8 @@ fn on_another_host(root: Option<&std::path::Path>, path: &std::path::Path) -> bo
 }
 
 /// 把终端中的路径 `path` 转换为编辑器使用的路径：打开的目录 `root` 在远端主机上时，`/` 开头的
-/// 路径是那台主机上的路径；位于 WSL 发行版中时属于同一发行版。其余路径原样返回。
+/// 路径是那台主机上的路径，位于 WSL 发行版中时属于同一发行版。远端为 Windows 时还转换盘符路径
+/// 和反斜杠分隔符。其余路径原样返回。
 ///
 /// 已经是远端主机上的路径时原样返回：标签记下的目录、恢复的现场都是换算过的，Unix 上这种路径
 /// 同样以 `/` 开头，再换算一次会指向错误的位置。来自终端输出的路径经 [`reported_path`] 换算。
@@ -81,12 +82,23 @@ pub(in crate::app) fn terminal_path(root: &std::path::Path, path: PathBuf) -> Pa
     if winc_backend::is_remote(&path) {
         return path;
     }
-    let bytes = os_bytes(path.as_os_str());
-    match winc_backend::locate(root) {
-        Some(at) if bytes.first() == Some(&b'/') => winc_backend::virtual_path(&at.target, &bytes),
-        Some(_) => path,
-        None => winc_editor::wsl::from_terminal(root, path),
+    let Some(at) = winc_backend::locate(root) else {
+        return path;
+    };
+    if path.as_os_str().as_encoded_bytes().starts_with(b"/") {
+        return winc_backend::virtual_path(&at.target, &os_bytes(path.as_os_str()));
     }
+    if let Some(text) = path.to_str()
+        && (text.contains('\\') || text.as_bytes().get(1) == Some(&b':'))
+        && winc_backend::remote::host(&at.target)
+            .is_some_and(winc_backend::remote::Host::is_windows)
+    {
+        if let Some(wire) = winc_backend::host_path::from_windows_text(text) {
+            return winc_backend::virtual_path(&at.target, &wire);
+        }
+        return PathBuf::from(text.replace('\\', "/"));
+    }
+    path
 }
 
 /// shell 集成脚本放在哪里（配置目录下的 `shell`）；`terminal.shellIntegration` 关了时不注入。
@@ -223,7 +235,7 @@ pub(super) fn remote_launch(
             dir,
         ),
         (_, Some(shell), _) => format!("exec {} -l", winc_pty::scripts::single_quoted(shell)),
-        (_, None, _) if at.target.is_container() => {
+        (_, None, _) if !at.target.is_ssh() => {
             r#"exec "${SHELL:-$(command -v bash || echo /bin/sh)}""#.to_owned()
         }
         (_, None, _) => "exec $SHELL -l".to_owned(),
@@ -261,8 +273,7 @@ pub(super) fn windows_launch(
 
     let words = match command {
         Some(command) => crate::app::terminal::shells::command_words(command),
-        None if login == Shell::Cmd => vec!["cmd.exe".to_owned()],
-        None => vec!["powershell.exe".to_owned(), "-NoLogo".to_owned()],
+        None => vec!["cmd.exe".to_owned()],
     };
     let dir = winc_backend::host_path::windows_text(&at.path).map(|dir| dir.replace('/', "\\"));
     let line = if login == Shell::Cmd {
@@ -280,15 +291,21 @@ pub(super) fn windows_launch(
             None => run,
         }
     } else {
-        let quote = |word: &str| format!("'{}'", word.replace('\'', "''"));
-        let run = words
-            .iter()
-            .map(|word| quote(word))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let env = host_env::powershell_env(&at.target, &[]);
+        let quote = |word: &str| format!("'{}'", super::super::run::powershell_single(word));
+        let run = match command {
+            Some(_) => (words.iter())
+                .map(|word| quote(word))
+                .collect::<Vec<_>>()
+                .join(" "),
+            // 取登录 shell 自身的程序：它可能是 Windows PowerShell，也可能是 PowerShell。
+            None => "(Get-Process -Id $PID).Path -NoLogo".to_owned(),
+        };
+        let env = host_env::powershell_env(&at.target, &[], true);
         match dir {
-            Some(dir) => format!("{env}Set-Location -LiteralPath {}; & {run}", quote(&dir)),
+            Some(dir) => format!(
+                "{env}Set-Location -ErrorAction Stop -LiteralPath {}; & {run}",
+                quote(&dir)
+            ),
             None => format!("{env}& {run}"),
         }
     };
@@ -303,8 +320,9 @@ pub(super) fn windows_launch(
     }
 }
 
-/// 返回在远端目标 `at`（SSH 主机、本机 Docker 容器或远端 Docker 容器）上执行 `command` 的启动方式；
-/// `tty` 为真时分配伪终端（`ssh -t` / `docker exec -it`），为假时按非交互管道运行（`ssh -T` / `docker exec -i`）。
+/// 返回在远端目标 `at`（SSH 主机、本机或远端的 Docker 容器、WSL 发行版）上执行 `command` 的启动
+/// 方式。`tty` 为真时分配伪终端（`ssh -t`、`docker exec -it`），为假时按非交互管道运行（`ssh -T`、
+/// `docker exec -i`）。
 /// 分配伪终端时可能改为经编辑器的连接运行，见 [`uses_connection`]。
 pub(in crate::app::terminal) fn remote_command_launch(
     at: &winc_backend::Location,
@@ -353,6 +371,18 @@ pub(in crate::app::terminal) fn remote_command_launch(
                 cwd: Vec::new(),
                 remote: None,
             },
+        };
+    }
+    if let Some(distro) = at.target.distro() {
+        return Launch {
+            program: Some(b"wsl.exe".to_vec()),
+            args: ["~", "-d", distro, "--exec", "sh", "-c", &command]
+                .into_iter()
+                .map(|arg| arg.as_bytes().to_vec())
+                .collect(),
+            login: false,
+            cwd: Vec::new(),
+            remote: None,
         };
     }
     let mut args = terminal_ssh_args_for(&at.target, tty);
@@ -459,7 +489,122 @@ pub(in crate::app::terminal) fn environment(
     {
         env.push((b"LANG".to_vec(), format!("{name}.UTF-8").into_bytes()));
     }
+    #[cfg(windows)]
+    refresh_windows_path(&mut env);
     env
+}
+
+/// 合并进程当前 `PATH` 与 Windows 注册表中最新的系统/用户 `PATH`：保留进程原有顺序，把注册表中
+/// 新增的条目按系统在前、用户在后的顺序去重追加到末尾（不区分大小写，忽略末尾反斜杠）。
+#[cfg(any(windows, test))]
+fn merge_windows_path(process: &str, system: Option<&str>, user: Option<&str>) -> String {
+    let normalize = |entry: &str| {
+        let trimmed = entry.trim();
+        let trimmed = trimmed.trim_end_matches('\\');
+        if trimmed.len() == 2 && trimmed.ends_with(':') {
+            // 保留驱动器根目录的 `C:\`，避免与 `C:` 混淆。
+            format!("{trimmed}\\").to_ascii_lowercase()
+        } else {
+            trimmed.to_ascii_lowercase()
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::new();
+    for source in [Some(process), system, user].into_iter().flatten() {
+        for entry in source.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            if seen.insert(normalize(entry)) {
+                merged.push(entry);
+            }
+        }
+    }
+    merged.join(";")
+}
+
+/// 在 Windows 上从注册表读取最新的系统与用户 `PATH`，把进程启动后新增的条目补进终端环境。
+#[cfg(windows)]
+fn refresh_windows_path(env: &mut Vec<(Vec<u8>, Vec<u8>)>) {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    let system = read_registry_env_string(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        "Path",
+    );
+    let user = read_registry_env_string(HKEY_CURRENT_USER, "Environment", "Path");
+    if system.is_none() && user.is_none() {
+        return;
+    }
+    let existing = env
+        .iter()
+        .position(|(k, _)| k.eq_ignore_ascii_case(b"PATH"));
+    let current = existing
+        .map(|i| String::from_utf8_lossy(&env[i].1).into_owned())
+        .unwrap_or_default();
+    let merged = merge_windows_path(&current, system.as_deref(), user.as_deref());
+    if let Some(i) = existing {
+        env[i].1 = merged.into_bytes();
+    } else if !merged.is_empty() {
+        env.push((b"PATH".to_vec(), merged.into_bytes()));
+    }
+}
+
+/// 使用 `RegGetValueW` 读取注册表中的环境变量字符串（自动展开 `REG_EXPAND_SZ` 中的 `%VAR%`）。
+#[cfg(windows)]
+#[allow(unsafe_code)] // 读取注册表只能调用系统接口
+fn read_registry_env_string(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+    value: &str,
+) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW};
+
+    let wide = |text: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(text)
+            .encode_wide()
+            .chain([0])
+            .collect()
+    };
+    let subkey = wide(subkey);
+    let value = wide(value);
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+    let mut bytes: u32 = 0;
+    // SAFETY: `subkey` 与 `value` 均以 NUL 结尾，传入空指针仅查询所需字节数。
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            flags,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut bytes,
+        )
+    };
+    if status != ERROR_SUCCESS || bytes == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+    // SAFETY: `buf` 长度足够容纳 `bytes` 字节，`subkey` 与 `value` 均以 NUL 结尾。
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            flags,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    // 注册表中的值可以带有多个结尾的 NUL，`bytes` 把它们都计入。
+    let text = &buf[..(bytes as usize / 2).min(buf.len())];
+    let len = text.iter().position(|&unit| unit == 0);
+    Some(String::from_utf16_lossy(&text[..len.unwrap_or(text.len())]))
 }
 
 /// 运行配置可能在登录环境就绪前就已排队，向辅助进程发送时才补上套接字。
@@ -470,9 +615,31 @@ pub(super) fn apply_agent(env: &mut Vec<(Vec<u8>, Vec<u8>)>) {
     }
 }
 
+/// `host` 是本机的容器时，从登录 shell 的环境 `vars` 补上启动 `docker` 所需的变量：查找程序的
+/// `PATH`，以及以 `DOCKER_` 开头的设置。
+///
+/// Windows 上终端的环境已是系统当前记录的环境，不需要补。
+pub(super) fn apply_docker(
+    env: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    host: Option<&winc_backend::Target>,
+    vars: Option<&[(std::ffi::OsString, std::ffi::OsString)]>,
+) {
+    let container = host.and_then(winc_backend::Target::container);
+    if cfg!(windows) || !matches!(container, Some((_, None))) {
+        return;
+    }
+    for (key, value) in vars.into_iter().flatten() {
+        let key = os_bytes(key);
+        if key == b"PATH" || key.starts_with(b"DOCKER_") {
+            env.retain(|(k, _)| *k != key);
+            env.push((key, os_bytes(value)));
+        }
+    }
+}
+
 /// 返回让 `git` 在本应用中编辑文件的命令；取不到本程序的路径时返回 `None`。
 fn editor_command() -> Option<String> {
-    let program = std::env::current_exe().ok()?;
+    let program = crate::shell_command::current_program().ok()?;
     // `git` 经 shell 运行编辑器：Windows 上改用正斜杠，再按 shell 的写法引用。
     let program = match cfg!(windows) {
         true => PathBuf::from(program.to_str()?.replace('\\', "/")),
@@ -508,4 +675,63 @@ pub(in crate::app::terminal) fn bytes_path(bytes: &[u8]) -> PathBuf {
 #[cfg(not(unix))]
 pub(in crate::app::terminal) fn bytes_path(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_windows_path;
+
+    #[test]
+    fn merge_windows_path_appends_new_registry_entries_deduplicated() {
+        let merged = merge_windows_path(
+            r"C:\Custom\bin;C:\Windows\System32\",
+            Some(r"c:\windows\system32;C:\Program Files\Git\cmd"),
+            Some(r"C:\Users\me\.cargo\bin;C:\Custom\bin\"),
+        );
+        assert_eq!(
+            merged,
+            r"C:\Custom\bin;C:\Windows\System32\;C:\Program Files\Git\cmd;C:\Users\me\.cargo\bin"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_docker_only_updates_local_container_env() {
+        use std::ffi::OsString;
+
+        let vars = vec![
+            (
+                OsString::from("PATH"),
+                OsString::from("/Users/me/.kiri/bin:/usr/bin"),
+            ),
+            (OsString::from("DOCKER_CONTEXT"), OsString::from("kiri")),
+            (OsString::from("OTHER"), OsString::from("ignored")),
+        ];
+        let local = winc_backend::Target::docker("my-dev", None).unwrap();
+        let ssh = winc_backend::Target::new("devbox").unwrap();
+        let remote = winc_backend::Target::docker("my-dev", Some(&ssh)).unwrap();
+
+        let base = || {
+            vec![
+                (b"PATH".to_vec(), b"/usr/bin".to_vec()),
+                (b"DOCKER_CONTEXT".to_vec(), b"default".to_vec()),
+            ]
+        };
+
+        let mut env = base();
+        super::apply_docker(&mut env, Some(&local), Some(&vars));
+        assert_eq!(
+            env,
+            vec![
+                (b"PATH".to_vec(), b"/Users/me/.kiri/bin:/usr/bin".to_vec()),
+                (b"DOCKER_CONTEXT".to_vec(), b"kiri".to_vec()),
+            ]
+        );
+
+        for other in [None, Some(&ssh), Some(&remote)] {
+            let mut env = base();
+            super::apply_docker(&mut env, other, Some(&vars));
+            assert_eq!(env, base());
+        }
+    }
 }

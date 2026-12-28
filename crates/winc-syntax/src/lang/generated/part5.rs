@@ -2,6 +2,20 @@
 
 use crate::lang::Language;
 
+/// `yaml` 的元数据。
+pub(in crate::lang) static YAML: Language = Language {
+    id: "yaml",
+    name: "YAML",
+    extensions: &["yaml", "yml"],
+    file_names: &["yarn.lock", ".clang-format", ".clang-tidy", ".yamllint"],
+    limn: Some(limn::lang::yaml),
+    line_comments: &["#"],
+    single_quote_string: true,
+    indent_after: &[':'],
+    indent_unit: "  ",
+    ..crate::lang::DEFAULT
+};
+
 /// `zig` 的元数据。
 pub(in crate::lang) static ZIG: Language = Language {
     id: "zig",

@@ -58,6 +58,14 @@ fn include_and_exclude_globs() {
         ),
         ("./src", "", vec!["src/a.rs", "src/a.ts", "src/deep/b.rs"]),
         ("src/deep, docs", "", vec!["docs/d.md", "src/deep/b.rs"]),
+        // 花括号内的逗号属于模式，不分隔两个模式。
+        (
+            "src/*.{rs,ts}, docs",
+            "",
+            vec!["docs/d.md", "src/a.rs", "src/a.ts"],
+        ),
+        // `[!!]` 中第二个 `!` 是字面量，后面的 `docs` 是独立的排除规则。
+        ("", "[!!]*.ts, docs", vec!["src/a.rs", "src/deep/b.rs"]),
         ("", "*.ts, docs", vec!["src/a.rs", "src/deep/b.rs"]),
         ("src", "deep", vec!["src/a.rs", "src/a.ts", "web/src/c.ts"]),
     ];
@@ -232,6 +240,41 @@ fn regexes_with_newlines_match_across_lines_in_every_file() {
     let count = replace_in_file(&file.path, &query, "fn z() {", &file.matches).unwrap();
     assert_eq!(count, 1);
     assert_eq!(fs::read(&file.path).unwrap(), b"x\r\nfn z() {\r\n}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// 文件和指向它的符号链接都在结果中时，每处匹配只替换一次，已打开的文件不写盘。写入之后，另一个
+/// 路径的旧结果不再替换。
+#[cfg(unix)]
+#[test]
+fn replaces_a_file_and_its_link_once() {
+    let dir = scratch("replace-link");
+    write(&dir, "a.md", b"foo and foo\n");
+    std::os::unix::fs::symlink("a.md", dir.join("b.md")).unwrap();
+    let query = query("foo");
+    let files = || {
+        let found = search(&dir, &query).results.into_iter();
+        found.map(|file| (file.path, file.matches)).collect()
+    };
+
+    let old = files();
+    let opened = replace_targets(files(), &[dir.join("a.md")], &[]);
+    assert!(opened.0.is_empty());
+    for target in replace_targets(files(), &[], &[]).0 {
+        let path = &target.paths[0];
+        assert_eq!(
+            replace_in_file(path, &query, "foobar", &target.matches),
+            Ok(2)
+        );
+    }
+    let text = fs::read_to_string(dir.join("a.md")).unwrap();
+    assert_eq!(text, "foobar and foobar\n");
+    let replaced = ReplacedFiles::new(vec![dir.join("a.md")]);
+    replaced.finish(&[&dir.join("a.md")]);
+    let (targets, stale) = replace_targets(old, &[], &[Arc::new(replaced)]);
+    assert_eq!((targets.len(), stale), (1, 2));
+    assert_eq!(targets[0].paths, [dir.join("a.md")]);
 
     let _ = fs::remove_dir_all(&dir);
 }

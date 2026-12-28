@@ -18,11 +18,11 @@
 # "CI" collects the results. It is the check to require in the branch rules, because skipped jobs
 # do not report the names that a rule expects.
 #
-# macOS jobs run on GitHub's runner. A maintainer can move the macOS lint and tests of a pull
-# request to an Avrea runner by adding the label "ci: macOS runner", for when GitHub's macOS runners
-# are backed up; adding or removing a label starts the checks again, so the change takes effect at
-# once. The runner is named here rather than in a repository variable: pull requests from forks
-# receive no variables.
+# macOS tests run on GitHub's runner (`lint (macOS)` cross-checks on Ubuntu with
+# macos-cross-action). A maintainer can move the macOS tests of a pull request to an Avrea runner
+# by adding the label "ci: macOS runner", for when GitHub's macOS runners are backed up; adding or
+# removing a label starts the checks again, so the change takes effect at once. The runner is named
+# here rather than in a repository variable: pull requests from forks receive no variables.
 #
 # Other labels also start a run, since a trigger cannot filter by label name. Such a run takes its
 # own concurrency group, so it does not cancel the checks in progress, and all its jobs are skipped.
@@ -71,7 +71,7 @@ jobs:
       linux_packages: ${{ steps.diff.outputs.linux_packages }}
       pty: ${{ steps.diff.outputs.pty }}
       remote: ${{ steps.diff.outputs.remote }}
-      # The runner for the macOS lint and tests; see the top of this file.
+      # The runner for the macOS tests; see the top of this file.
       macos: >-
         ${{ contains(github.event.pull_request.labels.*.name, 'ci: macOS runner')
         && 'avrea-macos-26-8-vcpu' || 'macos-26' }}
@@ -275,7 +275,8 @@ jobs:
       matrix:
         include:
           - name: macOS
-            os: ${{ needs.changes.outputs.macos }}
+            os: ubuntu-24.04
+            target: aarch64-apple-darwin
           - name: Linux
             os: ubuntu-24.04
           - name: Windows
@@ -292,15 +293,37 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install
 
+      - name: Install cross target
+        if: matrix.target != ''
+        run: rustup target add ${{ matrix.target }}
+
+      - name: Restore macOS SDK cache
+        if: matrix.target != ''
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/macos-cross-sdk-cache
+          key: macos-cross-sdk-a4c4c3e8
+
+      - name: Setup macOS cross toolchain
+        if: matrix.target != ''
+        uses: ShintoKosei/macos-cross-action/actions/setup@a4c4c3e84a9d6df1bd506a610ba6386792dfc956 # v1.2.0
+        with:
+          accept-apple-sdk-license: "true"
+          deployment-target: "11.0"
+          install-codesign-shim: "false"
+          sdk-cache-dir: ${{ runner.temp }}/macos-cross-sdk-cache
+          work-dir: ${{ runner.temp }}/macos-cross
+
       - uses: Swatinem/rust-cache@v2
         with:
+          key: ${{ matrix.name }}
           save-if: ${{ github.ref == 'refs/heads/dev' }}
 
       - name: Clippy
-        run: cargo clippy ${{ needs.changes.outputs.packages }} --all-targets --locked -- -D warnings
+        run: cargo clippy ${{ needs.changes.outputs.packages }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }} --all-targets --locked -- -D warnings
 
       - name: Docs
-        run: cargo doc ${{ needs.changes.outputs.packages }} --no-deps --locked
+        run: cargo doc ${{ needs.changes.outputs.packages }} ${{ matrix.target && format('--target {0}', matrix.target) || '' }} --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
 

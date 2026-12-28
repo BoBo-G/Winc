@@ -304,6 +304,7 @@ pub(super) fn paint_once(app: &mut App) {
 fn draw(app: &mut App) {
     let mut renderer = app.frame.renderer.take().unwrap();
     app.declare_base(&mut renderer);
+    app.prepare_background_hover();
     renderer.draw(|frame| view::draw(app, frame));
     app.frame.renderer = Some(renderer);
 }
@@ -349,7 +350,8 @@ fn menu_commands(app: &App) -> Vec<(MenuCommand, bool)> {
                 crate::app::input::context_menu::MenuEntry::Grid(commands) => {
                     out.extend(commands.iter().map(|c| (*c, true)));
                 }
-                crate::app::input::context_menu::MenuEntry::Separator => {}
+                crate::app::input::context_menu::MenuEntry::Separator
+                | crate::app::input::context_menu::MenuEntry::Header(_) => {}
             }
         }
     }

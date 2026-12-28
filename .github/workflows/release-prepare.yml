@@ -6,6 +6,10 @@ on:
       release-tag:
         type: string
         default: ""
+      publish-main:
+        description: "Assemble a draft release from refs/heads/main without a preexisting Git tag"
+        type: boolean
+        default: false
     outputs:
       source-sha:
         value: ${{ jobs.resolve.outputs.source-sha }}
@@ -33,20 +37,31 @@ jobs:
         id: source
         env:
           RELEASE_TAG: ${{ inputs.release-tag }}
+          PUBLISH_MAIN: ${{ inputs.publish-main }}
         run: |
           node --input-type=module <<'JS'
+          import { execFileSync } from 'node:child_process';
           import { appendFileSync } from 'node:fs';
           import { channelOf } from './release/common/config.mjs';
           import { currentReleaseSource } from './release/common/source.mjs';
           import { workspaceVersion } from './release/common/version.mjs';
-          const { sha, releaseTag: tag } = currentReleaseSource();
           const version = workspaceVersion();
+          const ref = process.env.GITHUB_REF ?? '';
+          let requestedTag = process.env.RELEASE_TAG || '';
+          if (!requestedTag && ref === 'refs/heads/main' && process.env.PUBLISH_MAIN === 'true') {
+            requestedTag = `v${version}`;
+          }
+          const { sha, releaseTag: tag } = currentReleaseSource({ ...process.env, RELEASE_TAG: requestedTag });
           if (tag && tag !== `v${version}`) throw new Error(`Tag ${tag} does not match the VERSION file ${version}`);
+          if (tag && ref === 'refs/heads/main') {
+            const existing = execFileSync('git', ['ls-remote', '--tags', 'origin', `refs/tags/${tag}`], { encoding: 'utf8' }).trim();
+            if (existing) throw new Error(`${tag} is already tagged on origin; raise VERSION before releasing`);
+          }
           const channel = channelOf(version);
           appendFileSync(process.env.GITHUB_OUTPUT, `sha=${sha}\nrelease-tag=${tag}\nchannel=${channel}\n`);
-          appendFileSync(process.env.GITHUB_STEP_SUMMARY, `Source: ${sha}\n\nVersion: ${version} (${channel})\n`);
+          const note = tag && ref === 'refs/heads/main' ? ' — draft release (tag created on publish)' : '';
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY, `Source: ${sha}\n\nVersion: ${version} (${channel})${note}\n`);
           JS
       # Builds use --locked, so a Cargo.lock that does not match Cargo.toml fails here first.
       - name: Check Cargo.lock
         run: cargo metadata --locked --format-version 1 > /dev/null
-

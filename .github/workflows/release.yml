@@ -3,11 +3,13 @@ name: Release
 # Coordinate shared inputs, native builds and publication in the source ref's
 # context. Tag code must never write caches in the default branch's scope.
 #
-# The macOS jobs run on GitHub's runner unless an Avrea runner is chosen, for when GitHub's macOS
-# runners are backed up. A manual run can pick `github` or `avrea`; with `auto`, and in runs
-# started by a tag push or by "Release · Tag", the repository variable RELEASE_MACOS_RUNNER
-# decides: `avrea` selects the Avrea runner, anything else or unset keeps GitHub's. The signing
-# keys then reach the Avrea runner, so it is chosen only for a run that needs it.
+# The macOS Rust builds and Darwin remote servers cross-compile on Ubuntu with macos-cross-action;
+# macOS packaging, signing, and verification run on GitHub's macOS runner unless an Avrea runner is
+# chosen, for when GitHub's macOS runners are backed up. A manual run can pick `github` or `avrea`;
+# with `auto`, and in runs started by a tag push or by "Release · Tag", the repository variable
+# RELEASE_MACOS_RUNNER decides: `avrea` selects the Avrea runner, anything else or unset keeps
+# GitHub's. The signing keys then reach the Avrea runner, so it is chosen only for a run that needs
+# it.
 on:
   push:
     tags:
@@ -72,15 +74,12 @@ jobs:
     uses: ./.github/workflows/release-prepare.yml
     with:
       release-tag: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
+      publish-main: ${{ github.ref == 'refs/heads/main' && (inputs.targets == '' || inputs.targets == 'all') }}
 
   remote-servers:
     name: Remote servers
     needs: prepare
-    # The runner choice is described at the top of this file.
-    runs-on: >-
-      ${{ (inputs.macos_runner == 'avrea'
-      || (inputs.macos_runner != 'github' && vars.RELEASE_MACOS_RUNNER == 'avrea'))
-      && 'avrea-macos-26-8-vcpu' || 'macos-26' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: 0
@@ -93,10 +92,16 @@ jobs:
           ref: ${{ github.sha }}
       - uses: ./.github/actions/build-setup
         with:
-          target: aarch64-apple-darwin
+          target: x86_64-unknown-linux-musl
           source-sha: ${{ needs.prepare.outputs.source-sha }}
-      # One job builds every remote server, because a package cannot build the others' targets:
-      # the Linux ones are static and need only Rust's linker, the macOS ones need Apple's SDK.
+      - name: Setup macOS cross toolchain
+        uses: ShintoKosei/macos-cross-action/actions/setup@a4c4c3e84a9d6df1bd506a610ba6386792dfc956 # v1.2.0
+        with:
+          accept-apple-sdk-license: "true"
+          deployment-target: "11.0"
+          install-codesign-shim: "false"
+      # One Ubuntu job builds both Linux (static musl) and macOS (via macos-cross-action) remote
+      # servers; Darwin deployment-target and execution checks run on real macOS in macos-arm64.
       - name: Compile remote servers
         run: cargo xtask server
       - name: Check the remote servers
@@ -106,10 +111,12 @@ jobs:
             file -b "$binary" | grep -q '^ELF 64-bit'
           done
           darwin=target/remote-server/winc-server-Darwin
-          file -b "$darwin-arm64" | grep -q 'Mach-O 64-bit executable arm64'
-          file -b "$darwin-x86_64" | grep -q 'Mach-O 64-bit executable x86_64'
-          # An empty input ends the server at once; a killed or failed process would not exit 0.
-          "$darwin-arm64" </dev/null
+          for arch in arm64 x86_64; do
+            desc="$(file -b "$darwin-$arch")"
+            echo "$(basename "$darwin-$arch"): $desc"
+            # Linux `file` prints "Mach-O 64-bit arm64 executable"; macOS prints "Mach-O 64-bit executable arm64".
+            echo "$desc" | grep -Eq "Mach-O 64-bit (executable $arch|$arch executable)"
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: remote-servers

@@ -16,6 +16,7 @@ impl Setting {
                 | Setting::WordSeparators
                 | Setting::FilesExclude
                 | Setting::AiHeader(_)
+                | Setting::AiApiKey
                 | Setting::GithubToken
                 | Setting::RemoteServerDir
                 | Setting::RemoteEnv(_)
@@ -28,7 +29,8 @@ impl Setting {
                 _,
                 winc_config::plugin::SettingType::String
                     | winc_config::plugin::SettingType::Number
-                    | winc_config::plugin::SettingType::Secret
+                    | winc_config::plugin::SettingType::Secret,
+                _
             )
         ) || self.is_plugin_path()
             || self.is_ai_text()
@@ -49,7 +51,8 @@ impl Setting {
             Setting::PluginValue(
                 _,
                 _,
-                winc_config::plugin::SettingType::File | winc_config::plugin::SettingType::Folder
+                winc_config::plugin::SettingType::File | winc_config::plugin::SettingType::Folder,
+                _
             )
         )
     }
@@ -82,20 +85,28 @@ impl Setting {
         )
     }
 
-    /// 是否为调用模型的一项文本设置：接口地址、模型名、推理强度或密钥。
+    /// 是否为调用模型的一项文本设置：接口地址、模型名或推理强度。
     pub fn is_ai_text(self) -> bool {
         matches!(
             self,
-            Setting::AiBaseUrl | Setting::AiModel | Setting::AiReasoningEffort | Setting::AiApiKey
+            Setting::AiBaseUrl | Setting::AiModel | Setting::AiReasoningEffort
         )
     }
 }
 
 impl Setting {
+    /// 是否为字重设置：除加减按钮外，还可以点击数值直接输入。
+    pub fn is_font_weight(self) -> bool {
+        matches!(
+            self,
+            Setting::FontWeight | Setting::EditorFontWeight | Setting::TerminalFontWeight
+        )
+    }
+
     /// 返回设置项右侧的控件种类。
     pub fn control(self) -> SettingControl {
         match self {
-            Setting::PluginValue(_, _, kind) => match kind {
+            Setting::PluginValue(_, _, kind, _) => match kind {
                 winc_config::plugin::SettingType::Boolean => SettingControl::Switch,
                 winc_config::plugin::SettingType::Choice => SettingControl::Choice,
                 winc_config::plugin::SettingType::Flags => SettingControl::Checks,
@@ -107,6 +118,7 @@ impl Setting {
             | Setting::MarkdownFont => SettingControl::Font,
             Setting::EditorSize
             | Setting::EditorLineHeight
+            | Setting::MouseWheelSpeed
             | Setting::EditorFontWeight
             | Setting::UiSize
             | Setting::FontWeight
@@ -118,6 +130,7 @@ impl Setting {
             | Setting::TabWidth
             | Setting::MaxTabs
             | Setting::GitScanDepth
+            | Setting::GitInlineBlameHoverDelay
             | Setting::LspInitializeTimeout
             | Setting::AiTimeout => SettingControl::Stepper,
             Setting::Theme => SettingControl::Themes,
@@ -166,13 +179,17 @@ impl Setting {
             | Setting::ItalicComments
             | Setting::WheelZoom
             | Setting::HttpResponseBeside
+            | Setting::OpenPlacesBeside
             | Setting::Outline
             | Setting::LineNumbers
             | Setting::DiffInline
+            | Setting::DiffAlign
             | Setting::DiffCollapse
             | Setting::DiffIndentHeuristic
             | Setting::StatusBar
             | Setting::FullTabNames
+            | Setting::TabBarNavigation
+            | Setting::TabActionCloseVisibility
             | Setting::CloseTabOnDoubleClick
             | Setting::RenameOnTabClick
             | Setting::NewFileOnDoubleClick
@@ -199,12 +216,14 @@ impl Setting {
             | Setting::InsertFinalNewline
             | Setting::FormatOnSave
             | Setting::FixOnSave
+            | Setting::OrganizeImportsOnSave
             | Setting::LspAutoStart
             | Setting::LspInlayHints
             | Setting::LspProblems
             | Setting::GitModule
             | Setting::ProxyGit
             | Setting::ProxyAi
+            | Setting::Telemetry
             | Setting::GitConfirmPush
             | Setting::GitRememberCredentials
             | Setting::GitTrustAllRepositories
@@ -222,12 +241,12 @@ impl Setting {
             | Setting::FileAssociations
             | Setting::TerminalModule
             | Setting::RemoteModule
-            | Setting::LspModule
             | Setting::PluginsModule
-            | Setting::DebugModule
             | Setting::PluginCheckUpdates
             | Setting::Plugin(_)
             | Setting::PluginHeader(_)
+            | Setting::PluginFilePage(..)
+            | Setting::PluginOwnSettings(_)
             | Setting::RemoteRememberPasswords
             | Setting::RemoteGitIdentity
             | Setting::TerminalCursorBlinking
@@ -304,7 +323,6 @@ impl Setting {
             | Setting::Keymap => SettingControl::Choice,
             Setting::AddLanguage
             | Setting::AddFixLanguage
-            | Setting::AddLspLanguage
             | Setting::AddAiHeader
             | Setting::AddRemoteEnv
             | Setting::AddHostEnv
@@ -346,6 +364,7 @@ impl Setting {
             Setting::Updates
             | Setting::KeyMatches
             | Setting::InstallPlugin
+            | Setting::PluginCategory
             | Setting::CommunityLoad
             | Setting::CommunityRefresh
             | Setting::CommunityRetry
@@ -355,6 +374,7 @@ impl Setting {
             | Setting::PluginLog(_)
             | Setting::CommunityPlugin(_) => SettingControl::Button,
             Setting::OpenConfig
+            | Setting::OpenProjectConfig
             | Setting::DefaultApps
             | Setting::ExportSettings
             | Setting::ImportSettings

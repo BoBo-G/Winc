@@ -69,9 +69,15 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>) {
         let mut h = content.min(window.h - 2.0 * MARGIN).max(0.0);
         let (x, y) = if l == 0 {
             let mut y = popup.at.1;
-            // 附在一行上：放在这一行下方，放不下时放在上方；两边都放不下时放在空间较大的一边，
-            // 高度限在这一边内，其余的滚动。从状态栏弹出的菜单因此不遮挡状态栏。
-            if let Some((top, bottom)) = popup.line {
+            // 指定了下沿且上方放得下：菜单的下沿落在这条线上。
+            let lifted = popup
+                .above
+                .filter(|edge| content <= edge - window.y - MARGIN);
+            if let Some(edge) = lifted {
+                y = edge - h;
+            } else if let Some((top, bottom)) = popup.line {
+                // 附在一行上：放在这一行下方，放不下时放在上方；两边都放不下时放在空间较大的一边，
+                // 高度限在这一边内，其余的滚动。从状态栏弹出的菜单因此不遮挡状态栏。
                 let below = (window.bottom() - MARGIN - edge_below(bottom)).max(0.0);
                 let above = (edge_above(top) - window.y - MARGIN).max(0.0);
                 if content <= below || content > above && below >= above {
@@ -190,7 +196,7 @@ fn can_check(row: &PopupRow) -> bool {
         } => *checked || *checkable,
         PopupRow::Submenu { checked, .. } => *checked,
         PopupRow::Entry { .. } => true,
-        PopupRow::Separator | PopupRow::Query(_) | PopupRow::Grid(_) => false,
+        PopupRow::Separator | PopupRow::Header(_) | PopupRow::Query(_) | PopupRow::Grid(_) => false,
     }
 }
 
@@ -229,6 +235,7 @@ fn measure(
         h += row_height(row);
         let (row_lead, text) = match row {
             PopupRow::Separator => continue,
+            PopupRow::Header(title) => (check, frame.measure(Font::ui(small).bold(), title)),
             PopupRow::Grid(_) => {
                 w = w.max(grid_width());
                 continue;
@@ -290,7 +297,7 @@ fn icon_column(rows: &[PopupRow]) -> f32 {
                 }
             }
             PopupRow::Entry { .. } => has_item = true,
-            PopupRow::Separator | PopupRow::Query(_) | PopupRow::Grid(_) => {}
+            PopupRow::Separator | PopupRow::Header(_) | PopupRow::Query(_) | PopupRow::Grid(_) => {}
         }
     }
     if has_item { ICON_COLUMN } else { 0.0 }
@@ -300,6 +307,7 @@ fn icon_column(rows: &[PopupRow]) -> f32 {
 fn row_height(row: &PopupRow) -> f32 {
     match row {
         PopupRow::Separator => SEPARATOR,
+        PopupRow::Header(_) => 22.0,
         PopupRow::Grid(cells) => grid_height(cells),
         PopupRow::Item { label, .. } if label.subtitle.is_some() => ROW_TALL,
         _ => ROW,
@@ -311,7 +319,7 @@ fn row_height(row: &PopupRow) -> f32 {
 fn text_line(app: &App, row: Option<(&PopupRow, &Rect)>, last: bool) -> Option<(Rect, Font)> {
     let (row, rect) = row?;
     match row {
-        PopupRow::Separator | PopupRow::Grid(_) => None,
+        PopupRow::Separator | PopupRow::Header(_) | PopupRow::Grid(_) => None,
         PopupRow::Item { label, .. } if last && label.subtitle.is_some() => {
             let line = Rect::new(rect.x, rect.y + ROW - 6.0, rect.w, ROW - 4.0);
             Some((line, Font::ui(app.fonts.ui_small)))
@@ -357,6 +365,13 @@ fn draw_level(
             continue;
         }
         let (title, subtitle, icon, checked, enabled, danger, key, submenu) = match row {
+            PopupRow::Header(title) => {
+                let font = Font::ui(app.fonts.ui_small).bold();
+                let x = rect.x + check;
+                let base = ui_baseline(app, *rect, app.fonts.ui_small);
+                frame.text(font, (x, base), title, p.text_dim, clip);
+                continue;
+            }
             PopupRow::Separator => {
                 let y = separator_y(app, frame, level, i, *rect);
                 let width = rect.w - 2.0 * SEPARATOR_INSET;
@@ -440,8 +455,7 @@ fn draw_level(
                 let icon = if *dir {
                     MenuIcon::Folder
                 } else {
-                    let (glyph, colors) = winc_theme::file_kind(name);
-                    MenuIcon::File(glyph, colors)
+                    app.file_menu_icon(name)
                 };
                 (
                     name.as_str(),

@@ -170,3 +170,35 @@ fn undoing_a_live_rewrite_restores_the_caret() {
     let _ = std::fs::remove_dir_all(gap_dir);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// 在可编辑预览中单击块级公式时，按下期间不得把光标回退到文档开头；松开后直接进入公式块（#2841）。
+#[test]
+fn clicking_math_block_does_not_jump_caret_to_document_start() {
+    let text = "前文\n\n$$\na^2 + b^2 = c^2\n$$\n\n后文\n";
+    let (mut app, dir) = live_doc("md-click-math", text);
+    let after = text.find("后文").unwrap();
+    let after_char = text[..after].chars().count();
+    app.editor.active_mut().unwrap().selection = winc_core::Selection::point(after_char);
+    app.start_live_editing();
+    paint(&mut app);
+
+    let (x, y, first_y) = {
+        let laid = app.preview.markdown.layout.as_ref().unwrap();
+        let area = app.preview.markdown.area;
+        let scroll = app.preview.markdown.scroll();
+        let first_y = area.y + laid.pad - scroll + laid.tops[0];
+        let math_y = area.y + laid.pad - scroll + laid.tops[1] + laid.blocks[1].block.height / 2.0;
+        (laid.left + laid.key.width / 2.0, math_y, first_y)
+    };
+    app.click_markdown(x, y);
+    app.ime.cursor = None;
+    paint(&mut app);
+    assert!(app.ime.cursor.is_none());
+
+    app.pointer.drag = crate::app::Drag::None;
+    paint(&mut app);
+    let caret = app.ime.cursor.expect("松开鼠标后公式块内应显示光标");
+    assert!(caret.y > first_y);
+
+    let _ = std::fs::remove_dir_all(dir);
+}

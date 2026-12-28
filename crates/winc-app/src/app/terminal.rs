@@ -126,6 +126,8 @@ enum Request {
     Errors,
     /// 失败命令的输出，认出的报错位置变成诊断。
     Problems,
+    /// 插件读取终端输出：整个终端的内容，包含回滚缓冲和屏幕上的行。
+    Plugin,
 }
 
 /// 标签栏上可以点的东西，画的时候记下位置（[`TerminalPanel::hits`]）。
@@ -139,14 +141,16 @@ pub(crate) enum HeaderHit {
     Pane(usize, usize),
     /// 竖向列表里拆分的标签下一个终端的关闭按钮，参数同 `Pane`。
     ClosePane(usize, usize),
+    /// 竖向模式下存在辅助标签时，顶栏中切回终端的一级标签。
+    TerminalTab,
+    /// 右侧窄栏竖向模式下，顶栏左侧展开会话列表的下拉胶囊。
+    TerminalPicker,
     /// 新建标签的「+」。
     New,
     /// 「重新启动」：shell 退出了、或者辅助进程退出了时。
     Restart,
     /// 收起标签栏所在的停靠面板。
     Hide,
-    /// 「+」右边选 shell 的按钮。
-    ShellMenu,
     /// 辅助标签：大纲或结果标签（见 [`crate::app::AuxTab`]）。
     AuxTab(crate::app::AuxTab),
     /// 辅助标签的关闭按钮：大纲放回文件树下方，结果标签关掉。
@@ -155,12 +159,10 @@ pub(crate) enum HeaderHit {
     SearchDialog,
     /// 显示大纲标签时的「全部展开」「全部折叠」。
     OutlineFold,
-    /// 把面板挪到编辑区右边，或者挪回下面；显示辅助标签时把辅助标签整体移到另一个面板。
-    Position,
+    /// 面板和当前终端的「⋯」更多菜单（停靠位置、标签布局、移至编辑器等）。
+    More,
     /// 最大化面板，或者还原（⌘⇧↩）。
     Maximize,
-    /// 把当前终端移到编辑器标签。
-    Editor,
     /// 把编辑器终端移回面板。
     Panel,
     /// 拆分当前的终端（见 `App::split_terminal`）。
@@ -259,6 +261,8 @@ pub(crate) struct TerminalPanel {
     want_active: Option<usize>,
     /// 等着启动的运行配置。
     run_queue: Vec<run::RunStart>,
+    /// 等用户 shell 的环境取到以后才能启动的插件终端。
+    env_wait: Vec<run::EnvWait>,
     /// 新建的标签起来以后先写给它的输入（⌃⇧↩ 发代码时还没有终端）。
     pub pending_input: Option<Vec<u8>>,
     /// 延后写入终端的输入：Python 交互式解释器会将与括号粘贴紧邻到达的回车并入粘贴内容，发送
@@ -279,6 +283,7 @@ pub(crate) struct TerminalPanel {
     /// 启动不了时给用户看的原因，画在面板里。
     pub error: Option<String>,
     next_id: u16,
+    next_instance: u64,
     next_request: u32,
     /// 还没回来的取行请求：（请求编号，标签编号，用途）。
     ///
@@ -306,6 +311,23 @@ impl TerminalPanel {
     /// 正在看的标签。
     pub fn tab(&self) -> Option<&TermTab> {
         self.tabs.get(self.active)
+    }
+
+    /// 没有终端、也没有等着建的终端时放掉辅助进程的连接，返回是否放掉了。
+    ///
+    /// 此时辅助进程自己会退出，关掉它的 stdin。之后新建的标签由下一个辅助进程建，不发给正在退出的
+    /// 这一个（发了也收不到，还会被当成辅助进程中止）。
+    fn release_idle_client(&mut self) -> bool {
+        let idle = self.tab_count() == 0
+            && self.want.is_empty()
+            && self.run_queue.is_empty()
+            && self.env_wait.is_empty();
+        if idle {
+            self.client = None;
+            self.ready = false;
+            self.crashed = false;
+        }
+        idle
     }
 
     /// 正在看的标签，可变引用。
@@ -348,9 +370,11 @@ impl TerminalPanel {
                 .any(|tab| tab.panes().any(|pane| pane.id == id))
         };
         match message {
-            FromHelper::Hello { .. } | FromHelper::History { .. } | FromHelper::Failed { .. } => {
-                true
+            // 插件读取的输出不显示。
+            FromHelper::History { id, .. } => {
+                !(self.requests.iter()).any(|&(asked, _, by)| asked == *id && by == Request::Plugin)
             }
+            FromHelper::Hello { .. } | FromHelper::Failed { .. } => true,
             FromHelper::Frame { tab, .. } | FromHelper::Blocks { tab, .. } => shows(*tab),
             FromHelper::Event {
                 tab,
@@ -385,12 +409,22 @@ impl TerminalPanel {
         })
     }
 
+    /// 在正在用的一栏的标签 `tabs` 和其余各栏 `groups` 中查找编号为 `id` 的终端（含拆分出的）。
+    fn find_in_groups<'a>(
+        tabs: &'a mut [TermTab],
+        groups: &'a mut [groups::TermGroup],
+        id: u16,
+    ) -> Option<&'a mut TermTab> {
+        let others = groups.iter_mut().map(|group| group.tabs.as_mut_slice());
+        (std::iter::once(tabs).chain(others)).find_map(|tabs| Self::find_tab(tabs, id))
+    }
+
     /// 向编号为 `id` 且仍在运行的终端写出 `bytes`，并按需补发帧额度；已写出时返回 `true`。
     pub(super) fn write_input(&mut self, id: u16, bytes: &[u8]) -> bool {
         let Some(client) = &self.client else {
             return false;
         };
-        let Some(tab) = Self::find_tab(&mut self.tabs, id) else {
+        let Some(tab) = Self::find_in_groups(&mut self.tabs, &mut self.groups, id) else {
             return false;
         };
         if tab.ended.is_some() || bytes.is_empty() {
@@ -422,6 +456,18 @@ impl TerminalPanel {
         }
         tab.remove_pane(id);
         Some((index, false))
+    }
+
+    /// 分配一个新的终端标签编号。
+    pub(in crate::app) fn reserve_id(&mut self) -> u16 {
+        self.next_id = self.next_id.wrapping_add(1);
+        self.next_id
+    }
+
+    /// 分配一个新的终端标签单调实例号。
+    pub(in crate::app) fn reserve_instance(&mut self) -> u64 {
+        self.next_instance = self.next_instance.wrapping_add(1);
+        self.next_instance
     }
 
     /// 向辅助进程要 `tab` 的历史行 `range`，记下要来干什么。
@@ -532,9 +578,9 @@ fn theme_colors(p: &Palette) -> Theme {
         *slot = rgb(color);
     }
     Theme {
-        fg: rgb(p.syntax_text),
-        bg: rgb(p.editor_bg),
-        cursor: rgb(p.caret),
+        fg: rgb(p.terminal_fg),
+        bg: rgb(p.terminal_bg),
+        cursor: rgb(p.terminal_cursor),
         palette,
     }
 }
@@ -556,7 +602,10 @@ impl App {
     /// 面板外时把焦点放进去。
     pub(super) fn toggle_terminal(&mut self) {
         let in_terminal = self.focus.in_terminal();
-        if !self.terminal.primary.open || !self.terminal.dock_visible(Dock::Primary) {
+        if !self.terminal.primary.open
+            || !self.terminal.dock_visible(Dock::Primary)
+            || self.shown_aux_tab_in(Dock::Primary).is_some()
+        {
             self.open_terminal_panel();
         } else if in_terminal
             && self.terminal.group_dock(self.terminal.group_at) == Dock::Primary
@@ -640,6 +689,10 @@ impl App {
         t.want_into.clear();
         t.want_editor.clear();
         t.want_active = None;
+        // 排队的程序和等着送的输入属于原目录。
+        t.run_queue.clear();
+        t.env_wait.clear();
+        t.pending_input = None;
         t.active = 0;
         t.client = None;
         t.ready = false;
@@ -647,6 +700,8 @@ impl App {
         for id in ids {
             self.forget_terminal_tab(id);
         }
+        self.code_terminals_lost();
+        self.drop_lost_debug_build();
         for document in documents {
             self.detach_terminal_editor_document(document);
         }
@@ -706,7 +761,7 @@ impl App {
         }
         let busy: Vec<&str> = (self.terminal.all_tabs().flat_map(TermTab::panes))
             .filter(|tab| match &request {
-                CloseRequest::Tabs(ids) => self
+                CloseRequest::Tabs(_, ids) => self
                     .terminal
                     .group_of(tab.id)
                     .and_then(|at| self.terminal.editor_at(at))
@@ -721,7 +776,7 @@ impl App {
             many => (None, many.len()),
         };
         let message = match (&request, name) {
-            (CloseRequest::Tabs(_), _) => t!("terminal-close-confirm", name = busy.join(", ")),
+            (CloseRequest::Tabs(..), _) => t!("terminal-close-confirm", name = busy.join(", ")),
             (CloseRequest::Quit, Some(name)) => t!("terminal-quit-confirm-one", name = name),
             (CloseRequest::Quit, None) => t!("terminal-quit-confirm-many", count = count),
             (CloseRequest::Switch(_), Some(name)) => {
@@ -730,10 +785,10 @@ impl App {
             (CloseRequest::Switch(_), None) => {
                 t!("terminal-switch-folder-confirm-many", count = count)
             }
-            (CloseRequest::CloseFolder, Some(name)) => {
+            (CloseRequest::CloseFolder(_), Some(name)) => {
                 t!("terminal-close-folder-confirm-one", name = name)
             }
-            (CloseRequest::CloseFolder, None) => {
+            (CloseRequest::CloseFolder(_), None) => {
                 t!("terminal-close-folder-confirm-many", count = count)
             }
             (_, Some(name)) => t!("terminal-close-window-confirm-one", name = name),
@@ -745,11 +800,11 @@ impl App {
                 t!("terminal-switch-folder-confirm-detail"),
                 t!("terminal-switch-folder-confirm-button"),
             ),
-            CloseRequest::CloseFolder => (
+            CloseRequest::CloseFolder(_) => (
                 t!("terminal-close-folder-confirm-detail"),
                 t!("cmd-close-folder"),
             ),
-            CloseRequest::Tabs(_) => (t!("terminal-close-confirm-detail"), t!("common-close")),
+            CloseRequest::Tabs(..) => (t!("terminal-close-confirm-detail"), t!("common-close")),
             CloseRequest::CloseWindow => (
                 t!("terminal-close-window-confirm-detail"),
                 t!("cmd-close-window"),
@@ -949,15 +1004,7 @@ impl App {
             }
             client.send(&ToHelper::Close { tab: id });
         }
-        // 最后一个关掉了（也没有等着建的）：辅助进程自己会退出，连接马上放掉（关掉它的
-        // stdin）。之后新建的标签由下一个辅助进程建，不发给正在退出的这一个（发了也收不到，
-        // 还会被当成辅助进程中止）。
-        let last = t.tab_count() == 0 && t.want.is_empty() && t.run_queue.is_empty();
-        if last {
-            t.client = None;
-            t.ready = false;
-            t.crashed = false;
-        }
+        let last = t.release_idle_client();
         self.forget_terminal_tab(id);
         let t = &mut self.terminal;
         if gone && (t.active > index || t.active >= t.tabs.len()) {
@@ -981,7 +1028,7 @@ impl App {
         if gone {
             self.tidy_terminal_groups();
         }
-        if last {
+        if last && self.focus.in_terminal() {
             self.set_focus(Focus::Editor);
         }
         self.terminal_activated();
@@ -992,6 +1039,7 @@ impl App {
     /// 清理已删除标签的相关状态：还没回来的取行请求（辅助进程不会再答）、查找、F8、报错变成的
     /// 诊断、链接、改名字的输入框。焦点在它的输入框里时回到终端。
     pub(in crate::app::terminal) fn forget_terminal_tab(&mut self, id: u16) {
+        self.code_terminal_gone(id);
         let t = &mut self.terminal;
         t.requests.retain(|&(_, tab, _)| tab != id);
         if t.find.as_ref().is_some_and(|f| f.tab == id) {
@@ -1021,6 +1069,7 @@ impl App {
                 self.set_focus(Focus::Terminal);
             }
         }
+        self.drop_lost_debug_build();
     }
 
     /// 切到第 `index` 个标签。

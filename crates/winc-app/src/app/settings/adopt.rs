@@ -8,7 +8,10 @@ impl App {
     /// `config` 由另一个窗口写入，或者是本窗口写回时文件中带有手动修改的项。更新的内容包括字体和
     /// 字号、Tab 宽度、主题和各开关，效果与在本窗口的设置页中修改相同，只是不再写文件。
     pub(crate) fn adopt_config(&mut self, config: Config) {
+        let (lsp, debug) = (self.lsp_enabled(), self.debug_enabled());
         let old = std::mem::replace(&mut self.config, config);
+        let lsp_module = self.lsp_enabled() != lsp;
+        let debug_module = self.debug_enabled() != debug;
         let new = &self.config;
         if old.keymap != new.keymap || old.shortcuts != new.shortcuts {
             for problem in winc_keymap::install_from(new) {
@@ -53,8 +56,10 @@ impl App {
         let compact = old.compact_folders != new.compact_folders;
         let tree_sort_order = old.tree_sort_order != new.tree_sort_order;
         let tree_details = old.tree_show_details != new.tree_show_details;
-        let exclude = old.files_exclude != new.files_exclude;
-        let diff_layout = old.diff_inline != new.diff_inline;
+        let exclude = old.files_exclude != new.files_exclude
+            || old.git_ignored_repositories != new.git_ignored_repositories;
+        let diff_layout = old.diff_inline != new.diff_inline
+            || old.diff_align_unchanged != new.diff_align_unchanged;
         let diff_collapse = old.diff_collapse_unchanged != new.diff_collapse_unchanged;
         let diff_indent = old.diff_indent_heuristic != new.diff_indent_heuristic;
         let commit_tree = old.git_commit_tree != new.git_commit_tree;
@@ -73,6 +78,8 @@ impl App {
             && new.git_remember_credentials == Some(false);
         let forget_passwords = old.remote_remember_passwords == Some(true)
             && new.remote_remember_passwords != Some(true);
+        let telemetry_changed =
+            (old.telemetry_enabled != Some(false)) != (new.telemetry_enabled != Some(false));
         let title_bar = old.ui_native_title_bar != new.ui_native_title_bar;
         let stop_terminal =
             old.terminal_enabled != new.terminal_enabled && new.terminal_enabled == Some(false);
@@ -84,16 +91,16 @@ impl App {
             old.terminal_mark_errors == Some(true) && new.terminal_mark_errors != Some(true);
         let stop_remote =
             old.remote_enabled != new.remote_enabled && new.remote_enabled != Some(true);
-        let lsp_module = old.lsp_enabled != new.lsp_enabled;
-        let debug_module =
-            old.debug_enabled != new.debug_enabled || old.terminal_enabled != new.terminal_enabled;
         let plugins = old.plugins_enabled != new.plugins_enabled
             || old.plugins_active != new.plugins_active
             || old.plugins_settings != new.plugins_settings
             || old.plugins_dev != new.plugins_dev
-            || old.plugins_check_updates != new.plugins_check_updates;
+            || old.plugins_check_updates != new.plugins_check_updates
+            || old.lsp_enabled != new.lsp_enabled
+            || old.debug_enabled != new.debug_enabled;
         let inlays = old.lsp_inlay_hints != new.lsp_inlay_hints;
         let lsp_servers = old.lsp_servers != new.lsp_servers;
+        let lsp_auto_start = old.lsp_auto_start != Some(true) && new.lsp_auto_start == Some(true);
         let extension_languages = old.extension_languages != new.extension_languages;
         let terminal_position = old.terminal_right != new.terminal_right;
         let terminal_theme = old.terminal_theme != new.terminal_theme;
@@ -201,7 +208,11 @@ impl App {
         if old.ai_headers != self.config.ai_headers {
             self.refresh_ai_header_rows();
         }
+        if old.git_generate_commit_message != self.config.git_generate_commit_message {
+            self.sync_ai_commit_visibility();
+        }
         if old.remote_hosts != self.config.remote_hosts {
+            self.update_workspace_watch(&old);
             self.refresh_host_rows();
         }
         if old.system_proxy != self.config.system_proxy
@@ -232,6 +243,9 @@ impl App {
         if forget_passwords {
             crate::app::remote::passwords::forget_all();
         }
+        if telemetry_changed {
+            crate::telemetry::set_enabled(self.config.telemetry_enabled != Some(false));
+        }
         if stop_terminal {
             self.stop_terminal();
         }
@@ -260,18 +274,28 @@ impl App {
             self.lsp_inlays_changed();
         }
         self.sync_problems_tab();
+        if !lsp_module {
+            let host = self.workspace_host();
+            let host = host.as_ref().map(winc_backend::Target::as_str);
+            let languages: Vec<_> = (self.editor.documents.iter())
+                .map(|doc| doc.highlighter.language().id)
+                .filter(|id| old.lsp_command(id, host) != self.config.lsp_command(id, host))
+                .collect();
+            if !languages.is_empty() {
+                self.plugin_lsp_changed(&languages);
+            }
+        }
         if lsp_servers {
             self.lsp_servers_changed();
+        }
+        if lsp_auto_start {
+            self.auto_start_lsp();
         }
         if terminal_position {
             self.terminal_position_changed();
         }
         self.keep_one_aux_tab();
-        // 模块关闭后它的那一页不再列出：设置停在该页时改到「模块」页。
-        let page = self.settings.selected.page();
-        if self.settings.open && !SettingsPage::listed(self.settings_modules()).any(|p| p == page) {
-            self.settings_show_page(SettingsPage::Modules);
-        }
+        self.leave_unlisted_settings_page();
         self.reload_run_configs();
         if title_bar {
             self.sync_title_bar();
@@ -296,8 +320,10 @@ impl App {
             crate::macos::relocalize_app_menu();
             crate::macos::relocalize_window_menus();
         }
-        if self.plugins_enabled() {
+        if self.plugins.is_some() {
             self.relocalize_plugins();
+        }
+        if self.plugins_enabled() {
             self.refresh_community_view();
             self.settings.community_readme_cache.clear();
             self.settings.local_readme_cache.clear();

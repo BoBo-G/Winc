@@ -35,6 +35,8 @@ const RESULT_FADE: Duration = Duration::from_millis(1200);
 pub(crate) struct HttpState {
     /// 正在发送的请求；没有时为 `None`。
     running: Option<Running>,
+    /// 各响应标签对应的请求方法和地址。
+    pub(in crate::app) responses: HashMap<DocumentId, String>,
     /// 刚结束的请求，其按钮正从结果淡回常态；关闭动画效果时没有。
     pub(in crate::app) finished: Option<Finished>,
     /// 各文档的请求行；绘制行号栏时读取，文档内容变化后重新计算。
@@ -50,8 +52,8 @@ struct Running {
     doc: DocumentId,
     /// 请求行的行号（从 0 起）。
     line: usize,
-    /// 响应标签页的标题。
-    title: String,
+    /// 请求方法和地址。
+    request: String,
     /// 取消入口。
     cancel: Cancel,
     /// 后台线程送回结果的通道，成功时为响应和响应标签页的内容。
@@ -109,21 +111,27 @@ impl App {
 
     /// 请求按钮是否在动画中：发送中且开着动画效果时转动，结束后淡回常态。
     pub(in crate::app) fn http_animating(&self) -> bool {
-        // 发送期间可以切换或关闭标签。只有仍在某个窗格中显示的请求文件需要逐帧重绘。
-        let shown = |id| {
-            self.editor.active().is_some_and(|doc| doc.id == id)
-                || self
-                    .editor
-                    .panes
-                    .others
-                    .iter()
-                    .any(|pane| pane.active == Some(id))
-        };
         self.http
             .running
             .as_ref()
-            .is_some_and(|r| shown(r.doc) && self.animations_on())
-            || self.http.finished.as_ref().is_some_and(|f| shown(f.doc))
+            .is_some_and(|r| self.http_shown(r.doc) && self.animations_on())
+            || self.http_finishing()
+    }
+
+    /// 请求按钮是否正在淡回常态。
+    pub(in crate::app) fn http_finishing(&self) -> bool {
+        (self.http.finished.as_ref()).is_some_and(|f| self.http_shown(f.doc))
+    }
+
+    /// 请求文件 `id` 是否显示在某个窗格中。发送期间可以切换或关闭标签，不显示时不需要重绘。
+    fn http_shown(&self, id: DocumentId) -> bool {
+        self.editor.active().is_some_and(|doc| doc.id == id)
+            || self
+                .editor
+                .panes
+                .others
+                .iter()
+                .any(|pane| pane.active == Some(id))
     }
 
     /// 当前标签页是否为 `.http` 请求文件。
@@ -185,10 +193,7 @@ impl App {
         }
         self.http.finished = None;
         let line = request.line;
-        let title = t!(
-            "editor-http-response-title",
-            request = format!("{} {}", request.method, request.url)
-        );
+        let name = format!("{} {}", request.method, request.url);
         let cancel = Cancel::default();
         let (send, receive) = mpsc::channel();
         let proxy = self.link.proxy.clone();
@@ -207,7 +212,7 @@ impl App {
         self.http.running = Some(Running {
             doc: doc_id,
             line,
-            title,
+            request: name,
             cancel,
             receive,
             api: None,
@@ -228,10 +233,7 @@ impl App {
         }
         self.http.finished = None;
         let line = request.line;
-        let title = t!(
-            "editor-http-response-title",
-            request = format!("{} {}", request.method, request.url)
-        );
+        let request_name = format!("{} {}", request.method, request.url);
         let cancel = Cancel::default();
         let (send, receive) = mpsc::channel();
         let proxy = self.link.proxy.clone();
@@ -248,7 +250,7 @@ impl App {
         self.http.running = Some(Running {
             doc: doc_id,
             line,
-            title,
+            request: request_name,
             cancel,
             receive,
             api: Some(ctx),
@@ -300,14 +302,14 @@ impl App {
         if let Some(api_ctx) = running.api {
             self.on_api_http_done(
                 doc,
-                &running.title,
+                &running.request,
                 api_ctx,
                 result.map(|(response, _)| response),
             );
             return;
         }
         match result {
-            Ok((response, text)) => self.show_response(&running.title, &response, &text),
+            Ok((response, text)) => self.show_response(running.request, &response, &text),
             Err(SendError::Cancelled) => {}
             Err(e) => {
                 let error = send_error(&e);
@@ -317,13 +319,12 @@ impl App {
         self.request_redraw();
     }
 
-    /// 标题为 `title` 的响应标签在 `origin` 以外的窗格里打开着时，返回那个窗格。
-    fn output_beside(&self, title: &str, origin: PaneId) -> Option<PaneId> {
-        let doc = (self.editor.documents.iter())
-            .find(|d| !d.terminal && d.path.is_none() && d.title.as_deref() == Some(title))?;
+    /// 响应标签所在的其他窗格。
+    fn output_beside(&self, id: DocumentId, origin: PaneId) -> Option<PaneId> {
         let panes = self.editor.panes.tree.panes();
-        (panes.into_iter())
-            .find(|&pane| pane != origin && self.editor.pane_tabs(pane).0.contains(&doc.id))
+        panes
+            .into_iter()
+            .find(|&pane| pane != origin && self.editor.pane_tabs(pane).0.contains(&id))
     }
 
     /// 把前台窗格里刚显示的响应标签移到请求文件旁边：已经分屏时放进另一个窗格，否则向右拆出
@@ -348,31 +349,36 @@ impl App {
         }
     }
 
-    /// 在标题为 `title` 的只读标签页中显示响应 `response` 的内容 `text`，并在状态栏提示状态和用时。
-    ///
-    /// 开启了 `editor.httpResponseBeside` 时，响应放在请求文件旁边的窗格里（没有分屏时向右拆分，
-    /// 再发送时更新那个窗格里的标签），焦点留在请求文件上。
-    pub(in crate::app) fn show_response(&mut self, title: &str, response: &Response, text: &str) {
+    /// 按请求方法和地址复用响应标签，启用分屏时将焦点留在请求文件上。
+    pub(in crate::app) fn show_response(&mut self, name: String, response: &Response, text: &str) {
+        let title = t!("editor-http-response-title", request = name.as_str());
+        let existing = self
+            .http
+            .responses
+            .iter()
+            .find_map(|(&id, request)| (request == &name).then_some(id));
         let beside = self.config.http_split_response == Some(true);
         let origin = self.editor.panes.focused;
         let request = self.editor.active().map(|doc| doc.id);
         let language = winc_syntax::detect("response.http");
         // 上一次的响应已在旁边的窗格里：只更新它的内容，不把它换到这个窗格里来。
-        let beside_already = beside && self.output_beside(title, origin).is_some();
-        if beside_already && self.editor.refresh_output(title, None, text) {
-            let tab = (self.editor.documents.iter_mut())
-                .find(|d| !d.terminal && d.path.is_none() && d.title.as_deref() == Some(title));
-            if let Some(doc) = tab {
-                doc.choose_language(language);
+        let updated = existing.filter(|&id| {
+            beside
+                && self.output_beside(id, origin).is_some()
+                && self.editor.refresh_output_at(id, &title, None, text)
+        });
+        let id = updated.unwrap_or_else(|| self.editor.show_output_at(existing, &title, text));
+        if let Some(index) = self.editor.index_of(id) {
+            if let Some(old) = existing.filter(|&old| old != id) {
+                self.http.responses.remove(&old);
             }
-        } else {
-            let index = self.editor.show_output(title, text);
-            if let Some(doc) = self.editor.documents.get_mut(index) {
-                doc.choose_language(language);
-            }
-            self.activate_tab(index);
-            if beside {
-                self.move_response_beside(origin, request);
+            self.http.responses.insert(id, name);
+            self.editor.documents[index].choose_language(language);
+            if updated.is_none() {
+                self.activate_tab(index);
+                if beside {
+                    self.move_response_beside(origin, request);
+                }
             }
         }
         let millis = response.elapsed.as_millis() as u64;
@@ -543,7 +549,7 @@ fn http_animation_follows_the_request_across_panes() {
     app.http.running = Some(Running {
         doc,
         line: 0,
-        title: String::new(),
+        request: String::new(),
         cancel: Cancel::default(),
         receive,
         api: None,

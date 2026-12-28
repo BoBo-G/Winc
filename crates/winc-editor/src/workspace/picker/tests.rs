@@ -5,7 +5,7 @@ use super::*;
 
 /// 按变化的路径更新文件表，返回新表；表不需要变化时返回 `None`。
 fn updated(root: &Path, base: &Files, paths: &[PathBuf], cancel: &AtomicBool) -> Option<Files> {
-    patch(root, base, paths, cancel)
+    patch(root, &[], base, paths, cancel)
         .expect("本机的目录总能查看")
         .files
 }
@@ -295,4 +295,104 @@ fn file_index_follows_symlinked_directories_and_skips_cycles() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&ext_a);
     let _ = std::fs::remove_dir_all(&ext_b);
+}
+
+#[test]
+fn extra_folder_changes_patch_incrementally_and_rescan_defers_when_idle() {
+    let root = crate::test_util::scratch("index-extra-root");
+    let extra = crate::test_util::scratch("index-extra-dir");
+    write(&root, "main.rs");
+    write(&extra, "lib.rs");
+    write(&extra, "gone.rs");
+
+    let (sender, woken) = mpsc::channel();
+    let mut index = FileIndex::spawn_with(&root, std::slice::from_ref(&extra), move || {
+        let _ = sender.send(());
+    });
+    while !index.is_ready() {
+        woken
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("initial index walk timed out");
+        index.poll();
+    }
+
+    write(&extra, "new.rs");
+    std::fs::remove_file(extra.join("gone.rs")).unwrap();
+    let label = extra.file_name().unwrap().to_string_lossy().into_owned();
+    let stale = index.apply_when(
+        Changes {
+            paths: vec![extra.join("new.rs"), extra.join("gone.rs")],
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(!stale);
+    while !index.is_ready() {
+        woken
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("extra folder patch timed out");
+        index.poll();
+    }
+    let mut paths: Vec<String> = (0..index.len())
+        .map(|i| index.file(i).unwrap().path.to_owned())
+        .collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            "main.rs".to_owned(),
+            format!("{label}/lib.rs"),
+            format!("{label}/new.rs"),
+        ]
+    );
+    assert_eq!(index.take_missing(), vec![extra.join("gone.rs")]);
+
+    let deferred = index.apply_when(
+        Changes {
+            rescan: true,
+            ..Default::default()
+        },
+        false,
+    );
+    assert!(deferred);
+    assert!(index.is_ready());
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&extra);
+}
+
+/// 索引超限状态：未超限时为假；第 1 层超限、按层截断、附加目录超限及增量更新后均准确标记。
+#[test]
+fn truncated_tracks_limit_across_collection_parts_and_patches() {
+    let root = crate::test_util::scratch("index-truncated-root");
+    let extra = crate::test_util::scratch("index-truncated-extra");
+    for path in ["a.rs", "b.rs", "sub/c.rs", "sub/d.rs"] {
+        write(&root, path);
+    }
+    for path in ["e.rs", "f.rs"] {
+        write(&extra, path);
+    }
+    let cancel = AtomicBool::new(false);
+
+    // 未超限。
+    let full = collect(&root, 4, &cancel);
+    assert!(!full.truncated && full.layers.is_none());
+
+    // 第 1 层本身超过上限且无子目录：`layers` 为 `None`，仍标记截断。
+    let shallow = collect(&extra, 1, &cancel);
+    assert!(shallow.truncated && shallow.layers.is_none() && shallow.len() == 1);
+
+    // 第 2 层超限按层截断：增量更新保留截断标记。
+    let layered = collect(&root, 3, &cancel);
+    assert!(layered.truncated && layered.layers == Some(1) && layered.len() == 2);
+    write(&root, "z.rs");
+    let patched = updated(&root, &layered, &[root.join("z.rs")], &cancel).unwrap();
+    assert!(patched.truncated && patched.layers == Some(1));
+
+    // 主目录未超限，但附加目录使总数超限。
+    let combined = collect_all(&root, &[("extra".to_owned(), extra.clone())], 5, &cancel);
+    assert!(combined.truncated);
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&extra);
 }

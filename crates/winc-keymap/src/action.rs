@@ -5,6 +5,7 @@ use super::*;
 mod english;
 mod group;
 mod list;
+mod pinyin;
 mod title;
 
 pub use list::ACTIONS;
@@ -44,6 +45,8 @@ pub enum Action {
     ExportSettings,
     /// 打开全局配置文件（`config.json`）。
     OpenConfigFile,
+    /// 打开或新建当前项目的配置文件（`.winc/config.json`）。
+    OpenProjectConfigFile,
     ImportSettings,
     ReleaseNotes,
     RecentNotices,
@@ -51,6 +54,8 @@ pub enum Action {
     RecordKeys,
     /// 新建插件：填写标识、名称和位置后生成插件目录，并登记为开发插件。
     NewPlugin,
+    /// 新建代码插件：同新建插件，生成带页面和 Python 主进程的插件目录。
+    NewCodePlugin,
     /// 打开当前语言的用户片段文件，文件不存在时新建。
     EditSnippets,
     /// 打开当前语言的项目片段文件，文件不存在时新建。
@@ -106,6 +111,8 @@ pub enum Action {
     FocusTab7,
     FocusTab8,
     FocusTab9,
+    /// 切到当前窗格的最后一个标签页。
+    SelectLastTab,
     /// 按最近使用的顺序切换标签页（见 `App::switch_tab`）。
     SwitchTab,
     /// 按最近使用的顺序反向切换标签页。
@@ -116,6 +123,8 @@ pub enum Action {
     MoveToSplitDown,
     /// 把当前标签（多选时为选中的各个）连同未保存的修改移到新窗口。
     MoveToNewWindow,
+    /// 在新窗口中打开当前标签（多选时为选中的各个）的副本，保留原窗口中的标签。
+    CopyToNewWindow,
     /// 将选中的标签移到另一个已打开的窗口。
     MoveToOtherWindow,
     Unsplit,
@@ -231,6 +240,10 @@ pub enum Action {
     InsertLineAbove,
     /// 把光标所在行滚到编辑区中间。
     ScrollToCenter,
+    /// 编辑区向上滚动一行，光标不动。
+    ScrollLineUp,
+    /// 编辑区向下滚动一行，光标不动。
+    ScrollLineDown,
     IndentLines,
     OutdentLines,
     MoveLinesUp,
@@ -383,6 +396,12 @@ pub enum Action {
     ToggleApiDebug,
     /// 导入 `OpenAPI` / Swagger / Bruno 规范并生成标准 Markdown 接口文档。
     ImportApiSpec,
+    /// 选择当前文档的预览提供者。
+    PreviewWith,
+    /// 在预览中定位源文档的插入点。
+    RevealInPreview,
+    /// 返回预览位置对应的源代码。
+    GoToSource,
     /// 把当前标签设为只读或恢复为可以编辑。
     ToggleReadOnly,
     /// 把窗口里的全部标签设为只读或恢复。
@@ -668,9 +687,11 @@ impl Action {
             Self::DiffCopyToLeft
             | Self::DiffCopyToRight
             | Self::DiffOpenSource
+            | Self::GoToDefinitionBeside
             | Self::GoToSupertypes
             | Self::GoToDeclaration
             | Self::GoToTypeDefinition
+            | Self::OpenLink
             | Self::SwitchHeaderSource
             | Self::SendToTerminal => super::When::Editor,
             Self::RenameTerminal
