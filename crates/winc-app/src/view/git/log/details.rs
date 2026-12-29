@@ -54,7 +54,33 @@ fn wrapped(app: &App, frame: &mut Frame<'_>, message: &str, width: f32) -> Rc<Wr
 /// 提交说明正文折叠时显示的行数；只多出一行时直接写全。
 const BODY_LINES: usize = 6;
 
-/// 绘制详情标题栏左端的提交号与复制按钮（并排显示且未处于比较模式时）。
+/// 在提交号后标明仓库，返回文字右端。单仓库日志只在日志本身记录根目录。
+fn draw_repository(
+    app: &App,
+    frame: &mut Frame<'_>,
+    view: &LogView,
+    commit: &Commit,
+    (mut x, row): (f32, Rect),
+    clip: Rect,
+) -> f32 {
+    // 新选中的提交还在加载时，详情可能仍显示另一个仓库的提交。
+    let Some(root) = commit.repository.as_deref().or(view.root.as_ref()) else {
+        return x;
+    };
+    if commit.repository.is_some() {
+        repository_dot(app, frame, root, x + 3.0, row, clip);
+        x += 12.0;
+    }
+    let width = clip.right().min(row.right()) - x;
+    if width <= 0.0 {
+        return x;
+    }
+    let name = app.log_repository_name(root);
+    let text = ellipsize(frame, &name, app.fonts.ui_small, width);
+    ui_text_small(frame, app, x, row, &text, app.palette.text_dim, clip)
+}
+
+/// 绘制详情标题栏左端的提交号、复制按钮与仓库名（并排显示且未处于比较模式时）。
 ///
 /// 与右侧的详情折叠开关共用 `parts.details_header` 一条标题栏，省去详情正文中单独的一行
 /// 提交号；上下排列（`parts.details_header.w == 0`）时不画，由 [`draw_details`] 在正文里画。
@@ -120,12 +146,14 @@ pub(super) fn draw_details_header(
         icon_ink,
         clip,
     );
-    if let Some(root) = commit.repository.as_deref() {
-        let name = app.log_repository_name(root);
-        let x = pill.right() + 10.0;
-        repository_dot(app, frame, root, x + 3.0, header, clip);
-        ui_text_small(frame, app, x + 12.0, header, &name, p.text_dim, clip);
-    }
+    draw_repository(
+        app,
+        frame,
+        view,
+        commit,
+        (pill.right() + 10.0, header),
+        clip,
+    );
     if interactive {
         let hit = pill.intersect(clip);
         if hit.w > 0.0 && hit.h > 0.0 {
@@ -378,7 +406,14 @@ pub(super) fn draw_details(
                 Rect::new(value_x - 2.0, y, oid_end - value_x + 4.0, 22.0).intersect(area),
                 LogTarget::CopyOid,
             ));
-            px = oid_end + 14.0;
+            // 上下排列时详情可能窄到只放得下提交号，仓库名移到下一行。
+            let at = if row.right() - oid_end - 10.0 < BADGE_MIN {
+                y += row.h;
+                (x, Rect::new(x, y, width, row.h))
+            } else {
+                (oid_end + 10.0, row)
+            };
+            px = draw_repository(app, frame, view, commit, at, area) + 14.0;
         }
         if let Some(label) = &parents_label {
             draw_oid_group(

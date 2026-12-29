@@ -18,6 +18,8 @@ pub enum PanelTool {
     Layout,
     /// 折叠全部结果；全部结果都已折叠时变为「展开」。
     CollapseAll,
+    /// 放不下的工具按钮。
+    More,
 }
 
 impl PanelTool {
@@ -156,12 +158,11 @@ impl PanelParts {
         summary: bool,
         heights: (f32, f32),
         folder: bool,
+        name_right: f32,
     ) -> PanelParts {
         let header = Rect::new(panel.x, panel.y, panel.w, SIDEBAR_HEADER);
         let right = header.right() - 8.0;
-        let count = PanelTool::ALL.len();
-        let tools =
-            std::array::from_fn(|i| (toolbar_button(header, right, i, count), PanelTool::ALL[i]));
+        let tools = sidebar_tools(header, name_right, PanelTool::ALL, Some(PanelTool::More));
 
         let left = panel.x + 8.0;
         let width = (right - left).max(0.0);

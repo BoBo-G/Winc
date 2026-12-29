@@ -83,6 +83,8 @@ pub struct GlobalSearch {
     pub whole_word: bool,
     /// 是否按正则表达式搜索。
     pub regex: bool,
+    /// 「查找引用」临时覆盖为区分大小写+全字匹配前用户的原始搜索选项；下次打开普通全局搜索时恢复。
+    pub(crate) saved_options: Option<(bool, bool, bool)>,
     /// 是否也搜索被忽略的文件。
     pub include_ignored: bool,
     /// 是否只在打开的文件（包括未命名的文档）中搜索，见 `App::open_search_documents`。
@@ -177,6 +179,7 @@ impl Default for GlobalSearch {
             case_sensitive: false,
             whole_word: false,
             regex: false,
+            saved_options: None,
             include_ignored: false,
             open_only: false,
             mask_off: false,
@@ -413,6 +416,7 @@ impl App {
             summary,
             g.field_heights(),
             self.editor.workspace.is_some(),
+            self.hits.project_right,
         )
     }
 
@@ -532,6 +536,16 @@ impl App {
     pub(in crate::app) fn show_global_search(&mut self, replace: bool, seed: Option<String>) {
         self.set_sidebar_view(SidebarView::Search);
         self.sync_search_history_fields();
+        let restored = if let Some((case, word, regex)) = self.panels.global.saved_options.take() {
+            (
+                self.panels.global.case_sensitive,
+                self.panels.global.whole_word,
+                self.panels.global.regex,
+            ) = (case, word, regex);
+            true
+        } else {
+            false
+        };
 
         if !self.panels.sidebar.visible {
             self.set_sidebar(true);
@@ -540,13 +554,14 @@ impl App {
         if let Some(seed) = seed
             && seed != self.panels.global.query.text()
         {
-            self.panels.global.query.remember();
-            let q = self.panels.global.query.text().to_owned();
-            self.record_search_history(&q);
+            self.remember_query(SearchHistorySource::Panel);
             self.panels.global.query.set_text(&seed);
             self.global_changed(true);
         } else {
             self.panels.global.query.select_all();
+            if restored && !self.panels.global.query.text().is_empty() {
+                self.global_changed(true);
+            }
         }
 
         if replace {
@@ -580,30 +595,35 @@ impl App {
         self.request_redraw();
     }
 
-    /// 按输入框中的条件从头搜索整个目录，或只搜打开的文件（见 [`Self::searches_open_only`]）。
-    pub(in crate::app) fn run_global_search(&mut self) {
-        self.panels.global.due = None;
-
-        let root = self.editor.root().map(Path::to_path_buf);
-        let query = self.panels.global.current_query();
-
-        // 有未保存修改的文档按内存中的内容搜索。
-        let dirty = self.dirty_ropes();
-
+    /// 侧栏和对话框共用的后台搜索进展通知。
+    pub(super) fn search_wake(&self) -> impl Fn() + Send + Sync + use<> {
         let proxy = self.link.proxy.clone();
-        let wake = move || {
+        move || {
             if let Some(proxy) = &proxy {
                 let _ = proxy.send_event(UserEvent::Searched);
             }
-        };
+        }
+    }
 
-        (self.panels.global.engine).set_extra_folders(self.extra_folders());
+    /// 按输入框中的条件从头搜索整个目录，或只搜打开的文件（见 [`Self::searches_open_only`]）。
+    pub(in crate::app) fn run_global_search(&mut self) {
+        self.panels.global.due = None;
+        let root = self.editor.root();
+        let query = self.panels.global.current_query();
+        let wake = self.search_wake();
+        self.panels
+            .global
+            .engine
+            .set_extra_folders(self.extra_folders());
         if self.searches_open_only() {
-            let (files, untitled) = self.open_search_documents();
-            let engine = &mut self.panels.global.engine;
-            engine.start_in_open(root.as_deref(), &query, files, untitled, wake);
+            let (files, untitled) = Self::open_search_documents(self.searchable_documents());
+            self.panels
+                .global
+                .engine
+                .start_in_open(root, &query, files, untitled, wake);
         } else if let Some(root) = root {
-            self.panels.global.engine.start(&root, &query, dirty, wake);
+            let dirty = self.dirty_ropes();
+            self.panels.global.engine.start(root, &query, dirty, wake);
         }
         self.panels.global.search_start = self.panels.global.engine.version();
         self.panels.global.scroll = 0.0;
@@ -728,6 +748,32 @@ impl App {
         self.glide_pane(ScrollTarget::Results, before);
     }
 
+    pub(crate) fn panel_tool_enabled(&self, tool: PanelTool) -> bool {
+        match tool {
+            PanelTool::Refresh | PanelTool::Layout | PanelTool::More => true,
+            PanelTool::OpenDialog => self.editor.workspace.is_some(),
+            PanelTool::Clear | PanelTool::OpenInEditor | PanelTool::CollapseAll => {
+                !self.panels.global.engine.results.is_empty()
+            }
+        }
+    }
+
+    pub(crate) fn panel_tool_label(&self, tool: PanelTool) -> &'static str {
+        match tool {
+            PanelTool::Refresh => t!("workspace-search-tool-refresh"),
+            PanelTool::Clear => t!("workspace-search-tool-clear"),
+            PanelTool::OpenInEditor => t!("workspace-search-tool-open-in-editor"),
+            PanelTool::OpenDialog => t!("workspace-search-tool-open-dialog"),
+            PanelTool::More => t!("workspace-tip-more-actions"),
+            PanelTool::Layout if self.search_tree() => t!("workspace-tip-show-as-list"),
+            PanelTool::Layout => t!("workspace-tip-show-as-tree"),
+            PanelTool::CollapseAll if self.panels.global.all_collapsed() => {
+                t!("workspace-search-tool-expand-all")
+            }
+            PanelTool::CollapseAll => t!("workspace-search-tool-collapse-all"),
+        }
+    }
+
     /// 处理搜索面板上按钮 `button` 的点击。
     pub(in crate::app) fn press_panel_button(&mut self, button: PanelButton) {
         let g = &mut self.panels.global;
@@ -739,6 +785,21 @@ impl App {
             | PanelButton::OpenOnly
             | PanelButton::Tool(PanelTool::OpenDialog)
                 if self.editor.workspace.is_none() => {}
+            PanelButton::Tool(PanelTool::More) => {
+                use crate::app::input::context_menu::{MenuButton, MenuTarget, menu_below};
+                if let Some((rect, _)) = self
+                    .panel_parts()
+                    .tools
+                    .into_iter()
+                    .find(|(_, tool)| *tool == PanelTool::More)
+                {
+                    self.open_button_menu(
+                        MenuButton::SearchMore,
+                        MenuTarget::SearchTools,
+                        menu_below(rect),
+                    );
+                }
+            }
             PanelButton::Tool(PanelTool::Refresh) => self.run_global_search(),
             PanelButton::Tool(PanelTool::Clear) => {
                 g.engine.clear();
@@ -763,17 +824,17 @@ impl App {
                 };
                 self.set_focus(focus);
             }
-            PanelButton::History => self.open_search_history(true),
-            PanelButton::Case => {
-                g.case_sensitive = !g.case_sensitive;
-                self.global_changed(true);
-            }
-            PanelButton::Word => {
-                g.whole_word = !g.whole_word;
-                self.global_changed(true);
-            }
-            PanelButton::Regex => {
-                g.regex = !g.regex;
+            PanelButton::History => self.open_search_history(SearchHistorySource::Panel),
+            PanelButton::Case | PanelButton::Word | PanelButton::Regex => {
+                match button {
+                    PanelButton::Case => g.case_sensitive = !g.case_sensitive,
+                    PanelButton::Word => g.whole_word = !g.whole_word,
+                    PanelButton::Regex => g.regex = !g.regex,
+                    _ => {}
+                }
+                g.saved_options = None;
+                let (case, word, regex) = (g.case_sensitive, g.whole_word, g.regex);
+                self.remember_search_options(case, word, regex);
                 self.global_changed(true);
             }
             PanelButton::Ignored => {

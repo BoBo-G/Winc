@@ -113,6 +113,8 @@ terminal-image-saved-elsewhere = Saved the clipboard image to { $path }
 ## 运行配置。
 
 terminal-shell-select = Select Shell
+terminal-run-menu = Run
+terminal-run-init = Initialize Run Configurations
 terminal-run-select = Select Run Configuration
 terminal-run-again = Run Again
 terminal-run-confirm = Run “{ $name }”?

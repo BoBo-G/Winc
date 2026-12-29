@@ -133,6 +133,17 @@ fn line_commands_run_once_per_group_of_lines() {
     run(&mut d, Command::MoveLines { down: true });
     assert_eq!(text(&d), "y\r\nx\r\n");
     assert_eq!(heads(&d), [3, 6]);
+    // 末尾空行上的独立光标也属于这一组，不能再向下移；向上移动应恢复原状。
+    run(&mut d, Command::MoveLines { down: true });
+    assert_eq!(text(&d), "y\r\nx\r\n");
+    run(&mut d, Command::MoveLines { down: false });
+    assert_eq!(text(&d), "x\r\n\r\ny");
+    assert_eq!(heads(&d), [0, 3]);
+
+    let mut d = doc("x\n", &[0, 2]);
+    run(&mut d, Command::CopyLines { down: true });
+    assert_eq!(text(&d), "x\n\nx\n");
+    assert_eq!(heads(&d), [3, 5]);
 }
 
 #[test]
@@ -238,4 +249,18 @@ fn vertical_motion_and_rectangles_follow_wide_character_boundaries() {
         d.selections().0,
         [Selection::new(1, 2), Selection::new(4, 5)]
     );
+}
+
+#[test]
+fn grouped_line_move_preserves_the_trailing_line_boundary() {
+    let mut d = doc("a\nb\r\nc\nd", &[0]);
+    let before = vec![Selection::point(0), Selection::new(5, 2)];
+    d.set_selections(before.clone(), 1);
+    run(&mut d, Command::MoveLines { down: true });
+    // 覆盖反向整行选区时应保留下一行首字符 d。
+    run(&mut d, Command::Insert("X".into()));
+    assert_eq!(text(&d), "c\r\nXa\nXd");
+    run(&mut d, Command::Undo);
+    run(&mut d, Command::Undo);
+    assert_eq!(d.selections().0, before);
 }

@@ -66,15 +66,7 @@ fn closing_a_tab_also_ends_a_foreground_job_that_ignores_hangup() {
 
     c.send(ToHelper::Close { tab: 1 });
     // 挂断之后过一段时间才发 SIGKILL；辅助进程要等它们全部退出才结束。
-    let deadline = Instant::now() + WAIT + Duration::from_secs(2);
-    let status = loop {
-        if let Some(status) = c.child.try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "辅助进程没有退出");
-        thread::sleep(Duration::from_millis(10));
-    };
-    assert!(status.success());
+    wait_for_helper(&mut c);
     assert!(!alive(pid), "忽略 SIGHUP 的前台作业还活着");
 }
 
@@ -85,4 +77,43 @@ fn alive(pid: i32) -> bool {
     // SAFETY: 信号 0 只检查进程在不在，不发信号。
     let result = unsafe { libc::kill(pid, 0) };
     result == 0
+}
+
+/// 关掉最后一个标签后，程序在 SIGHUP 处理器中写出的内容也要有人读取，否则 macOS
+/// 可能一直等主端取走输出，连带辅助进程无法退出。
+#[test]
+fn closing_drains_output_written_on_hangup() {
+    let mut c = Client::start();
+    let dir = std::env::temp_dir().join(format!("winc-pty-drain-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let done = dir.join("done");
+    let job = r#"
+        $| = 1;
+        $SIG{HUP} = sub {
+            print "x" x 65536;
+            open my $file, ">", $ARGV[0] or die $!;
+            close $file;
+            exit;
+        };
+        print "ready\n";
+        sleep 30;
+    "#;
+    c.spawn(1, "/usr/bin/perl", &["-e", job, done.to_str().unwrap()]);
+    c.until_text("ready");
+    c.send(ToHelper::Close { tab: 1 });
+    wait_for_helper(&mut c);
+    assert!(done.exists(), "程序未能在宽限期内写完退出消息");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn wait_for_helper(c: &mut Client) {
+    let deadline = Instant::now() + WAIT + Duration::from_secs(2);
+    let status = loop {
+        if let Some(status) = c.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "辅助进程没有退出");
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success());
 }

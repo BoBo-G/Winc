@@ -129,6 +129,12 @@ fn holding_shift_alt_during_a_drag_switches_between_columns_and_a_plain_selectio
 
     app.pointer.modifiers = ModifiersState::SHIFT | ModifiersState::ALT;
     app.text_drag_modifiers_changed();
+    if cfg!(target_os = "macos") {
+        assert_eq!(selected(&app), plain);
+        let moved = over(&app, 0, 4);
+        app.on_mouse_move(moved.0, moved.1);
+        app.on_mouse_move(end.0, end.1);
+    }
     assert_eq!(app.editor.active().unwrap().selections().0.len(), 2);
 
     app.pointer.modifiers = ModifiersState::empty();

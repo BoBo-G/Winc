@@ -13,13 +13,14 @@ pub use edit::{Backup, CommandConflict, Saved, move_server_options, server_setti
 mod plugins;
 mod proxy;
 mod remote_host;
+mod save;
 mod transfer;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::files::{config_dir, write_atomic, write_private};
-use crate::json::{self, Json};
+use crate::files::config_dir;
+use crate::json::Json;
 use crate::{
     ConfigProblem,
     problem::{self, Problems},
@@ -76,7 +77,7 @@ pub struct Config {
     /// 发送 `.http` 请求后是否把响应显示在请求文件旁边的窗格里（没有分屏时向右拆分），默认为否，
     /// 响应在当前窗格的标签中显示。
     pub http_split_response: Option<bool>,
-    /// 单击定义、实现、用法等位置浮窗中的一项时是否在旁边的窗格打开，默认为是。
+    /// 单击定义、实现、用法等位置浮窗中的一项时是否在旁边的窗格打开，默认为否。
     pub open_places_beside: Option<bool>,
     /// 前台窗格最多同时打开的标签数；超出时关闭最久没有使用的、没有未保存修改且未固定的标签。
     /// 0 或未设置为不限制。可用范围见 [`Config::MAX_TABS_RANGE`]。
@@ -147,8 +148,11 @@ pub struct Config {
     pub record_recent_files: Option<bool>,
     /// 新建的未命名文件的语言（语言的标识，如 `markdown`）；未设置时为纯文本。
     pub default_language: Option<String>,
-    /// 扩展名所用的语言（`editor.extensionLanguages`）：扩展名（小写，不带点）→ 语言的标识。
-    /// 优先于内置规则对同一扩展名的识别。
+    /// 用户指定的文件类型（`editor.extensionLanguages`），按文件名、模式、扩展名的顺序匹配，
+    /// 优先于窗口和内置规则。
+    /// 键为扩展名（`rs`）、文件名（`tsconfig.json`）或模式（`*.local.json`、`.vscode/*.json`），
+    /// 值为语言标识。模式从路径末尾逐段匹配，`*` 和 `?` 分别匹配任意多个字符和一个字符，
+    /// `**` 匹配零个或多个目录。
     pub extension_languages: BTreeMap<String, String>,
     /// 向空的未命名纯文本文档粘贴时是否按内容识别语言，默认为是。
     pub detect_language_on_paste: Option<bool>,
@@ -197,6 +201,11 @@ pub struct Config {
     /// 大纲的位置：侧栏文件树的下方（默认），或编辑区下方、右侧的辅助栏中的一个标签。配置中
     /// 写作 `editor.outlinePosition`，取值为 `sidebar`、`bottom` 或 `right`。
     pub outline_position: Option<OutlinePosition>,
+    /// 显示「已打开」面板（当前打开的所有标签页），默认为否。
+    pub open_editors: Option<bool>,
+    /// 「已打开」的位置：侧栏文件树的下方（默认），或编辑区下方、右侧的辅助栏中的一个标签。
+    /// 配置中写作 `editor.openEditorsPosition`，取值为 `sidebar`、`bottom` 或 `right`。
+    pub open_editors_position: Option<OutlinePosition>,
     /// 何时显示空格和制表符，默认为选中时。
     pub render_whitespace: Option<RenderWhitespace>,
     /// 在行尾标出该行的换行符（LF、CRLF 或 CR），默认为否。
@@ -332,6 +341,8 @@ pub struct Config {
     ///
     /// 提示框上勾选「不再询问」后写成 `false`，可在设置中重新打开。
     pub confirm_drag_and_drop: Option<bool>,
+    /// 在文件树中将本机文件或目录移到废纸篓前是否先确认，默认为是。永久删除始终确认。
+    pub confirm_delete: Option<bool>,
     /// 文件树、Git 改动列表和历史提交的文件列表是否把连续的单子目录合并显示为一行；未设置时合并。
     pub compact_folders: Option<bool>,
     /// 在文件树中单击文件时是否在预览标签中打开；未设置时为否。
@@ -346,6 +357,8 @@ pub struct Config {
     pub copy_relative_path_separator: Option<PathSeparator>,
     /// 鼠标停在文件树的文件上时是否显示它的大小和修改时间；未设置时不显示。
     pub tree_show_details: Option<bool>,
+    /// 在文件树的仓库根目录旁显示分支，悬停时显示改动文件数和上游差异，默认为是。
+    pub tree_show_git_status: Option<bool>,
     /// 滚动文件树时是否将上级目录固定在顶部，默认为是。
     pub tree_sticky_scroll: Option<bool>,
     /// 是否显示文件树的缩进参考线，默认为是。
@@ -478,6 +491,10 @@ pub struct Config {
     pub remote_env: BTreeMap<String, String>,
     /// 各台远端主机的设置，键是连接时输入的主机写法，见 [`RemoteHost`]。
     pub remote_hosts: BTreeMap<String, RemoteHost>,
+    /// 不记入最近列表的远端主机模式（`remote.ignoreRecentHosts`）：支持主机名、完整连接目标或含
+    /// `*`、`?` 通配符的模式（如 `*@cloud-dev.example`、`sandbox.example`、`*.ephemeral.example`），
+    /// 按 ASCII 不区分大小写匹配。
+    pub remote_ignore_recent_hosts: Vec<String>,
     /// 键位方案：`idea`、`vscode` 或 `eclipse`；没写时用 `idea`。
     pub keymap: Option<String>,
     /// 改过的快捷键：命令名 → 按键写法的数组，空数组表示不设快捷键。
@@ -576,6 +593,10 @@ pub struct Config {
     /// 的写法；为 `None` 时使用默认的名单（`winc_search::DEFAULT_EXCLUDE`）。项目配置中的规则
     /// 追加在用户配置之后。
     pub files_exclude: Option<Vec<String>>,
+    /// 新建文件的默认保存编码与打开非 UTF-8 文件时的首选解码编码（`files.encoding`，默认 `UTF-8`）。
+    pub files_encoding: Option<String>,
+    /// 打开非 UTF-8 文件时按顺序尝试无损解码的候选编码列表（`files.fallbackEncodings`）。
+    pub files_fallback_encodings: Option<Vec<String>>,
     /// 保存时是否删除行尾空白（`files.trimTrailingWhitespace`），默认为否；Markdown 文件不删，
     /// `.editorconfig` 写了的以它为准。
     pub files_trim_trailing_whitespace: Option<bool>,
@@ -594,6 +615,9 @@ pub struct Config {
     pub fix_on_save: Option<bool>,
     /// 保存时由语言服务器整理导入（在修复之后、格式化之前），默认为否。
     pub organize_imports_on_save: Option<bool>,
+    /// 保存时按 LSP 代码操作类别执行的操作（`format.codeActionsOnSave`）：顶层字符串项作用于全部
+    /// 语言，顶层对象项按语言 id 覆盖（如 `"javascript": { "source.removeUnusedImports.ts": "explicit" }`）。
+    pub code_actions_on_save: CodeActionsOnSave,
     /// 各语言的修复命令，键是语言的 id。
     ///
     /// 没写的语言自动选择工具，值为 [`NO_TOOL`] 的语言不修复。
@@ -646,6 +670,8 @@ pub struct LspServer {
     pub settings: Option<Json>,
     /// 初始化请求中的 `initializationOptions`。修改后重新启动服务器。
     pub initialization_options: Option<Json>,
+    /// 仅用户配置可授权手动保存时执行的服务器命令。逐项精确匹配，默认不执行。
+    pub commands_on_save: Vec<String>,
     /// 启动服务器时加上的环境变量。修改后重新启动服务器。
     pub env: BTreeMap<String, String>,
 }
@@ -762,6 +788,119 @@ pub enum FolderDrop {
 impl FolderDrop {
     /// 全部取值，按设置菜单中的顺序排列。
     pub const ALL: [Self; 3] = [Self::Ask, Self::Add, Self::Open];
+}
+
+/// 保存时代码操作的触发时机（`format.codeActionsOnSave` 的值）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeActionOnSave {
+    /// 仅手动保存时执行（`"explicit"`）。
+    Explicit,
+    /// 手动保存与自动保存时都执行（`"always"`）。
+    Always,
+    /// 禁用该操作（`"never"`），可覆盖全局或旧开关。
+    Never,
+}
+
+impl CodeActionOnSave {
+    /// 配置中的写法。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+
+    /// 按配置中的写法解析；不认识的返回 `None`。
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "explicit" => Some(Self::Explicit),
+            "always" => Some(Self::Always),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+}
+
+/// `format.codeActionsOnSave`：全局按操作类别配置，以及按语言 id 覆盖。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CodeActionsOnSave {
+    /// 适用于全部语言的代码操作类别 → 触发时机。
+    pub global: BTreeMap<String, CodeActionOnSave>,
+    /// 按语言 id 覆盖：语言 id →（代码操作类别 → 触发时机）。
+    pub languages: BTreeMap<String, BTreeMap<String, CodeActionOnSave>>,
+}
+
+impl CodeActionsOnSave {
+    /// 既没有全局项也没有语言覆盖。
+    pub fn is_empty(&self) -> bool {
+        self.global.is_empty() && self.languages.is_empty()
+    }
+
+    /// 合并用户配置与项目配置在 `language` 下生效的 `codeActionsOnSave` 映射：
+    /// 用户全局 → 用户语言覆盖 → 项目全局 → 项目语言覆盖，后者覆盖前者。
+    pub fn resolve(
+        user: &Self,
+        project: Option<&Self>,
+        language: &str,
+    ) -> BTreeMap<String, CodeActionOnSave> {
+        let mut merged = user.global.clone();
+        if let Some(overrides) = user.languages.get(language) {
+            merged.extend(overrides.iter().map(|(k, &v)| (k.clone(), v)));
+        }
+        if let Some(project) = project {
+            merged.extend(project.global.iter().map(|(k, &v)| (k.clone(), v)));
+            if let Some(overrides) = project.languages.get(language) {
+                merged.extend(overrides.iter().map(|(k, &v)| (k.clone(), v)));
+            }
+        }
+        merged
+    }
+}
+
+/// 把配置中写的编码名（不区分大小写、容忍常见别名如 `utf8`、`gb2312`、`shift-jis`、`latin1`）
+/// 规范化为 `Encoding::from_key` 接受的标准名称；不认识的返回 `None`。
+pub fn canonical_encoding(input: &str) -> Option<&'static str> {
+    let key: String = input
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '_'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match key.as_str() {
+        "utf8" => Some("UTF-8"),
+        "utf8bom" | "utf8withbom" => Some("UTF-8 BOM"),
+        "utf16le" => Some("UTF-16LE"),
+        "utf16be" => Some("UTF-16BE"),
+        "gb18030" => Some("gb18030"),
+        "gbk" | "gb2312" | "cp936" | "windows936" => Some("GBK"),
+        "big5" | "cp950" => Some("Big5"),
+        "shiftjis" | "sjis" | "cp932" | "windows31j" => Some("Shift_JIS"),
+        "eucjp" => Some("EUC-JP"),
+        "euckr" | "cp949" => Some("EUC-KR"),
+        "windows1252" | "cp1252" | "latin1" | "iso88591" => Some("windows-1252"),
+        "macintosh" | "macroman" => Some("macintosh"),
+        "windows1250" | "cp1250" => Some("windows-1250"),
+        "windows1251" | "cp1251" => Some("windows-1251"),
+        "koi8r" => Some("KOI8-R"),
+        "windows1253" | "cp1253" => Some("windows-1253"),
+        "windows1254" | "cp1254" | "iso88599" => Some("windows-1254"),
+        "windows1255" | "cp1255" => Some("windows-1255"),
+        "windows1256" | "cp1256" => Some("windows-1256"),
+        "windows1257" | "cp1257" => Some("windows-1257"),
+        "windows1258" | "cp1258" => Some("windows-1258"),
+        "windows874" | "cp874" | "iso885911" => Some("windows-874"),
+        _ => None,
+    }
+}
+
+/// 规范化 `files.fallbackEncodings` 中使用的非 UTF-8 候选编码名称；UTF-8/UTF-16 与不认识的名称返回 `None`。
+pub fn canonical_fallback_encoding(input: &str) -> Option<&'static str> {
+    let canonical = canonical_encoding(input)?;
+    if matches!(canonical, "UTF-8" | "UTF-8 BOM" | "UTF-16LE" | "UTF-16BE") {
+        return None;
+    }
+    Some(canonical)
 }
 
 /// 大纲的位置（`editor.outlinePosition`）。
@@ -1198,11 +1337,10 @@ impl Config {
         (Some(config), pending.finish(path, text))
     }
 
-    /// 序列化为缩进 2 个空格的 JSON，只写出有值的项。
-    ///
-    /// 各节和各项按固定顺序写出，按严格 JSON 编码，不写注释。
-    pub fn to_json(&self) -> String {
-        self.render(None, None)
+    /// 远端连接目标 `target` 是否命中 `remote.ignoreRecentHosts`，命中时不写入最近目录与最近
+    /// 文件列表。
+    pub fn ignores_recent_host(&self, target: &winc_backend::Target) -> bool {
+        fields::hosts::matches_ignored_host(&self.remote_ignore_recent_hosts, target)
     }
 
     /// 名为 `name` 的设置（节名加键名如 `editor.size`，或顶层的键如 `theme`）是否写了值；
@@ -1227,123 +1365,6 @@ impl Config {
             }
         }
         *self = Config::parse(&Json::Object(root).compact()).0;
-    }
-
-    /// 序列化为缩进 2 个空格的 JSON：各节和各项按 [`SECTIONS`]、[`TOP_LEVEL`] 的顺序写出，只写出
-    /// 有值的项。
-    ///
-    /// `original` 是磁盘上原有配置的顶层对象和上次读入或写出该文件时的 `base`。给出时：
-    ///
-    /// - 相对 `base` 修改过的项写 `self` 中的值，`self` 中没有值的项不写出。
-    /// - 没有修改的项和节按原文件写出，包括读入时报告并忽略的值（例如超出范围的值）。
-    /// - 不认识的键原样保留：节内的键写在该节已知的项之后，顶层的键写在最后。
-    fn render(
-        &self,
-        original: Option<(&BTreeMap<String, Json>, &Config)>,
-        mut servers: Option<BTreeMap<String, Json>>,
-    ) -> String {
-        /// 顶层的一项：按固定顺序写出的一节，或单个值。
-        enum Entry<'a> {
-            Section(&'a str, Vec<(&'a str, Json)>),
-            Value(Json),
-        }
-
-        let changed = |field: &Field| {
-            original.is_none_or(|(_, base)| (field.write)(self) != (field.write)(base))
-        };
-        // 一项要写出的值：修改过的项取 `self` 中的值，没有修改的项取原文件同一对象（`old`）中的值。
-        let value = |field: &Field, old: Option<&BTreeMap<String, Json>>| {
-            if changed(field) {
-                (field.write)(self)
-            } else {
-                old?.get(field.key).cloned()
-            }
-        };
-        let root = original.map(|(root, _)| root);
-        let mut entries = Vec::new();
-        for &(name, fields) in SECTIONS {
-            let old = root.and_then(|root| root.get(name));
-            if let Some(old) = old.filter(|old| old.as_object().is_none())
-                && !fields.iter().any(changed)
-            {
-                // 原文件中这一节不是对象（读入时已报告并忽略），节内的项也没有修改：原样保留。
-                entries.push((name, Entry::Value(old.clone())));
-                continue;
-            }
-            let old = old.and_then(Json::as_object);
-            // 没有修改、新位置上也没有的项按从旧位置读入的值写出。
-            let moved = |field: &Field| {
-                let old = moved_from(root?, name, field.key)?;
-                if changed(field) {
-                    return None;
-                }
-                let mut disk = Config::default();
-                (field.read)(
-                    &mut disk,
-                    old,
-                    field.key,
-                    &mut problem::Pending::default().root(),
-                );
-                Some((field.write)(&disk).unwrap_or_else(|| old.clone()))
-            };
-            let mut items: Vec<(&str, Json)> = fields
-                .iter()
-                .filter_map(|field| {
-                    let current = if name == "lsp"
-                        && field.key == "servers"
-                        && let Some(servers) = servers.take()
-                    {
-                        (!servers.is_empty()).then_some(Json::Object(servers))
-                    } else if name == "plugins" && changed(field) {
-                        original.map_or_else(
-                            || (field.write)(self),
-                            |(_, base)| {
-                                plugins::merge(
-                                    field,
-                                    self,
-                                    base,
-                                    old.and_then(|old| old.get(field.key)),
-                                )
-                            },
-                        )
-                    } else {
-                        value(field, old)
-                    };
-                    Some((field.key, current.or_else(|| moved(field))?))
-                })
-                .collect();
-            if let Some(old) = old {
-                let unknown = old
-                    .iter()
-                    .filter(|(key, _)| find(fields, key).is_none() && !is_moved(name, key));
-                items.extend(unknown.map(|(key, value)| (key.as_str(), value.clone())));
-            }
-            if !items.is_empty() {
-                entries.push((name, Entry::Section(name, items)));
-            }
-        }
-        for field in TOP_LEVEL {
-            if let Some(value) = value(field, root) {
-                entries.push((field.key, Entry::Value(value)));
-            }
-        }
-        if let Some(original) = root {
-            let unknown = original.iter().filter(|(key, _)| !is_known(key));
-            entries.extend(unknown.map(|(key, value)| (key.as_str(), Entry::Value(value.clone()))));
-        }
-
-        let mut out = String::new();
-        json::write_object(&mut out, 0, entries, |out, entry, indent| match entry {
-            Entry::Section(section, items) => {
-                let pairs = items.iter().map(|(key, value)| (*key, (*key, value)));
-                json::write_object(out, indent, pairs, |out, (key, v), indent| {
-                    edit::write_field(out, section, key, v, indent)
-                });
-            }
-            Entry::Value(value) => value.write_into(out, indent),
-        });
-        out.push('\n');
-        out
     }
 
     /// 读取 `root` 下的 `.winc/config.json`，采用格式化、文件及语言服务器的项目设置。
@@ -1382,89 +1403,6 @@ impl Config {
         };
         let (config, problems) = Self::parse_at(&path, &text, true);
         (config.unwrap_or_default().plugins_active, problems)
-    }
-
-    /// 是否写有凭据或可能含凭据的进程环境与服务器选项。
-    fn has_credentials(&self) -> bool {
-        let command_env = |commands: &BTreeMap<String, Vec<crate::LspCommand>>| {
-            commands
-                .values()
-                .flatten()
-                .any(|command| !command.env.is_empty())
-        };
-        self.ai_api_key.is_some()
-            || !self.ai_headers.is_empty()
-            || self.network_proxy.is_some()
-            || !self.remote_env.is_empty()
-            || command_env(&self.lsp_commands)
-            || self.lsp_servers.values().any(|server| {
-                !server.env.is_empty()
-                    || server.settings.is_some()
-                    || server.initialization_options.is_some()
-            })
-            || self
-                .remote_hosts
-                .values()
-                .any(|host| !host.env.is_empty() || command_env(&host.lsp_commands))
-    }
-
-    /// 把相对 `base`（上次读入或写出该文件时的配置）修改过的项写入指定文件，目录不存在时先创建。
-    ///
-    /// 单独修改服务器命令时优先编辑对应的条目，保留注释。需要整份写出且原文件无法解析
-    /// 或含有注释时，先原样另存为同目录下的 `config.json.bak`。
-    /// Unix 上的备份使用私有权限；最终配置可能含凭据时也采用私有权限。
-    ///
-    /// # Errors
-    ///
-    /// 原文件无法读取、命令编辑与磁盘上的修改冲突、备份失败、目录创建失败或写入失败时返回错误。
-    /// 命令编辑的冲突可由 [`CommandConflict::of`] 取出。
-    pub fn save_to(&self, path: &Path, base: &Config) -> std::io::Result<Saved> {
-        let old = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
-        };
-        let root = if old.trim_ascii().is_empty() {
-            Some((Json::Object(BTreeMap::new()), false))
-        } else {
-            std::str::from_utf8(&old).ok().and_then(Json::parse_jsonc)
-        };
-        let original = root.as_ref().and_then(|(root, _)| root.as_object());
-        let comments = root.as_ref().is_some_and(|&(_, comments)| comments);
-
-        let (edited, servers) =
-            if let Some((root, source)) = original.zip(std::str::from_utf8(&old).ok()) {
-                let source = if source.trim().is_empty() {
-                    "{}\n"
-                } else {
-                    source
-                };
-                let edited = edit::prepare_command_save(self, base, root, source)
-                    .map_err(|e| edit::CommandConflict::wrap(&e, source))?;
-                let servers = if edited.is_none() {
-                    edit::merge_lsp_server_settings(self, base, root)?
-                } else {
-                    None
-                };
-                (edited, servers)
-            } else {
-                (None, None)
-            };
-        let mut backup = None;
-        if edited.is_none() && (original.is_none() || comments) {
-            let path = path.with_extension("json.bak");
-            write_private(&path, old)?;
-            backup = Some(Backup { path, comments });
-        }
-        let text =
-            edited.unwrap_or_else(|| self.render(original.map(|root| (root, base)), servers));
-        let config = Config::parse(&text).0;
-        if config.has_credentials() {
-            write_private(path, text)?;
-        } else {
-            write_atomic(path, &text)?;
-        }
-        Ok(Saved { config, backup })
     }
 }
 

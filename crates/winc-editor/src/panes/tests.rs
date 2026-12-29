@@ -78,8 +78,11 @@ fn tabs_open_in_the_focused_pane_and_closing_keeps_documents_shown_elsewhere() {
     let first = editor.panes.focused;
     let second = editor.split(Axis::Row).unwrap();
 
-    // 新建的文档只进前台窗格。
-    editor.new_untitled();
+    // 插件已核对路径的文件也要加入前台标签，不能把活动下标指向后台文档。
+    let path = std::path::Path::new("checked.txt");
+    let opened = editor.open_resolved(path);
+    assert_eq!(editor.active, Some(opened));
+    assert_eq!(editor.tabs()[opened].path.as_deref(), Some(path));
     assert_eq!(ids(&editor), [1, 4]);
     editor.focus_pane(first);
     assert_eq!(ids(&editor), [1, 2, 3]);
@@ -92,8 +95,7 @@ fn tabs_open_in_the_focused_pane_and_closing_keeps_documents_shown_elsewhere() {
     assert!(editor.close(0).is_some());
 
     // 打开只在另一个窗格里的文档：成为这里的一个标签。
-    let index = editor.index_of(crate::DocumentId(4)).unwrap();
-    assert_eq!(editor.bring(index), 1);
+    assert_eq!(editor.open_resolved(path), 1);
     assert_eq!(ids(&editor), [3, 4]);
     assert_eq!(
         editor.pane_tabs(second).0,

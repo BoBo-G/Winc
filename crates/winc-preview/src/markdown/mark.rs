@@ -1,158 +1,123 @@
-//! Markdown 的高亮语法（`==文字==`）：把成对标记之间的文字标上 [`Style::MARK`]，标记本身
-//! 不进文字。
-//!
-//! pulldown-cmark 不认识 `==`，标记原样留在行内文字里；这里在文字排好之后去掉它们，样式段
-//! 和原文对照随之修剪，光标、选区和删除仍然作用于原文。可编辑的预览中，光标触及一段高亮时
-//! 显示两个标记（见 [`super::reveal`]）。
+//! 行内高亮和词内上下标。去掉成对标记时同步修剪样式和原文对照，供预览选区和编辑使用。
 
 use std::ops::Range;
 
-use super::{Inline, Run, SourceMap, Style};
+use super::{Inline, Run, SourceMap, Style, syntax};
 
-/// 一对高亮标记：开头和收尾的 `==` 在文字中的范围。
-pub(super) type Pair = [Range<usize>; 2];
+/// 解析器不识别高亮和单词内部的上下标（如 H~2~O）。展示与编辑使用相同的定界符。
+const MARKERS: [(&str, u16); 3] = [("==", Style::MARK), ("~", Style::SUB), ("^", Style::SUP)];
 
-/// 返回 `text` 中 `==高亮==` 的一对对标记，按先后排列。
-///
-/// 标记必须单独成对（前后不是 `=`），中间的文字不为空，且两端没有空白。`inside` 判断位置
-/// 是否在行内代码或公式里：那里的 `=` 是文字。
-pub(super) fn pairs(text: &str, inside: impl Fn(usize) -> bool) -> Vec<Pair> {
-    let bytes = text.as_bytes();
-    let mut marks = Vec::new();
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'=' && bytes[i + 1] == b'=' && !inside(i) {
-            let alone = (i == 0 || bytes[i - 1] != b'=') && bytes.get(i + 2) != Some(&b'=');
-            if alone {
-                marks.push(i);
+/// 给成对标记内的文字加上对应的样式，去掉标记本身。
+pub(super) fn apply(
+    inline: &mut Inline,
+    source: &str,
+    mut elements: Option<&mut Vec<Range<usize>>>,
+) {
+    for (marker, flag) in MARKERS {
+        if inline.text.contains(marker) {
+            let removed = pairs(inline, source, marker, elements.as_deref_mut());
+            if !removed.is_empty() {
+                strip(inline, &removed, marker.len(), flag);
             }
-            i += 2;
-        } else {
-            i += 1;
         }
     }
+}
+
+/// 返回成对标记在显示文字中的范围。编辑时同时记录每一对在原文中的范围。
+fn pairs(
+    inline: &Inline,
+    source: &str,
+    marker: &str,
+    mut elements: Option<&mut Vec<Range<usize>>>,
+) -> Vec<Range<usize>> {
+    let text = &inline.text;
     let mut out = Vec::new();
-    let mut k = 0;
-    while k + 1 < marks.len() {
-        let (open, close) = (marks[k], marks[k + 1]);
-        let content = &text[open + 2..close];
-        if !content.is_empty()
-            && !content.starts_with(char::is_whitespace)
-            && !content.ends_with(char::is_whitespace)
-        {
-            out.push([open..open + 2, close..close + 2]);
-            k += 2;
-        } else {
-            k += 1;
+    let mut open: Option<(Range<usize>, usize)> = None;
+    let byte = marker.as_bytes()[0];
+    for (range, style) in inline.runs() {
+        if style.has(Style::CODE) || style.has(Style::MATH) {
+            continue;
+        }
+        // 自动链接的文字是网址的一部分，去掉标记会使显示的地址与实际地址不同。
+        let run = &text[range.clone()];
+        let url = (style.link as usize)
+            .checked_sub(1)
+            .and_then(|k| inline.links.get(k));
+        if url.is_some_and(|url| url.contains(run)) {
+            continue;
+        }
+        for (offset, _) in run.match_indices(marker) {
+            let start = range.start + offset;
+            let end = start + marker.len();
+            let Some(at) = inline.map.char_source(start) else {
+                continue;
+            };
+            // 连续的同类标记、转义和实体生成的字符均按文字处理。
+            if text.as_bytes()[..start].last() == Some(&byte)
+                || text.as_bytes().get(end) == Some(&byte)
+                || !source
+                    .get(at..)
+                    .is_some_and(|tail| tail.starts_with(marker))
+                || syntax::escaped(&source[..at])
+            {
+                continue;
+            }
+            if let Some((left, from)) = open.take() {
+                let content = &text[left.end..start];
+                if !content.is_empty()
+                    && !content.starts_with(char::is_whitespace)
+                    && !content.ends_with(char::is_whitespace)
+                    && (marker == "==" || !content.contains(char::is_whitespace))
+                {
+                    out.extend([left, start..end]);
+                    if let Some(ranges) = &mut elements {
+                        ranges.push(from..at + marker.len());
+                    }
+                    continue;
+                }
+            }
+            open = Some((start..end, at));
         }
     }
     out
 }
 
-/// 把 `inline` 里的 `==高亮==` 标成 [`Style::MARK`]，并去掉两个标记。
-///
-/// `source` 是原文，`inline.map` 的位置相对于它。原文中写作 `\==` 的是转义的文字，不作为标记：
-/// 解析之后文字中同样是 `==`，需要对照原文区分。
-pub(super) fn apply(inline: &mut Inline, source: &str) {
-    if !inline.text.contains('=') {
-        return;
-    }
-    let styles: Vec<(Range<usize>, Style)> = inline.runs().collect();
-    // 行内代码、公式和转义的 `==` 是文字。链接文字本身是地址的一部分时（自动识别的网址）
-    // 同样是文字：去掉其中的标记会使显示的地址与实际地址不同。
-    let literal = |at: usize| {
-        let Some((range, style)) = styles.iter().find(|(range, _)| range.contains(&at)) else {
-            return false;
-        };
-        let address = (style.link as usize)
-            .checked_sub(1)
-            .and_then(|k| inline.links.get(k));
-        style.has(Style::CODE)
-            || style.has(Style::MATH)
-            || address.is_some_and(|url| url.contains(&inline.text[range.clone()]))
-            || !in_source(inline, source, at)
-    };
-    let found = pairs(&inline.text, literal);
-    if found.is_empty() {
-        return;
-    }
-
-    // 去掉的标记和保留的文字段。
-    let removed: Vec<Range<usize>> = found.iter().flatten().cloned().collect();
+/// 去掉同一种标记，按保留下来的文字范围同步调整样式和原文对照。
+fn strip(inline: &mut Inline, removed: &[Range<usize>], width: usize, flag: u16) {
+    // 保留段从标记外开始，奇数段在标记内。首尾为空也保留，避免丢失段序号。
     let mut keep = Vec::with_capacity(removed.len() + 1);
     let mut at = 0;
-    for range in &removed {
-        if at < range.start {
-            keep.push(at..range.start);
-        }
+    for range in removed {
+        keep.push(at..range.start);
         at = range.end;
     }
-    if at < inline.text.len() {
-        keep.push(at..inline.text.len());
-    }
+    keep.push(at..inline.text.len());
 
-    // 文字：去掉标记，保留的段按原顺序接起来。
-    let old = std::mem::take(&mut inline.text);
-    let mut text = String::with_capacity(old.len());
-    for range in &keep {
-        text.push_str(&old[range.clone()]);
-    }
+    let (text, runs) = styled_text(inline, &keep, width, flag);
 
-    // 样式段：按保留的段切开，落在标记之间的一段加上高亮。
-    let mut runs: Vec<Run> = Vec::with_capacity(styles.len() + found.len());
-    let mut end = 0;
-    for piece in &keep {
-        let mut start = piece.start;
-        for (range, style) in &styles {
-            let (from, to) = (start.max(range.start), piece.end.min(range.end));
-            if from >= to {
-                continue;
-            }
-            let mut style = *style;
-            if found
-                .iter()
-                .any(|pair| pair[0].end <= from && to <= pair[1].start)
-            {
-                style.flags |= Style::MARK;
-            }
-            end += to - from;
-            match runs.last_mut() {
-                Some(last) if last.style == style => last.end = end,
-                _ => runs.push(Run { end, style }),
-            }
-            start = to;
-            if start >= piece.end {
-                break;
-            }
-        }
-    }
-
-    // 原文对照：每个保留的段取它与各段的交集。
-    let shift = |at: usize| {
-        let cut: usize = removed
-            .iter()
-            .filter(|range| range.start < at)
-            .map(|range| range.end.min(at) - range.start)
-            .sum();
-        at - cut
-    };
+    // 第 i 段之前恰好去掉了 i 个等长的标记。落在标记中的零宽锚点收至标记起点。
     let mut map = SourceMap::default();
     for anchor in &inline.map.0 {
         let (from, to) = (
             anchor.text as usize,
             anchor.text as usize + anchor.len as usize,
         );
+        let first = removed.partition_point(|range| range.end <= from);
         if from == to {
-            map.push(shift(from), anchor.source as usize, 0);
+            let at = from.min(keep[first].end) - first * width;
+            map.push(at, anchor.source as usize, 0);
             continue;
         }
-        for piece in &keep {
+        for (i, piece) in keep.iter().enumerate().skip(first) {
+            if piece.start >= to {
+                break;
+            }
             let (start, end) = (from.max(piece.start), to.min(piece.end));
             if start >= end {
                 continue;
             }
             map.push(
-                shift(start),
+                start - i * width,
                 anchor.source as usize + (start - from),
                 end - start,
             );
@@ -164,22 +129,36 @@ pub(super) fn apply(inline: &mut Inline, source: &str) {
     inline.map = map;
 }
 
-/// 文字中 `at` 处的 `==` 在原文中是否同样是相邻的两个 `=`，且未被反斜杠转义。
-fn in_source(inline: &Inline, source: &str, at: usize) -> bool {
-    let Some(start) = inline.map.source(at) else {
-        return false;
-    };
-    source.as_bytes().get(start..start + 2) == Some(b"==") && !escaped(source, start)
-}
-
-/// 原文 `source` 中字节偏移 `at` 处的字符是否被反斜杠转义：之前紧邻奇数个反斜杠。
-///
-/// 偶数个反斜杠两两组成转义的反斜杠，其后的字符不受影响。
-pub(super) fn escaped(source: &str, at: usize) -> bool {
-    let slashes = source.as_bytes()[..at]
-        .iter()
-        .rev()
-        .take_while(|&&b| b == b'\\')
-        .count();
-    slashes % 2 == 1
+/// 按顺序同时遍历样式段和保留段，避免反复扫描整段文字。
+fn styled_text(
+    inline: &Inline,
+    keep: &[Range<usize>],
+    width: usize,
+    flag: u16,
+) -> (String, Vec<Run>) {
+    let mut text = String::with_capacity(inline.text.len() - (keep.len() - 1) * width);
+    let mut runs = Vec::with_capacity(inline.runs.len());
+    let mut styles = inline.runs().peekable();
+    for (i, piece) in keep.iter().enumerate() {
+        while let Some((range, style)) = styles.peek() {
+            if range.start >= piece.end {
+                break;
+            }
+            let start = piece.start.max(range.start);
+            let end = piece.end.min(range.end);
+            if start < end {
+                text.push_str(&inline.text[start..end]);
+                let mut style = *style;
+                if i % 2 == 1 {
+                    style.flags |= flag;
+                }
+                super::push_run(&mut runs, text.len(), style);
+            }
+            if range.end > piece.end {
+                break;
+            }
+            styles.next();
+        }
+    }
+    (text, runs)
 }

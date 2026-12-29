@@ -426,6 +426,13 @@ impl Terminal {
         self.emu.nonce = Some(nonce);
     }
 
+    /// 设置远端 `$BROWSER` 助手附带的随机数（OSC 777 `winc-open-url`）。
+    ///
+    /// 与命令块随机数独立：子进程拿到该随机数也不能伪造命令结束标记或打开远端文件。
+    pub fn set_browser_nonce(&mut self, nonce: String) {
+        self.emu.browser_nonce = Some(nonce);
+    }
+
     /// 设置终端中的 shell 所属的 Git for Windows 或 MSYS2 安装，此后 shell 报告的目录换算成
     /// Windows 路径。
     pub fn set_msys(&mut self, msys: Option<Msys>) {
@@ -749,6 +756,8 @@ struct Emulator {
     blocks: Blocks,
     /// shell 集成脚本附带的随机数（OSC 133 `C` 的 `nonce=`）；为 `None` 时不记录命令行。
     nonce: Option<String>,
+    /// 远端 `$BROWSER` 助手附带的随机数（OSC 777 `winc-open-url` 的 `nonce=`）。
+    browser_nonce: Option<String>,
     /// 见 [`Terminal::set_msys`]。
     msys: Option<Msys>,
     /// 集成脚本是否声明结束标记附带随机数（OSC 133 `A` 的 `signed=1`）。
@@ -805,6 +814,7 @@ impl Emulator {
             responses: Vec::new(),
             blocks: Blocks::default(),
             nonce: None,
+            browser_nonce: None,
             msys: None,
             signed_end: false,
             verified: false,

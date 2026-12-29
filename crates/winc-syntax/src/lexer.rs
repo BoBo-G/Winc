@@ -33,8 +33,10 @@ pub enum TokenKind {
     Variable,
     /// 函数参数。
     Parameter,
-    /// 常量、只读变量与枚举成员。
+    /// 常量、只读变量与只读属性。
     Constant,
+    /// 枚举成员。
+    Variant,
     /// 命名空间、模块与包名。
     Namespace,
     /// 运算符。

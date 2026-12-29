@@ -2,6 +2,19 @@
 
 use crate::lang::Language;
 
+/// `restructuredtext` 的元数据。
+pub(in crate::lang) static RESTRUCTUREDTEXT: Language = Language {
+    id: "restructuredtext",
+    name: "reStructuredText",
+    extensions: &["rst"],
+    limn: Some(limn::lang::rst),
+    line_comments: &[".."],
+    cjk_pairs: true,
+    surround: &['*', '`'],
+    indent_unit: "   ",
+    ..crate::lang::DEFAULT
+};
+
 /// `ruby` 的元数据。
 pub(in crate::lang) static RUBY: Language = Language {
     id: "ruby",
@@ -496,44 +509,6 @@ pub(in crate::lang) static WXSS: Language = Language {
     name_chars: &['-'],
     name_sigils: &['-'],
     indent_after: &['{'],
-    indent_unit: "  ",
-    ..crate::lang::DEFAULT
-};
-
-/// `xml` 的元数据。
-pub(in crate::lang) static XML: Language = Language {
-    id: "xml",
-    name: "XML",
-    extensions: &[
-        "xml",
-        "plist",
-        "xsd",
-        "xsl",
-        "xslt",
-        "xaml",
-        "axaml",
-        "csproj",
-        "fsproj",
-        "vbproj",
-        "vcxproj",
-        "props",
-        "targets",
-        "nuspec",
-        "resx",
-        "storyboard",
-        "xib",
-        "xcscheme",
-        "wsdl",
-        "rss",
-        "atom",
-        "kml",
-    ],
-    limn: Some(limn::lang::xml),
-    block_comments: &[("<!--", "-->")],
-    names_in_strings: true,
-    name_chars: &['-'],
-    indent_after: &['{'],
-    tag_indent: true,
     indent_unit: "  ",
     ..crate::lang::DEFAULT
 };

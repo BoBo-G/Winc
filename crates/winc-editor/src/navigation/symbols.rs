@@ -752,9 +752,9 @@ fn recognize(
                 None,
             ));
         }
-        "text" | "json" | "html" | "xml" | "svg" | "css" | "scss" | "sass" | "less" | "wxss"
-        | "dockerfile" | "dotenv" | "ignore" | "gitattributes" | "codeowners" | "nginx"
-        | "restructuredtext" | "asciidoc" | "apache" | "caddy" | "kdl" | "handlebars" => {
+        "text" | "json" | "jsonc" | "html" | "xml" | "svg" | "css" | "scss" | "sass" | "less"
+        | "wxss" | "dockerfile" | "dotenv" | "ignore" | "gitattributes" | "codeowners"
+        | "nginx" | "restructuredtext" | "asciidoc" | "apache" | "caddy" | "kdl" | "handlebars" => {
             return None;
         }
         _ => {}

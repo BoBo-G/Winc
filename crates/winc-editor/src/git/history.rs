@@ -406,38 +406,31 @@ impl Git {
         }
     }
 
-    /// 返回 `branches` 可达但尚未合入当前 `HEAD` 的提交号集合（最多返回 2000 条）。
+    /// 返回 `branches` 可达但尚未合入当前 `HEAD` 的提交号集合。
     ///
-    /// 用于在日志中按分支筛选时区分哪些提交尚未合并到当前分支。
-    ///
-    /// # Errors
-    ///
-    /// `git` 运行失败（例如仓库尚无 `HEAD` 提交）、超时或被取消时返回原因。
+    /// 日志将集合外的提交显示为已合并。多取一条检查是否超出上限，超出、出错或取消时
+    /// 返回 `None`，避免用不完整的集合误标提交。
     pub fn unmerged_commits(
         &self,
         root: &Path,
         branches: &[String],
         cancel: &Cancel,
-    ) -> Result<std::collections::HashSet<String>, String> {
+    ) -> Option<HashSet<String>> {
+        // 限制每次查询传回的提交数，按 40 位提交号和换行符计算，约 80 KiB。
+        const LIMIT: usize = 2_000;
         let mut command = self.command(root);
-        command.args(["rev-list", "--max-count=2000"]);
-        let mut added = false;
-        for branch in branches {
-            if !branch.is_empty() && !branch.starts_with('-') {
-                command.arg(branch);
-                added = true;
-            }
-        }
-        if !added {
-            return Ok(std::collections::HashSet::new());
-        }
-        command.arg("^HEAD");
-        let output = self.run(&mut command, SHOW_TIMEOUT, cancel)?;
-        Ok(String::from_utf8_lossy(&output)
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect())
+        command
+            .arg("rev-list")
+            .arg(format!("--max-count={}", LIMIT + 1))
+            .arg("--end-of-options")
+            .args(branches)
+            .args(["^HEAD", "--"]);
+        let output = self.run(&mut command, SHOW_TIMEOUT, cancel).ok()?;
+        let oids = String::from_utf8_lossy(&output);
+        oids.lines()
+            .nth(LIMIT)
+            .is_none()
+            .then(|| oids.lines().map(str::to_owned).collect())
     }
 
     /// 返回文件 `path` 在当前历史中最近一次提交之前的那个提交号（`git log -n 2` 的第二条）。
@@ -902,7 +895,7 @@ const ALL_REVISIONS: [&str; 5] = [
 /// 仓库 `root` 是否已有 `commit-graph` 索引（兼容单体 `commit-graph` 与分层
 /// `commit-graphs/commit-graph-chain`，以及附属工作树）。
 ///
-/// 远端仓库或无法定位 `.git` 目录时返回 `true`，不触发本地建索引提示。
+/// 应在后台线程调用。远端仓库或无法定位 `.git` 目录时返回 `true`，不触发本地建索引提示。
 pub fn has_commit_graph(root: &Path) -> bool {
     if winc_backend::is_remote(root) {
         return true;

@@ -46,9 +46,8 @@ pub(super) fn draw_tree_drag(app: &App, frame: &mut Frame<'_>) {
     } else {
         draw_drag_card(app, frame, name)
     };
-    let p = &*app.palette;
     if drag.kind == EntryKind::Dir {
-        icons::folder(frame, (icon_x, (cy - 6.0).round()), false, p.folder, card);
+        draw_directory_icon(frame, app, (icon_x, cy), &drag.name, false, card);
     } else {
         draw_file_icon(frame, app, (icon_x + 1.5, cy), &drag.name, card);
     }

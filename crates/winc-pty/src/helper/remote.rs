@@ -56,8 +56,8 @@ impl Helper {
         if self.refuse_duplicate(id) {
             return;
         }
-        let nonce = integration::set_remote_nonce(&mut command);
-        let term = self.terminal(size, scrollback, banner, (replay, false), nonce);
+        let nonces = integration::set_remote_nonce(&mut command);
+        let term = self.terminal(size, scrollback, banner, (replay, false), nonces);
         let mut tab = Tab::new(term, None, !banner.is_empty(), record);
         tab.remote = Some(Remote {
             requests: vec![RemoteRequest::Start { command, size }],
@@ -89,7 +89,7 @@ impl Helper {
         }
     }
 
-    /// 处理各个远端终端收到的输出并确认，输出处理完而命令已经结束时报告。
+    /// 确认远端输出。命令结束且输出处理完后关闭传输，退出码和本地终端一起报告。
     pub(super) fn update_remote(&mut self) {
         let mut messages = Vec::new();
         for (&id, tab) in &mut self.tabs {
@@ -102,10 +102,10 @@ impl Helper {
             let Some(remote) = &mut tab.remote else {
                 continue;
             };
-            if read > 0 {
-                remote.requests.push(RemoteRequest::Read(read as u32));
-            }
             let Some(end) = remote.end.filter(|_| tab.unfed.is_empty()) else {
+                if read > 0 {
+                    remote.requests.push(RemoteRequest::Read(read as u32));
+                }
                 continue;
             };
             tab.remote = None;
@@ -113,20 +113,12 @@ impl Helper {
                 tab: id,
                 request: RemoteRequest::Close,
             });
-            messages.push(match end {
-                Some(code) => {
-                    tab.exited(code);
-                    FromHelper::Exited {
-                        tab: id,
-                        code,
-                        signal: None,
-                    }
-                }
-                None => {
-                    tab.input.clear();
-                    FromHelper::Disconnected { tab: id }
-                }
-            });
+            if let Some(code) = end {
+                tab.exit = Some((code, None));
+            } else {
+                tab.input.clear();
+                messages.push(FromHelper::Disconnected { tab: id });
+            }
         }
         for message in &messages {
             self.send(message);

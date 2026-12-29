@@ -242,3 +242,30 @@ fn lazy_expand_cache_and_reveal() {
 
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn hide_hidden_files_is_view_only_and_reversible() {
+    let root = crate::test_util::scratch("ws-tree-hidden");
+    fs::create_dir_all(root.join(".github/workflows")).unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join(".env"), "A=1\n").unwrap();
+    fs::write(root.join("README.md"), "hi\n").unwrap();
+
+    let mut ws = Workspace::open(&root).unwrap();
+    let names =
+        |ws: &Workspace| -> Vec<String> { ws.rows().iter().map(|e| e.name.clone()).collect() };
+    assert!(names(&ws).iter().any(|n| n == ".github"));
+    assert!(names(&ws).iter().any(|n| n == ".env"));
+
+    ws.set_hide_hidden(true);
+    assert!(!names(&ws).iter().any(|n| n == ".github"));
+    assert!(!names(&ws).iter().any(|n| n == ".env"));
+    assert!(names(&ws).iter().any(|n| n == "src"));
+    assert!(names(&ws).iter().any(|n| n == "README.md"));
+
+    ws.set_hide_hidden(false);
+    assert!(names(&ws).iter().any(|n| n == ".github"));
+    assert!(names(&ws).iter().any(|n| n == ".env"));
+
+    fs::remove_dir_all(&root).unwrap();
+}

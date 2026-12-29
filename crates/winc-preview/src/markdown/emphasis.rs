@@ -96,7 +96,7 @@ fn mask(text: &str) -> Option<String> {
             || end == bytes.len()
             || (bytes[start - 1].is_ascii() && bytes[end].is_ascii())
             || (mark == b'~' && end - start != 2)
-            || super::mark::escaped(text, start)
+            || super::syntax::escaped(&text[..start])
         {
             continue;
         }

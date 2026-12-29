@@ -73,6 +73,21 @@ impl App {
             self.git.status.as_ref().and_then(|s| s.operation),
             busy,
         );
+        // 日志和展开、折叠已有菜单项，刷新只在工具栏收起它时补入。
+        if !self
+            .commit_parts()
+            .tools
+            .iter()
+            .any(|(rect, tool)| rect.w > 0.0 && *tool == CommitTarget::Refresh)
+        {
+            entries.splice(
+                0..0,
+                [
+                    MenuEntry::Item(MenuCommand::CommitRefresh, true),
+                    MenuEntry::Separator,
+                ],
+            );
+        }
         // 与远程交换提交的各项排在最前（进行中的操作之后）：不用先展开分支选择面板。
         let sync = [
             MenuCommand::GitPull,
@@ -332,6 +347,7 @@ impl App {
     /// 提交视图标题行「⋯」的菜单选了 `command`。
     pub(in crate::app) fn run_commit_more_command(&mut self, command: MenuCommand) {
         match command {
+            MenuCommand::CommitRefresh => self.press_commit(CommitTarget::Refresh),
             MenuCommand::CommitTree | MenuCommand::CommitList => {
                 if self.git.commit.flat() != (command == MenuCommand::CommitList) {
                     self.toggle_commit_layout();

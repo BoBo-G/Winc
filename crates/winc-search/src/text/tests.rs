@@ -111,3 +111,27 @@ fn streaming_detection_matches_whole_file_at_character_boundaries() {
         assert_eq!(text, expected.text);
     }
 }
+
+#[test]
+fn fallback_encodings_prevent_short_legacy_misdetection_and_keep_utf8_priority() {
+    let (gbk_bytes, _, _) = encoding_rs::GBK.encode("你好");
+    let decoded = decode_with_fallbacks(&gbk_bytes, None, &[encoding_rs::GB18030]);
+    assert_eq!(decoded.encoding, Encoding::Legacy(encoding_rs::GB18030));
+    assert_eq!(decoded.text, "你好");
+
+    // 首个候选解码失败时顺延尝试下一个候选编码（Shift_JIS 无法无损解出 GB18030 字节）。
+    let (gb_only, _, _) = encoding_rs::GB18030.encode("𠀀中文");
+    let ordered = decode_with_fallbacks(
+        &gb_only,
+        None,
+        &[encoding_rs::SHIFT_JIS, encoding_rs::GB18030],
+    );
+    assert_eq!(ordered.encoding, Encoding::Legacy(encoding_rs::GB18030));
+    assert_eq!(ordered.text, "𠀀中文");
+
+    // 合法 UTF-8 始终优先于回退编码。
+    let utf8 = "你好".as_bytes();
+    let decoded_utf8 = decode_with_fallbacks(utf8, None, &[encoding_rs::GB18030]);
+    assert_eq!(decoded_utf8.encoding, Encoding::Utf8);
+    assert_eq!(decoded_utf8.text, "你好");
+}

@@ -181,6 +181,9 @@ pub(super) const WORKBENCH: &[(Slot, &[&str])] = &[
     (Slot::Syntax(0), &["editor.foreground"]),
 ];
 
+/// 枚举成员的独立作用域。
+const ENUM_MEMBER: &str = "variable.other.enummember";
+
 /// 每个语法色依次尝试的代表作用域，即语法文件通常为这类记号给出的作用域。
 ///
 /// 第一个有规则匹配的代表作用域决定颜色。匹配的规则中选择器最具体（段数最多）的一条生效，
@@ -231,14 +234,7 @@ pub(super) const SCOPES: [(usize, &[&str]); super::SYNTAX_COUNT - 1] = [
         &["variable.other.readwrite", "variable.other", "variable"],
     ),
     (11, &["variable.parameter", "meta.parameter"]),
-    (
-        12,
-        &[
-            "variable.other.constant",
-            "variable.other.enummember",
-            "constant.other",
-        ],
-    ),
+    (12, &["variable.other.constant", "constant.other"]),
     (
         13,
         &[
@@ -262,16 +258,19 @@ pub(super) const SCOPES: [(usize, &[&str]); super::SYNTAX_COUNT - 1] = [
     (17, &["entity.other.attribute-name"]),
     (18, &["constant.character.escape"]),
     (19, &["entity.name.function.preprocessor"]),
+    (20, &[ENUM_MEMBER]),
 ];
 
 /// 选择器 `selector` 匹配作用域 `scope` 时返回选择器的段数，否则返回 `None`。
 ///
-/// 选择器与作用域相同，或是作用域在某个点号之前的部分时匹配。含空格的选择器（后代选择器和
+/// 选择器与作用域相同，或是作用域在某个点号之前的部分时匹配。枚举成员只接受精确匹配，
+/// 未单独指定时沿用常量色，避免被宽泛的 `variable` 规则覆盖。含空格的选择器（后代选择器和
 /// 排除选择器）依赖记号所在的上下文，不匹配任何代表作用域。
 pub(super) fn specificity(selector: &str, scope: &str) -> Option<usize> {
     if selector.is_empty() || selector.contains(char::is_whitespace) {
         return None;
     }
     let rest = scope.strip_prefix(selector)?;
-    (rest.is_empty() || rest.starts_with('.')).then(|| selector.split('.').count())
+    (rest.is_empty() || (scope != ENUM_MEMBER && rest.starts_with('.')))
+        .then(|| selector.split('.').count())
 }

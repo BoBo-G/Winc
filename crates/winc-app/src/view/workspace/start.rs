@@ -657,11 +657,9 @@ fn draw_dropdown(
     use winc_theme::SETTINGS_GLYPH_PAD;
     let clip = app.layout.editor;
     let right = row.right() - 6.0 + SETTINGS_GLYPH_PAD - 1.0;
-    // 文字左边留 10，文字之后的 16 是箭头和间隔，再加右边的边距。
-    let padding = 10.0 + 16.0 + SETTINGS_GLYPH_PAD;
-    let room = (right - label_end - 8.0 - padding).max(0.0);
-    let text = truncate_end(frame, text, app.fonts.ui, room);
-    let width = (padding + frame.measure(Font::ui(app.fonts.ui), &text)).round();
+    let available = right - label_end - 8.0;
+    let measured = frame.measure(Font::ui(app.fonts.ui), text);
+    let width = crate::view::controls::popup_width(measured, available);
     let control = Rect::new(
         right - width,
         (row.y + (row.h - DROPDOWN_H) / 2.0).round(),
@@ -669,7 +667,7 @@ fn draw_dropdown(
         DROPDOWN_H,
     );
     let hovered = app.pointer.hover == Hover::Start(action);
-    crate::view::controls::popup_value(app, frame, control, &text, false, hovered, clip);
+    crate::view::controls::popup_value(app, frame, control, text, false, hovered, clip);
     app.hits.start.push((control, action));
 }
 

@@ -72,6 +72,8 @@ impl Default for Sidebar {
 
 /// 与磁盘的同步：目录的监视，以及文件在后台的读取、保存和改动。
 pub(crate) struct DiskState {
+    /// 本机项目文件指定的目录监视和快速打开索引开关，未指定时沿用主机设置。
+    pub(in crate::app) project_watch: Option<bool>,
     /// 已打开目录的文件监视器；目录内的文件被外部修改时发出通知。
     pub(in crate::app) watcher: Option<winc_editor::Watcher>,
     /// 各个附加目录的文件监视器。

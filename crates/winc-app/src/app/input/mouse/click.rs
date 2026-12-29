@@ -166,6 +166,7 @@ impl App {
                     Scrollbar::Panel
                         | Scrollbar::Commit
                         | Scrollbar::Outline
+                        | Scrollbar::OpenEditors
                         | Scrollbar::CommitHistory
                         | Scrollbar::GitPanel
                         | Scrollbar::LogBranches,
@@ -434,7 +435,7 @@ impl App {
             && self.active_shows_text()
             && self.editor.active().is_some_and(|d| d.diff.is_none())
         {
-            self.start_column_drag(x, y);
+            self.select_columns((x, y), Some((x, y)));
             return;
         }
         // 差异里可编辑一侧的文字上同样框出一列。
@@ -658,6 +659,7 @@ impl App {
                 bar @ (Scrollbar::Panel
                 | Scrollbar::Commit
                 | Scrollbar::Outline
+                | Scrollbar::OpenEditors
                 | Scrollbar::CommitHistory
                 | Scrollbar::GitPanel
                 | Scrollbar::LogBranches
@@ -1116,6 +1118,13 @@ impl App {
             Target::OutlineDivider => {
                 let (start, size) = self.outline_drag_start(y);
                 self.pointer.drag = Drag::OutlineDivider { start, size };
+            }
+            Target::OpenEditorsDivider if self.click_count(x, y) == 2 => {
+                self.reset_open_editors_height();
+            }
+            Target::OpenEditorsDivider => {
+                let (start, size) = self.open_editors_drag_start(y);
+                self.pointer.drag = Drag::OpenEditorsDivider { start, size };
             }
             Target::SectionDivider(index) => {
                 let size = (self.panels.sections.placed.get(index)).map_or(0.0, |s| s.body().h);

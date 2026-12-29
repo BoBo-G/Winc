@@ -1,14 +1,15 @@
-//! 清单中的文件图标：把扩展名和完整文件名对应到插件目录中的 SVG 文件。
+//! 清单中的图标：把扩展名和完整文件名对应到文件图标，把完整目录名对应到目录图标，值都是插件
+//! 目录中的 SVG 文件。
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use super::interface::svg_path;
 use super::issue::{Expected, Issue, Reason, required, strings, unknown_keys};
-use super::keys::FILE_ICON_FIELDS;
+use super::keys::{DIRECTORY_ICON_FIELDS, FILE_ICON_FIELDS};
 use super::{Json, check_extensions, check_file_names};
 
-/// 一个条目中 `extensions` 与 `fileNames` 各自最多的项数。
+/// 一个图标条目中 `extensions`、`fileNames` 与 `directoryNames` 各自最多的项数。
 pub const MAX_FILE_ICON_NAMES: usize = 128;
 
 /// 一个文件图标条目：一个 SVG 文件，及其应用到的扩展名和完整文件名。
@@ -22,11 +23,21 @@ pub struct FileIcon {
     pub file_names: Vec<String>,
 }
 
-/// 同一份清单中已被条目占用的扩展名（小写）与完整文件名。
+/// 一个目录图标条目：一个 SVG 文件，及其应用到的完整目录名。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryIcon {
+    /// 相对于插件目录的 SVG 文件。
+    pub icon: PathBuf,
+    /// 完整目录名，区分大小写。
+    pub directory_names: Vec<String>,
+}
+
+/// 同一份清单中已被条目占用的扩展名（小写）、完整文件名与完整目录名。
 #[derive(Debug, Default)]
 pub(super) struct Taken {
     extensions: BTreeSet<String>,
     file_names: BTreeSet<String>,
+    directory_names: BTreeSet<String>,
 }
 
 impl FileIcon {
@@ -77,6 +88,45 @@ impl FileIcon {
             icon,
             extensions,
             file_names,
+        })
+    }
+}
+
+impl DirectoryIcon {
+    pub(super) fn parse(
+        item: &Json,
+        taken: &mut Taken,
+        notes: &mut Vec<Issue>,
+    ) -> Result<Self, Issue> {
+        if item.as_object().is_none() {
+            return Err(Reason::Type(Expected::Object).into());
+        }
+        notes.extend(unknown_keys(item, DIRECTORY_ICON_FIELDS));
+        let icon = svg_path(required(item, "icon")?).map_err(|issue| issue.at("icon"))?;
+        let directory_names = strings(item, "directoryNames")?;
+        check_file_names(&directory_names).map_err(|issue| issue.at("directoryNames"))?;
+        if directory_names.len() > MAX_FILE_ICON_NAMES {
+            return Err(Issue::from(Reason::TooMany(MAX_FILE_ICON_NAMES)).at("directoryNames"));
+        }
+        if directory_names.is_empty() {
+            let reason = if item.get("directoryNames").is_some() {
+                Reason::Empty
+            } else {
+                Reason::Missing("directoryNames")
+            };
+            return Err(Issue::from(reason).at("directoryNames"));
+        }
+        let mut own = BTreeSet::new();
+        for (index, name) in directory_names.iter().enumerate() {
+            if taken.directory_names.contains(name) || !own.insert(name.clone()) {
+                let issue = Issue::from(Reason::Duplicate(name.clone()));
+                return Err(issue.index(index).at("directoryNames"));
+            }
+        }
+        taken.directory_names.extend(own);
+        Ok(Self {
+            icon,
+            directory_names,
         })
     }
 }

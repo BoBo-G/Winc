@@ -95,7 +95,8 @@ pub fn add_settings_sections(sections: BTreeMap<String, String>) {
     known.extend(sections);
 }
 
-pub(in crate::config) const USER: &[&str] = &["settings", "initializationOptions", "env"];
+pub(in crate::config) const USER: &[&str] =
+    &["settings", "initializationOptions", "env", "commandsOnSave"];
 pub(in crate::config) const PROJECT: &[&str] = &["settings", "initializationOptions"];
 
 pub(in crate::config) fn section(server: &str) -> Option<String> {
@@ -106,8 +107,8 @@ pub(in crate::config) fn section(server: &str) -> Option<String> {
 /// 把「服务器 → 设置」的对象读入 `out`，无法理解的地方记入 `problems`，文案中用 `name` 指代
 /// 这一项。
 ///
-/// 每一项可以写 `settings`（对象）、`initializationOptions`（任意值）和 `env`（值为字符串的
-/// 对象）；写错的部分略过，其余部分照常生效。空对象也保留，表示用户为这个服务器留了位置。
+/// 项目只能设置服务器选项。环境变量和保存时允许执行的命令只从用户配置读取。
+/// 写错的部分略过，保留空对象，表示用户为这个服务器留了位置。
 pub(super) fn read_servers(
     value: &Json,
     name: &str,
@@ -139,6 +140,10 @@ pub(super) fn read_servers(
                 }
                 "command" | "args" => {
                     problems.on_key(t!("config-lsp-command-location", key = item))
+                }
+                "commandsOnSave" => {
+                    read.commands_on_save =
+                        read_string_array(value, &item, problems).unwrap_or_default();
                 }
                 "env" => read.env = string_map(value, &item, problems).unwrap_or_default(),
                 _ => {
@@ -236,6 +241,12 @@ pub(in crate::config) fn server_json(server: &LspServer) -> Json {
             .clone()
             .map(|value| ("initializationOptions", value)),
         env,
+        (!server.commands_on_save.is_empty()).then(|| {
+            (
+                "commandsOnSave",
+                string_array_json(&server.commands_on_save),
+            )
+        }),
     ];
     Json::object(fields.into_iter().flatten())
 }

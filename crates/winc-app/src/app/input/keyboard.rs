@@ -72,7 +72,9 @@ impl App {
     pub(in crate::app) fn on_key(&mut self, event: &KeyEvent) {
         let composed = ime::composed_with_space(event, self.pointer.modifiers);
         let event = composed.as_ref().unwrap_or(event);
+        self.input.repeating_key = event.repeat;
         self.key_pressed(event);
+        self.input.repeating_key = false;
         self.sweep_ghost_text();
         self.settle_tree();
         if self.plugins.is_some()
@@ -88,6 +90,9 @@ impl App {
         self.track_tap(&event.logical_key, event.state, event.repeat);
         if event.state != ElementState::Pressed {
             return;
+        }
+        if self.pointer.drag.pending_selection() && !is_modifier(&event.logical_key) {
+            self.end_pointer_drag();
         }
         self.clear_ime_empty_wait();
         // 模态提示框先于下层的筛选、取色和拖动处理按键。
@@ -113,8 +118,9 @@ impl App {
                 _ => {}
             }
         }
+        let escape = event.logical_key == Key::Named(NamedKey::Escape);
         // 对话框、设置、命令面板和菜单盖着完整引用弹窗时，Escape 先交给它们。
-        if event.logical_key == Key::Named(NamedKey::Escape)
+        if escape
             && !self.overlays.has_dialog()
             && !self.overlays.picker.open
             && !self.settings.open
@@ -144,31 +150,23 @@ impl App {
         self.scroll.keyed = true;
         self.check_lsp_rename();
 
-        if matches!(event.logical_key, Key::Named(NamedKey::Escape))
-            && self.tree_dragging().is_some()
-        {
+        if escape && self.tree_dragging().is_some() {
             self.cancel_tree_drag();
             return;
         }
-        if matches!(event.logical_key, Key::Named(NamedKey::Escape))
-            && self.commit_dragging().is_some()
-        {
+        if escape && self.commit_dragging().is_some() {
             self.cancel_commit_drag();
             return;
         }
-        if matches!(event.logical_key, Key::Named(NamedKey::Escape))
-            && self.pointer.drag == Drag::MarkdownBlock
-        {
+        if escape && self.pointer.drag == Drag::MarkdownBlock {
             self.cancel_markdown_block_drag();
             return;
         }
-        if matches!(event.logical_key, Key::Named(NamedKey::Escape)) && self.tab_dragging() {
+        if escape && self.tab_dragging() {
             self.cancel_tab_drag();
             return;
         }
-        if matches!(event.logical_key, Key::Named(NamedKey::Escape))
-            && self.dragged_terminal_id().is_some()
-        {
+        if escape && self.dragged_terminal_id().is_some() {
             self.cancel_terminal_tab_drag();
             return;
         }
@@ -181,15 +179,11 @@ impl App {
             self.dismiss_hint();
             self.dismiss_lsp_hover();
         }
-        if self.popup_key(event) {
-            return;
-        }
-        // 就地重命名时回车确认、`Esc` 取消，先于 Vim 层和键位表。
-        if self.lsp_rename_key(&event.logical_key) {
-            return;
-        }
-        // 标签页切换列表打开时，选择用的按键先给它。
-        if self.tab_switch_key(event) {
+        // 菜单、就地重命名和标签页切换列表依次处理按键，先于 Vim 层和键位表。
+        if self.popup_key(event)
+            || self.lsp_rename_key(&event.logical_key)
+            || self.tab_switch_key(event)
+        {
             return;
         }
         // 插件运行时输入对话框是模态窗口，打开时覆盖在设置页与主界面之上。
@@ -218,15 +212,24 @@ impl App {
         if self.snippet.is_some() && self.snippet_key(&event.logical_key) {
             return;
         }
-        // 链接地址的补全列表开着时，选择、写入和关掉列表的键先给它。
-        if self.suggest_key(&event.logical_key)
-            || matches!(event.logical_key, Key::Named(NamedKey::Escape))
-                && self.dismiss_editor_completion_on_escape()
+        // 补全列表打开时，先交给它处理选择、写入和关闭。
+        if self.pointer.modifiers.is_empty() && self.suggest_key(&event.logical_key)
+            || escape && self.dismiss_editor_completion_on_escape()
         {
             return;
         }
         // 幽灵文本可见时由编辑器接管 Tab 接受、Esc 取消。
         if self.ghost_key(&event.logical_key) {
+            return;
+        }
+        if escape
+            && self.pointer.modifiers.is_empty()
+            && self.focus == Focus::Editor
+            && self.input.pending_chord.is_none()
+            && !self.overlays.picker.open
+            && !self.bars.find.open
+            && self.cancel_references()
+        {
             return;
         }
         self.code_editor_key(&event.logical_key, event.physical_key, altgr);
@@ -237,12 +240,13 @@ impl App {
         // 就地重命名期间按键照常输入，不交给 Vim 层。插件预览中只有焦点所在的树形列表使用列表
         // 按键。
         let preview = self.preview_has_focus();
+        let log = self.log_focused();
         if self.vim.is_some()
             && !self.lsp_renaming()
             && self.input.pending_chord.is_none()
             && !self.alt_shortcut(event, &base)
-            && (!preview && self.vim_key_event(event)
-                || (!preview || self.page_tree_focused())
+            && (!preview && !log && self.vim_key_event(event)
+                || (!preview || log || self.page_tree_focused())
                     && self.vim_list_key(&event.logical_key, &base))
         {
             return;
@@ -542,6 +546,7 @@ impl App {
             None => self.lookup_shortcut(stroke, None),
         };
         match lookup {
+            Lookup::Run(actions) if self.suggest_shortcut(stroke, &actions) => true,
             Lookup::Run(actions)
                 if self.focus == Focus::Terminal
                     && self.run_terminal_shortcut(stroke, &actions) =>

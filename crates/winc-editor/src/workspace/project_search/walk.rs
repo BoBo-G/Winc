@@ -39,10 +39,15 @@ impl ProjectSearch {
                     .push((crate::canonical_path(path), rope.clone()));
             }
         }
+        // 界面保留完整的掩码；远端与本机一样，按选中根目录内的相对路径匹配。
+        let mut query = query.clone();
+        if let Some((relative, _)) = &self.folder {
+            query.include.clone_from(relative);
+        }
         let walk = Walk {
             root: self.root.clone(),
             extra: Arc::clone(&self.labelled),
-            query: query.clone(),
+            query,
             matcher: matcher.clone(),
             source,
             dirty,

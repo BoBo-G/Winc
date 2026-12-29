@@ -65,7 +65,7 @@ fn code_action_context_echoes_diagnostic_tags() {
             tags: DiagnosticTags::default(),
             ..diagnostic
         }],
-        only: Some("source.fixAll"),
+        only: Some("source.fixAll".to_owned()),
         automatic: true,
     };
     encode(&mut numeric, 8, "file:///a.ts", &request);
@@ -89,4 +89,26 @@ fn code_action_context_echoes_diagnostic_tags() {
     assert_eq!(numeric_code.0, "2304");
     assert_eq!(numeric_code.number::<i32>(), Some(2304));
     assert_eq!(numeric_code.text(), None);
+}
+
+#[test]
+fn code_action_capability_distinguishes_default_and_configured_kinds() {
+    use crate::protocol::InteractiveOptions;
+
+    let provider_only = InteractiveOptions {
+        code_actions: true,
+        ..InteractiveOptions::default()
+    };
+    assert!(!provider_only.offers_action("source.fixAll"));
+    assert!(!provider_only.offers_action("source.organizeImports"));
+    assert!(provider_only.offers_configured_action("source.fixAll"));
+    assert!(provider_only.offers_configured_action("source.removeUnusedImports.ts"));
+
+    let explicit = InteractiveOptions {
+        code_actions: true,
+        code_action_kinds: Some(vec!["source.organizeImports".to_owned()]),
+        ..InteractiveOptions::default()
+    };
+    assert!(explicit.offers_action("source.organizeImports"));
+    assert!(!explicit.offers_configured_action("source.fixAll"));
 }

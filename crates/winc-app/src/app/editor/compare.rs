@@ -265,13 +265,13 @@ impl App {
                     return None;
                 }
             },
-            None => (None, winc_syntax::detect(&name)),
+            None => (None, winc_editor::file_language(path)),
         };
         Some((name, right_title, right_buffer, language))
     }
 
     /// 当前标签是否有可以比较的文字；没有时说明原因。
-    fn active_comparable(&mut self) -> bool {
+    pub(in crate::app) fn active_comparable(&mut self) -> bool {
         let doc = self.editor.active().filter(|doc| comparable(doc));
         match doc.map(|doc| doc.text().rope().is_some()) {
             Some(true) => true,

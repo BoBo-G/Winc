@@ -8,16 +8,15 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use ropey::Rope;
-use winc_editor::DocumentId;
 use winc_editor::diff_view::{DiffSide, DiffView, FilePair};
 use winc_editor::encoding::decode_unknown;
-use winc_editor::{LARGE_FILE, display_name, looks_binary};
+use winc_editor::{Document, DocumentId, LARGE_FILE, display_name, looks_binary};
 use winc_i18n::t;
 
 use super::*;
 use crate::app::NoticeKind;
 use crate::app::editor::compare::comparable;
-use crate::app::input::context_menu::{MenuCommand, MenuEntry};
+use crate::app::input::context_menu::{MenuCommand, MenuEntry, MenuTarget, menu_below};
 use crate::cli::Diff;
 
 /// 比较的来源，决定如何处理结果（见 [`App::poll_file_compares`]）。
@@ -116,8 +115,8 @@ pub(in crate::app) fn compare_view_cancellable(
         .each_ref()
         .map(|o| o.as_ref().map(|(version, _)| *version));
     let read = |opened: Option<OpenedText>, path: &Path| match opened {
-        Some((_, text)) => Ok(text.to_string()),
-        None => read_for_compare(path, access),
+        Some((_, text)) => Ok(text),
+        None => read_for_compare(path, access).map(Rope::from),
     };
     let [old, new] = opened;
     let old = read(old, &paths[0])?;
@@ -128,13 +127,8 @@ pub(in crate::app) fn compare_view_cancellable(
     if cancelled() {
         return Err(String::new());
     }
-    let language = winc_syntax::detect(&display_name(&paths[1]));
-    let [left_title, right_title] = titles;
-    let mut view = DiffView::new_with(
-        DiffSide::new(left_title, &old, None, language),
-        DiffSide::new(right_title, &new, None, language),
-        indent_heuristic,
-    );
+    let language = winc_editor::file_language(&paths[1]);
+    let mut view = compare_texts(titles, [old, new], language, indent_heuristic);
     if paths[0] != paths[1] {
         view.file_pair = Some(FilePair { paths, versions });
     } else {
@@ -144,105 +138,180 @@ pub(in crate::app) fn compare_view_cancellable(
     Ok(view)
 }
 
+/// 已打开的文档直接使用文本快照，保留未保存的修改。
+fn compare_texts(
+    [left, right]: [String; 2],
+    [old, new]: [Rope; 2],
+    language: &'static winc_syntax::Language,
+    indent_heuristic: bool,
+) -> DiffView {
+    DiffView::new_with(
+        DiffSide::from_rope(left, old, None, language),
+        DiffSide::from_rope(right, new, None, language),
+        indent_heuristic,
+    )
+}
+
 /// 返回两侧名字为 `names` 的比较标签的标题，形式为「左 ↔ 右」。
 pub(in crate::app) fn title_of([left, right]: &[String; 2]) -> String {
     format!("{left} ↔ {right}")
+}
+
+/// 标签比较只使用已读入的全文。按需读取的大文件没有可供比较的快照。
+fn comparable_tab(doc: &Document) -> bool {
+    comparable(doc) && doc.text().rope().is_some()
+}
+
+/// 只有一个候选时直接用它，否则只认唯一同名的文件。未命名标签的显示名称不参与匹配。
+fn comparison_base(doc: &Document, others: &[&Document]) -> Option<DocumentId> {
+    if let [base] = others {
+        return Some(base.id);
+    }
+    let name = doc.path.as_deref()?.file_name()?;
+    let mut matches = others
+        .iter()
+        .filter(|other| other.path.as_deref().and_then(Path::file_name) == Some(name));
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first.id)
 }
 
 impl App {
     /// 在后台比较文件 `left` 与 `right`，结果由 [`App::poll_file_compares`] 打开。
     ///
     /// 两个文件可以在远端主机上：读取经连接进行，界面线程不等待。
-    pub(in crate::app) fn compare_files(&mut self, left: &Path, right: &Path) {
-        let pair = (left.to_path_buf(), right.to_path_buf());
+    pub(in crate::app) fn compare_files(
+        &mut self,
+        left: impl Into<PathBuf>,
+        right: impl Into<PathBuf>,
+    ) {
+        let pair = (left.into(), right.into());
         self.compare_in_background(Origin::Tree, vec![pair]);
     }
 
-    /// 标签 `id` 的菜单中比较的几项：与当前标签比较（只有一个标签时没有；`id` 就是当前标签时不可用），
-    /// 以及「与其他标签比较」子菜单，列出 `id` 和当前标签以外能比较的标签（没有时不出现）。
-    ///
-    /// `targets` 是菜单作用的标签的下标，正好是两个能比较的标签时，只有比较这两个标签的一项。
+    /// 右键菜单优先比较选中的两个标签；否则列出与当前标签、与其他标签比较的选项。
     pub(in crate::app) fn compare_tab_entries(
         &self,
-        id: DocumentId,
+        doc: &Document,
         targets: &[usize],
     ) -> Vec<MenuEntry> {
         let docs = self.editor.tabs();
-        if targets.len() == 2 && targets.iter().all(|&i| comparable(&docs[i])) {
-            let compare = MenuEntry::Item(MenuCommand::CompareFiles, true);
-            return vec![MenuEntry::Separator, compare];
+        if docs.len() < 2 || !comparable_tab(doc) {
+            return Vec::new();
         }
-        let active = self
-            .editor
-            .active()
-            .filter(|doc| comparable(doc))
-            .map(|doc| doc.id);
-        let others: Vec<MenuEntry> = (docs.iter().enumerate())
-            .filter(|(_, doc)| doc.id != id && Some(doc.id) != active && comparable(doc))
-            .map(|(i, _)| MenuEntry::Item(MenuCommand::CompareWithTab(i), true))
-            .collect();
+        if let &[left, right] = targets
+            && targets.iter().all(|&i| comparable_tab(&docs[i]))
+        {
+            let pair = [docs[left].id, docs[right].id];
+            let command = MenuCommand::CompareSelectedTabs(pair);
+            return vec![MenuEntry::Separator, MenuEntry::Item(command, true)];
+        }
+        let active = self.editor.active().filter(|d| comparable_tab(d));
+        let others = Self::other_tab_entries(self.other_comparable_tabs(doc.id).map(|d| d.id));
+        if active.is_none() && others.is_empty() {
+            return Vec::new();
+        }
         let mut entries = vec![MenuEntry::Separator];
-        if let Some(active) = active.filter(|_| docs.len() > 1) {
+        if let Some(active) = active {
             entries.push(MenuEntry::Item(
-                MenuCommand::CompareWithActive,
-                active != id,
+                MenuCommand::CompareWithActive(active.id),
+                active.id != doc.id,
             ));
         }
         if !others.is_empty() {
-            let title = t!("menu-compare-with-other-tab").to_owned();
-            entries.push(MenuEntry::Submenu(title, others));
-        }
-        if entries.len() == 1 {
-            entries.clear();
+            entries.push(MenuEntry::Submenu(
+                t!("menu-compare-with-other-tab").to_owned(),
+                others,
+            ));
         }
         entries
     }
 
-    /// 把标签 `id` 与第 `i` 个标签（`documents` 的下标）比较，左栏是第 `i` 个标签；见
-    /// [`App::compare_tabs`]。
-    pub(in crate::app) fn compare_with_tab(&mut self, i: usize, id: DocumentId) {
-        if let Some(base) = self.editor.documents.get(i).map(|doc| doc.id) {
-            self.compare_tabs(base, id);
-        }
+    /// 前台窗格中除菜单所在的标签和当前标签外，能参与比较的标签。
+    fn other_comparable_tabs(&self, id: DocumentId) -> impl Iterator<Item = &Document> {
+        let active = self.editor.active().map(|doc| doc.id);
+        self.editor
+            .tabs()
+            .iter()
+            .filter(move |doc| doc.id != id && Some(doc.id) != active && comparable_tab(doc))
     }
 
-    /// 把标签 `id` 与当前标签比较，左栏是当前标签；见 [`App::compare_tabs`]。
-    pub(in crate::app) fn compare_with_active(&mut self, id: DocumentId) {
-        if let Some(active) = self.editor.active().map(|doc| doc.id) {
-            self.compare_tabs(active, id);
-        }
+    /// 标签菜单和「比较已打开的标签」命令共用的候选项。
+    pub(in crate::app) fn other_tab_entries(
+        ids: impl Iterator<Item = DocumentId>,
+    ) -> Vec<MenuEntry> {
+        ids.map(|id| MenuEntry::Item(MenuCommand::CompareWithTab(id), true))
+            .collect()
     }
 
-    /// 把标签 `id` 与标签 `base` 比较：左栏是 `base`，右栏是 `id`；两者相同或不能比较时不做任何事。
+    /// 选中两个标签时按显示顺序比较，选中更多时从选区内选择左栏。单选时才自动查找同名文件。
+    pub(in crate::app) fn compare_open_tabs(&mut self) {
+        if !self.active_comparable() {
+            return;
+        }
+        let selection = self.tab_selection();
+        if let &[left, right] = selection.as_slice() {
+            return self.compare_tabs([left, right]);
+        }
+        let Some(doc) = self.editor.active() else {
+            return;
+        };
+        let id = doc.id;
+        let single = selection.len() == 1;
+        let others: Vec<_> = self
+            .other_comparable_tabs(id)
+            .filter(|other| single || selection.contains(&other.id))
+            .collect();
+        if others.is_empty() {
+            return self.flash(t!("editor-compare-no-other-tab"));
+        }
+        if single && let Some(base) = comparison_base(doc, &others) {
+            return self.compare_tabs([base, id]);
+        }
+        let tab = self
+            .hits
+            .tabs
+            .iter()
+            .find(|hit| Some(hit.index) == self.editor.active);
+        let anchor = tab.map_or(self.layout.tabs, |hit| hit.tab);
+        let candidates = others.into_iter().map(|doc| doc.id).collect();
+        self.open_context_menu(MenuTarget::CompareTabs(id, candidates), menu_below(anchor));
+    }
+
+    /// 按文档标识找回两侧标签，菜单打开后已关闭或移出前台窗格的标签不再参与比较。
     ///
     /// 都有路径时同 [`App::compare_files`]：已打开的文档用其内容，随编辑重新比较。有一侧未命名
     /// 时比较发起时的两份快照，与同剪贴板比较未命名的文档相同。
-    fn compare_tabs(&mut self, base: DocumentId, id: DocumentId) {
-        let [Some(left), Some(right)] = [base, id].map(|id| self.editor.document(id)) else {
+    pub(in crate::app) fn compare_tabs(&mut self, pair: [DocumentId; 2]) {
+        let [Some(left), Some(right)] =
+            pair.map(|id| self.editor.tabs().iter().find(|d| d.id == id))
+        else {
             return;
         };
         if left.id == right.id || ![left, right].into_iter().all(comparable) {
-            return;
+            return self.flash(t!("editor-compare-invalid-tabs"));
         }
-        if let (Some(old), Some(new)) = (left.path.clone(), right.path.clone()) {
-            self.compare_files(&old, &new);
-            return;
-        }
-        let names = [left, right].map(|doc| doc.name().into_owned());
-        let [Some(old), Some(new)] = [left, right].map(|doc| doc.text().rope().cloned()) else {
-            return;
+        let [Some(old), Some(new)] = [left, right].map(|doc| doc.text().rope()) else {
+            return self.flash(t!("editor-large-cannot-compare"));
         };
+        let names = [left, right].map(|doc| doc.name().into_owned());
+        // 重新解析路径可能跟随外部替换的符号链接，比较到另一份文档。
+        let (titles, pair) = match (&left.path, &right.path) {
+            (Some(a), Some(b)) => {
+                let pair = FilePair {
+                    paths: [a.clone(), b.clone()],
+                    versions: [left, right].map(|doc| Some((doc.id, doc.revision))),
+                };
+                (self.compare_titles(a, b), Some(pair))
+            }
+            _ => (names.clone(), None),
+        };
+        let texts = [old.clone(), new.clone()];
         let language = right.highlighter.language();
         let sender = self.disk.compares.results.0.clone();
-        let titles = names.clone();
         let indent_heuristic = self.editor.diff_indent_heuristic;
         self.spawn_then(UserEvent::FilesCompared, move || {
-            let [old_title, new_title] = titles;
-            let view = DiffView::new_with(
-                DiffSide::new(old_title, &old.to_string(), None, language),
-                DiffSide::new(new_title, &new.to_string(), None, language),
-                indent_heuristic,
-            );
+            let mut view = compare_texts(titles, texts, language, indent_heuristic);
+            view.file_pair = pair;
             let origin = Origin::Tree;
             let _ = sender.send(Compared {
                 origin,

@@ -159,8 +159,8 @@ pub struct LogView {
     pub stale: bool,
     /// 重取之后先接上了按提交号找到的提交（[`LogView::finish_pinned`]），第一批的其余提交还没到。
     pinned_first: bool,
-    /// 按非当前分支筛选时，该分支可达但尚未合入当前 `HEAD` 的提交号集合；不按分支筛选或仅筛选
-    /// 当前分支时为 `None`。
+    /// 按非当前分支筛选时，该分支可达但尚未合入当前 `HEAD` 的提交号集合。
+    /// 未按其他分支筛选或未取得完整集合时为 `None`。
     pub unmerged: Option<std::collections::HashSet<String>>,
     /// 最近看过或预取过的提交详情，新的在后面，最多 [`DETAILS_CACHE`] 个；来回选择、用键盘
     /// 上下移动时不必再等后台。
@@ -394,7 +394,7 @@ impl LogView {
                 Arrival::Dropped
             };
         }
-        let first = self.stale || self.commits.is_empty() || std::mem::take(&mut self.pinned_first);
+        let first = std::mem::take(&mut self.pinned_first) || self.stale || self.commits.is_empty();
         match result {
             Ok(commits) => self.append(commits, max),
             Err(e) => {
@@ -584,6 +584,7 @@ impl LogView {
     fn drop_stale(&mut self) {
         self.stale = false;
         self.commits.clear();
+        self.unmerged = None;
         self.graph.clear();
         self.head = None;
         self.lanes = Graph::default();

@@ -40,7 +40,7 @@ impl App {
             return false;
         };
         let folder = folder.to_path_buf();
-        let language = self.editor.detect_language(&file.to_string_lossy()).id;
+        let language = self.editor.detect_language(&file).id;
         let native = (self.installed_adapters(&folder))
             .filter(|adapter| adapter.declared.native)
             .find(|adapter| adapter.languages.contains(&language));

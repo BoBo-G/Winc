@@ -12,8 +12,8 @@ use crate::system;
 /// 指向本机回环地址的网址：`http://localhost:5173/a?b`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Loopback {
-    /// `http` 或 `https`。
-    scheme: String,
+    /// 主机前的协议和可选的用户信息，如 `http://user@`。
+    prefix: String,
     /// 网址中的主机：`localhost`、`127.0.0.1`、`0.0.0.0`、`::1` 或 `::`（不带方括号）。
     host: String,
     /// 端口；网址没有写时按协议取 80 或 443。
@@ -24,32 +24,42 @@ pub(crate) struct Loopback {
 
 impl Loopback {
     /// 认出指向本机回环地址的 `http`、`https` 网址；其他网址返回 `None`。
-    pub(crate) fn parse(url: &str) -> Option<Loopback> {
+    fn parse(url: &str) -> Option<Loopback> {
         let (scheme, rest) = url.split_once("://")?;
-        let scheme = scheme.to_ascii_lowercase();
-        let default = match scheme.as_str() {
-            "http" => 80,
-            "https" => 443,
-            _ => return None,
+        let (scheme, default) = if scheme.eq_ignore_ascii_case("http") {
+            ("http", 80)
+        } else if scheme.eq_ignore_ascii_case("https") {
+            ("https", 443)
+        } else {
+            return None;
         };
         let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let (authority, rest) = rest.split_at(end);
-        let (host, port) = match authority.strip_prefix('[') {
-            Some(inner) => {
-                let (host, after) = inner.split_once(']')?;
-                (host, after)
+        // 只用最后一个 @ 之后的主机判断是否转发，用户信息原样交还浏览器。
+        let (user, address) = authority.split_at(authority.rfind('@').map_or(0, |at| at + 1));
+        let (host, port) = if let Some(inner) = address.strip_prefix('[') {
+            let (host, port) = inner.split_once(']')?;
+            (host.parse::<std::net::Ipv6Addr>().ok()?.to_string(), port)
+        } else {
+            let (host, port) = address.split_at(address.find(':').unwrap_or(address.len()));
+            (
+                host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase(),
+                port,
+            )
+        };
+        // 纯文本链接也会走到这里，不能先建立转发再由系统拒绝无效地址。
+        if !remote::is_loopback(&host) || !system::openable_url(url) {
+            return None;
+        }
+        let port = match port {
+            "" | ":" => default,
+            port => {
+                let digits = port.strip_prefix(':').filter(|s| super::is_port(s))?;
+                digits.parse().ok().filter(|&p| p > 0)?
             }
-            None => authority
-                .split_once(':')
-                .map_or((authority, ""), |(host, port)| (host, port)),
         };
-        let port = match port.strip_prefix(':').unwrap_or(port) {
-            "" => default,
-            port => port.parse().ok().filter(|&p| p > 0)?,
-        };
-        let host = host.to_ascii_lowercase();
-        remote::is_loopback(&host).then(|| Loopback {
-            scheme,
+        Some(Loopback {
+            prefix: format!("{scheme}://{user}"),
             host,
             port,
             rest: rest.to_owned(),
@@ -64,7 +74,7 @@ impl Loopback {
             "::1" => "[::1]",
             host => host,
         };
-        format!("{}://{host}:{local}{}", self.scheme, self.rest)
+        format!("{}{host}:{local}{}", self.prefix, self.rest)
     }
 }
 
@@ -89,14 +99,25 @@ pub(crate) struct Forwarded {
 }
 
 impl App {
-    /// 打开远端终端里的网址 `url`：指向回环地址时先在后台把端口从 `target` 转发到本机，完成后
-    /// 打开本机的地址（[`App::port_forwarded`]），返回真。其他网址返回假，由调用方直接打开。
-    pub(in crate::app) fn open_remote_url(&mut self, target: Target, url: &str) -> bool {
-        let Some(url) = Loopback::parse(url) else {
-            return false;
-        };
-        self.start_forward(target, PortJob::Open(url));
-        true
+    /// 打开终端里的网址。远端回环地址先转发端口，完成后由 [`App::port_forwarded`] 打开。
+    pub(in crate::app) fn open_url_for_target(&mut self, target: Option<Target>, url: &str) {
+        if let Some(target) = target
+            && let Some(url) = Loopback::parse(url)
+        {
+            self.start_forward(target, PortJob::Open(url));
+        } else {
+            self.open_local_url(url);
+        }
+    }
+
+    /// 把无需转发或已转发的网址交给系统打开。
+    pub(super) fn open_local_url(&mut self, url: &str) {
+        if let Err(error) = system::open_url(url) {
+            self.notify(
+                NoticeKind::Error,
+                t!("terminal-link-open-failed", error = error.to_string()),
+            );
+        }
     }
 
     /// 在后台把 `target` 上的端口转发到本机，完成后交给 [`App::port_forwarded`]。
@@ -142,11 +163,7 @@ impl App {
                     );
                     self.flash(message);
                 }
-                if let Err(error) = system::open_url(&url.local_url(local)) {
-                    let error = error.to_string();
-                    let message = t!("terminal-link-open-failed", error = error);
-                    self.notify(NoticeKind::Error, message);
-                }
+                self.open_local_url(&url.local_url(local));
             }
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
                 let message = t!("terminal-port-not-listening", host = host, remote = remote);

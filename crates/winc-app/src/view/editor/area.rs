@@ -177,7 +177,7 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
         // 不属于查找结果，不标注，也不计入窗口应覆盖的范围（见 `Search::matches_in`）。
         let show_matches = (layout.search.h > 0.0 || app.vim_highlights())
             && !app.markdown_focused()
-            && app.bars.search.document() == Some(doc.id);
+            && app.bars.search.is_for(doc);
 
         // 组字只改变这一帧的显示。提交时仍由编辑命令替换原选区，取消时无需恢复文档。
         let replacing = app.preedit_selection(doc);
@@ -788,9 +788,13 @@ impl Screen<'_> {
                             if let Some(span) = winc_editor::diff_view::mark_span(&chars, mark) {
                                 let x0 = axis.x(self.doc.col_to_x(line, span.start, tab_width));
                                 let x1 = axis.x(self.doc.col_to_x(line, span.end, tab_width));
-                                let rect =
-                                    Rect::new(x0, y + 2.0, (x1 - x0).max(2.0), self.lh - 4.0);
-                                frame.rect_clipped(rect, 3.0, shade.word, self.text_rect);
+                                diff::draw_word_mark(
+                                    frame,
+                                    (x0, x1),
+                                    (y, self.lh),
+                                    shade.word,
+                                    self.text_rect,
+                                );
                             }
                         }
                     }

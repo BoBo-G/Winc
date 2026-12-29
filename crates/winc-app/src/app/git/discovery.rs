@@ -43,6 +43,14 @@ impl App {
                 .clear();
             self.git.kept.clear();
         }
+        // 远端目录要等后台扫描。已知工作树可以直接切换到目标仓库，避免短暂清空
+        // 当前仓库而关闭提交视图。后台仍会核对它是否存在。
+        if same_repository
+            && self.git_enabled()
+            && let Some(root) = self.editor.root().filter(|p| winc_backend::is_remote(p))
+        {
+            self.git_adopt_repositories([root.to_path_buf()]);
+        }
         self.git_discover();
         let root = self.git.repositories.first().cloned();
         self.git_set_root(root);

@@ -28,6 +28,7 @@ const NAMELESS: &[&str] = &[
     "ignore",
     "ini",
     "json",
+    "jsonc",
     "kdl",
     "latex",
     "log",

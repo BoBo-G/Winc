@@ -590,15 +590,6 @@ fn command_modifiers() -> winit::keyboard::ModifiersState {
     }
 }
 
-/// 测试中的界面文字中回收站的叫法（中文）：macOS 上叫「废纸篓」，其他系统叫「回收站」。
-fn trash_name() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "废纸篓"
-    } else {
-        "回收站"
-    }
-}
-
 /// 在 `at` 处双击：第二次按下紧接着第一次，与两次之间过了多久无关。
 ///
 /// 第一次单击可能在当前线程上运行 `git` 等外部程序（测试中后台任务就地执行），负载高时耗时

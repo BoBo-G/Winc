@@ -44,6 +44,16 @@ fn atomic_writes_use_a_fresh_private_temporary_file() {
 }
 
 #[test]
+fn json_mode_follows_the_directory_across_refresh_and_rename() {
+    let mut doc = Document::from_text(DocumentId(1), "{}");
+    doc.set_file_path("repo/.vscode/settings.json".into());
+    assert_eq!(doc.highlighter.language().id, "jsonc");
+    assert!(!doc.update_language(None));
+    doc.set_file_path("repo/settings.json".into());
+    assert_eq!(doc.highlighter.language().id, "json");
+}
+
+#[test]
 fn indentation_and_line_endings_chosen_in_the_status_bar() {
     let mut doc = Document::from_text(DocumentId(1), "fn a() {\n    b();\n}\n");
     doc.detected_indent = indent::detect(&doc.text);

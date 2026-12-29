@@ -36,6 +36,8 @@ const DROP_EDGE: f32 = 96.0;
 pub(crate) enum AuxTab {
     /// 大纲。
     Outline,
+    /// 已打开的编辑器。
+    OpenEditors,
     /// 调试面板。
     Debug,
     /// 问题面板。
@@ -67,6 +69,9 @@ impl App {
     pub(crate) fn aux_tab_right(&self, tab: AuxTab) -> bool {
         match tab {
             AuxTab::Outline => self.config.outline_position == Some(OutlinePosition::Right),
+            AuxTab::OpenEditors => {
+                self.config.open_editors_position == Some(OutlinePosition::Right)
+            }
             AuxTab::Debug => (self.debug.panel.right).unwrap_or_else(|| self.terminal_right()),
             AuxTab::Problems => (self.lsp.panel.right).unwrap_or_else(|| self.terminal_right()),
             AuxTab::Result(tab) => self.result_tab_right(tab),
@@ -83,15 +88,17 @@ impl App {
         }
     }
 
-    /// 面板 `dock` 中的辅助标签，按标签栏上的顺序：大纲、调试面板、问题面板，其后是结果标签和停靠页面。
+    /// 面板 `dock` 中的辅助标签，按标签栏上的顺序：已打开的编辑器、大纲、调试面板、问题面板，其后是结果标签和停靠页面。
     pub(crate) fn aux_tabs_in(&self, dock: Dock) -> Vec<AuxTab> {
+        let open_editors = self.open_editors_docked().then_some(AuxTab::OpenEditors);
         let outline = self.outline_docked().then_some(AuxTab::Outline);
         let results = self.result_tabs().into_iter().map(AuxTab::Result);
         let debug = self.debug_tab_open().then_some(AuxTab::Debug);
         let problems = self.problems_tab_open().then_some(AuxTab::Problems);
         let pages = self.dock_page_tabs().map(AuxTab::Page);
-        (outline
+        (open_editors
             .into_iter()
+            .chain(outline)
             .chain(debug)
             .chain(problems)
             .chain(results)
@@ -114,11 +121,23 @@ impl App {
                 .dock_visible(self.aux_tab_dock(AuxTab::Outline))
     }
 
+    /// 「已打开的编辑器」的标签正在显示。
+    pub(crate) fn open_editors_tab_shown(&self) -> bool {
+        self.panels.open_editors.in_panel
+            && self.open_editors_docked()
+            && self
+                .terminal
+                .dock_visible(self.aux_tab_dock(AuxTab::OpenEditors))
+    }
+
     /// 面板 `dock` 正在显示的辅助标签；显示的是终端时为 `None`。
     pub(crate) fn shown_aux_tab_in(&self, dock: Dock) -> Option<AuxTab> {
         let outline = AuxTab::Outline;
+        let open_editors = AuxTab::OpenEditors;
         let result = AuxTab::Result(self.search_dialog.pinned);
-        if self.outline_tab_shown() && self.aux_tab_dock(outline) == dock {
+        if self.open_editors_tab_shown() && self.aux_tab_dock(open_editors) == dock {
+            Some(open_editors)
+        } else if self.outline_tab_shown() && self.aux_tab_dock(outline) == dock {
             Some(outline)
         } else if self.docked_search_shown() && self.aux_tab_dock(result) == dock {
             Some(result)
@@ -184,10 +203,27 @@ impl App {
         self.request_redraw();
     }
 
+    /// 在辅助栏中显示「已打开的编辑器」标签。
+    pub(in crate::app) fn show_open_editors_tab(&mut self) {
+        if !self.open_editors_docked() {
+            return;
+        }
+        let dock = self.aux_tab_dock(AuxTab::OpenEditors);
+        self.clear_aux_panel(dock);
+        self.panels.open_editors.in_panel = true;
+        self.reveal_aux_panel(dock);
+        if self.focus == Focus::Terminal {
+            self.set_focus(Focus::Editor);
+        }
+        self.relayout();
+        self.request_redraw();
+    }
+
     /// 显示辅助标签 `tab`。
     pub(in crate::app) fn show_aux_tab(&mut self, tab: AuxTab) {
         match tab {
             AuxTab::Outline => self.show_outline_tab(),
+            AuxTab::OpenEditors => self.show_open_editors_tab(),
             AuxTab::Debug => self.show_debug_tab(),
             AuxTab::Problems => self.show_problems_tab(),
             AuxTab::Result(result) => {
@@ -225,10 +261,13 @@ impl App {
         self.request_redraw();
     }
 
-    /// 面板 `dock` 中的大纲、调试面板、问题面板和停靠页面换下来，让给结果标签。
+    /// 面板 `dock` 中的大纲、已打开的编辑器、调试面板、问题面板和停靠页面换下来，让给结果标签。
     pub(in crate::app) fn yield_aux_panel(&mut self, dock: Dock) {
         if self.aux_tab_dock(AuxTab::Outline) == dock {
             self.panels.outline.in_panel = false;
+        }
+        if self.aux_tab_dock(AuxTab::OpenEditors) == dock {
+            self.panels.open_editors.in_panel = false;
         }
         if self.aux_tab_dock(AuxTab::Debug) == dock {
             self.debug.panel.in_panel = false;
@@ -271,6 +310,10 @@ impl App {
                         self.panels.outline.in_panel &= !kept;
                         kept |= self.panels.outline.in_panel;
                     }
+                    AuxTab::OpenEditors => {
+                        self.panels.open_editors.in_panel &= !kept;
+                        kept |= self.panels.open_editors.in_panel;
+                    }
                     AuxTab::Debug => {
                         self.debug.panel.in_panel &= !kept;
                         kept |= self.debug.panel.in_panel;
@@ -307,6 +350,7 @@ impl App {
     pub(in crate::app) fn close_aux_tab(&mut self, tab: AuxTab) {
         match tab {
             AuxTab::Outline => self.set_outline_position(OutlinePosition::Sidebar),
+            AuxTab::OpenEditors => self.set_open_editors_position(OutlinePosition::Sidebar),
             AuxTab::Debug => self.close_debug_tab(),
             AuxTab::Problems => self.close_problems_tab(),
             AuxTab::Result(tab) => self.close_result_tab(tab),
@@ -330,16 +374,48 @@ impl App {
     /// 把大纲放到 `position`：文件树下方，或下方、右侧的辅助栏（成为辅助标签），写回配置。移进
     /// 辅助栏时显示它的标签。
     pub(in crate::app) fn set_outline_position(&mut self, position: OutlinePosition) {
-        let old = self
-            .outline_docked()
-            .then(|| self.aux_tab_dock(AuxTab::Outline));
-        let was_shown = self.outline_tab_shown();
-        self.config.outline_position = Some(position);
-        self.panels.outline.motion = None;
+        self.set_sidebar_aux_position(AuxTab::Outline, position);
+    }
+
+    /// 把「已打开」放到 `position`：文件树下方，或下方、右侧的辅助栏（成为辅助标签），
+    /// 写回配置。移进辅助栏时自动启用并显示它的标签。
+    pub(in crate::app) fn set_open_editors_position(&mut self, position: OutlinePosition) {
+        self.set_sidebar_aux_position(AuxTab::OpenEditors, position);
+    }
+
+    /// 统一处理大纲与「已打开」在侧栏和辅助栏之间的位置切换，并在离开旧面板时妥善切到剩余标签或收起空面板。
+    fn set_sidebar_aux_position(&mut self, tab: AuxTab, position: OutlinePosition) {
+        let (old, was_shown) = match tab {
+            AuxTab::Outline => (
+                self.outline_docked().then(|| self.aux_tab_dock(tab)),
+                self.outline_tab_shown(),
+            ),
+            AuxTab::OpenEditors => (
+                self.open_editors_docked().then(|| self.aux_tab_dock(tab)),
+                self.open_editors_tab_shown(),
+            ),
+            _ => return,
+        };
+        match tab {
+            AuxTab::Outline => {
+                self.config.outline_position = Some(position);
+                self.panels.outline.motion = None;
+                self.panels.outline.in_panel = false;
+            }
+            AuxTab::OpenEditors => {
+                self.config.open_editors_position = Some(position);
+                self.panels.open_editors.motion = None;
+                if position != OutlinePosition::Sidebar && !self.open_editors_enabled() {
+                    self.config.open_editors = Some(true);
+                    self.panels.open_editors.visible = true;
+                }
+                self.panels.open_editors.in_panel = false;
+            }
+            _ => {}
+        }
         self.save_config();
-        self.panels.outline.in_panel = false;
         if position == OutlinePosition::Sidebar {
-            if self.focus == Focus::Outline {
+            if tab == AuxTab::Outline && self.focus == Focus::Outline {
                 self.set_focus(Focus::Editor);
             }
             if let Some(old) = old.filter(|_| was_shown) {
@@ -347,9 +423,13 @@ impl App {
             }
         } else {
             if let Some(old) = old {
-                self.leave_dock(old);
+                if was_shown {
+                    self.after_aux_tab_closed(old);
+                } else {
+                    self.leave_dock(old);
+                }
             }
-            self.show_outline_tab();
+            self.show_aux_tab(tab);
         }
         self.relayout();
         self.request_redraw();
@@ -371,6 +451,16 @@ impl App {
                     OutlinePosition::Bottom
                 };
                 self.config.outline_position = Some(position);
+                self.save_config();
+            }
+            AuxTab::OpenEditors => {
+                let position = if right {
+                    OutlinePosition::Right
+                } else {
+                    OutlinePosition::Bottom
+                };
+                self.config.open_editors_position = Some(position);
+                self.panels.open_editors.motion = None;
                 self.save_config();
             }
             AuxTab::Debug => self.debug.panel.right = Some(right),
@@ -429,11 +519,12 @@ impl App {
     pub(crate) fn aux_drop_at(&self, tab: AuxTab, x: f32, y: f32) -> Option<(AuxDrop, Rect)> {
         let here = match tab {
             AuxTab::Outline if !self.outline_docked() => None,
+            AuxTab::OpenEditors if !self.open_editors_docked() => None,
             _ => Some(self.aux_tab_right(tab)),
         };
         let sidebar = self.layout.sidebar;
         if sidebar.contains(x, y) {
-            return (tab == AuxTab::Outline && here.is_some())
+            return (matches!(tab, AuxTab::Outline | AuxTab::OpenEditors) && here.is_some())
                 .then_some((AuxDrop::Sidebar, sidebar));
         }
         let editor = self.layout.editor;
@@ -472,6 +563,17 @@ impl App {
                     OutlinePosition::Bottom
                 };
                 self.set_outline_position(position);
+            }
+            (AuxTab::OpenEditors, AuxDrop::Sidebar) => {
+                self.set_open_editors_position(OutlinePosition::Sidebar);
+            }
+            (AuxTab::OpenEditors, AuxDrop::Panel(right)) if !self.open_editors_docked() => {
+                let position = if right {
+                    OutlinePosition::Right
+                } else {
+                    OutlinePosition::Bottom
+                };
+                self.set_open_editors_position(position);
             }
             (_, AuxDrop::Panel(right)) => self.move_aux_tab(tab, right),
             (_, AuxDrop::Sidebar) => {}

@@ -77,6 +77,18 @@ pub(super) struct PluginState {
 }
 
 impl List {
+    /// 触发字符处没有候选时，服务器仍可能在标识符开始后给出候选（如 Vue 的 `v-i`）。
+    /// 继续输入和迟到的应答共用此判断，普通补全的完整空应答可直接复用。
+    pub(super) fn refresh_after_input(&self, current: Cursor) -> Option<CompletionTrigger> {
+        if current.revision == self.cursor.revision {
+            return None;
+        }
+        if self.retry_after_trigger && current.head > current.start {
+            return Some(CompletionTrigger::Invoked);
+        }
+        self.incomplete.then_some(CompletionTrigger::Incomplete)
+    }
+
     pub(super) fn empty(cursor: Cursor, text: Rope, serial: u64, trigger_character: bool) -> Self {
         Self {
             cursor,
@@ -84,6 +96,7 @@ impl List {
             encoding: PositionEncoding::Utf16,
             incomplete: false,
             has_lsp: false,
+            retry_after_trigger: false,
             items: Vec::new(),
             sources: Vec::new(),
             filters: Vec::new(),
@@ -442,14 +455,15 @@ impl App {
         current: Cursor,
         selected: Option<(String, Option<u32>)>,
     ) {
-        let refresh = current.revision != list.cursor.revision && list.incomplete;
+        let refresh = list.refresh_after_input(current);
         self.lsp.completion.list = Some(list);
         self.merge_plugin_items();
         self.show_completion_rows(current);
         self.restore_completion_row(selected);
-        if refresh && self.lsp.completion.due.is_none() {
-            self.lsp.completion.due =
-                Some((Instant::now() + DEBOUNCE, CompletionTrigger::Incomplete));
+        if self.lsp.completion.due.is_none()
+            && let Some(trigger) = refresh
+        {
+            self.lsp.completion.due = Some((Instant::now() + DEBOUNCE, trigger));
         }
     }
 

@@ -67,12 +67,24 @@ impl App {
             .iter()
             .map(|entry| match entry {
                 MenuEntry::Item(command, enabled) | MenuEntry::Alternate(command, enabled) => {
+                    let mut label = self.menu_label(*command);
+                    // 重置子菜单的三项均带副标题，AppKit 可能忽略最小宽度并裁掉操作说明。
+                    if matches!(
+                        command,
+                        MenuCommand::LogResetSoft
+                            | MenuCommand::LogResetMixed
+                            | MenuCommand::LogResetHard
+                    ) && let Some(detail) = label.subtitle.take()
+                    {
+                        label.title.push_str(" — ");
+                        label.title.push_str(&detail);
+                    }
                     Some(Prepared {
                         tag: {
                             *numbered += 1;
                             *numbered
                         },
-                        label: self.menu_label(*command),
+                        label,
                         key: command
                             .shortcut(context)
                             .and_then(key_equivalent)

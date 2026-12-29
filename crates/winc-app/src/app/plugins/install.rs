@@ -1299,109 +1299,86 @@ impl App {
         }
     }
 
+    /// 记录安装来源和权限。后台安装与手动安装共用来源检查，只有自动安装的语言工具可自动获得新增权限。
+    pub(super) fn record_plugin_install(&mut self, installed: PluginOperation, automatic: bool) {
+        let PluginOperation::Installed {
+            folder,
+            id,
+            version,
+            permissions,
+            mut source,
+            tree,
+            replaced_locally,
+        } = installed
+        else {
+            return;
+        };
+        // 写入目录期间收到的撤销也适用于刚安装的提交。
+        if let Some(source) = &mut source
+            && let Some(record) = &mut source.registry
+            && let Some(index) = self.latest_registry()
+        {
+            record.status = index.installed_status(&id, &source.commit);
+        }
+        self.forget_plugin_update(&id);
+        let moved = match (self.state.plugin_source(&id), source.as_ref()) {
+            (Some(a), Some(b)) => !a.same_origin(b),
+            (None, None) => false,
+            _ => true,
+        };
+        // 开发插件按目录另存批准，覆盖安装版时机密设置也归开发插件所有。
+        if moved && !self.development_plugin_has(&id) {
+            self.forget_all_plugin_secrets(&id);
+        }
+        let official = !replaced_locally
+            && official::is_official(&id)
+            && source.as_ref().is_some_and(official::is_ours);
+        if automatic {
+            self.language_plugin_ready(&id);
+        } else if moved && official && self.config.plugins_active.remove(&id).is_some() {
+            self.save_config();
+            self.refresh_plugins();
+        }
+        let tools_only = official
+            && official::activation(&self.config.plugins_active, &self.state, &id)
+                == official::Activation::Tools;
+        let installed = id.clone();
+        self.update_state(move |state| {
+            if moved || replaced_locally {
+                state.forget_plugin_approval(&installed);
+            }
+            let carried = !(automatic && tools_only)
+                && state
+                    .carry_plugin_approval(&installed, &version, &permissions)
+                    .is_some();
+            if tools_only && !carried {
+                state.approve_plugin_tools(&installed, &version, &permissions);
+            }
+            match source {
+                Some(source) => {
+                    state.record_plugin_source(&installed, source);
+                    if let Some(tree) = &tree {
+                        state.set_plugin_source_tree(&installed, tree);
+                    }
+                }
+                None => state.forget_plugin_source(&installed),
+            }
+        });
+        self.link
+            .shared
+            .request(crate::winc::Request::PluginGrantsChanged(self.link.key));
+        self.prompt_installed_permissions(folder, &id, automatic);
+        if !automatic {
+            self.refresh_community_view();
+            self.request_redraw();
+            self.plugin_update_installed(Some(&id));
+        }
+    }
+
     pub(crate) fn plugin_operation(&mut self, result: Result<PluginOperation, String>) {
         match result {
-            Ok(PluginOperation::Installed {
-                folder,
-                id,
-                version,
-                permissions,
-                mut source,
-                tree,
-                replaced_locally,
-            }) => {
-                // 写入目录期间收到的撤销也适用于刚安装的提交。
-                if let Some(source) = &mut source
-                    && let Some(record) = &mut source.registry
-                    && let Some(index) = self.latest_registry()
-                {
-                    record.status = index.installed_status(&id, &source.commit);
-                }
-                self.forget_plugin_update(&id);
-                let installed = id.clone();
-                // 来源改变后须重新批准，机密设置只留给同一来源的插件。开发插件的批准另行记录，
-                // 机密设置在开发插件覆盖时归它所有。
-                let moved = match (self.state.plugin_source(&id), source.as_ref()) {
-                    (Some(a), Some(b)) => !a.same_origin(b),
-                    (None, None) => false,
-                    _ => true,
-                };
-                if moved && !self.development_plugin_has(&id) {
-                    self.forget_all_plugin_secrets(&id);
-                }
-                let official_tools = !replaced_locally
-                    && official::is_official(&id)
-                    && source.as_ref().is_some_and(official::is_ours);
-                if moved && official_tools && self.config.plugins_active.remove(&id).is_some() {
-                    self.save_config();
-                    self.refresh_plugins();
-                }
-                let active_full = self.config.plugins_active.get(&id) == Some(&true);
-                let carry_id = id.clone();
-                let carry_version = version.clone();
-                let carry_permissions = permissions.clone();
-                self.update_state(move |state| {
-                    if moved && official_tools {
-                        // 从官方市场安装的官方语言插件立即可提供工具，首次完整开启时仍须确认。
-                        state.approve_plugin(&carry_id, &carry_version, &carry_permissions);
-                    } else if moved || replaced_locally {
-                        state.forget_plugin_approval(&carry_id);
-                    } else if state
-                        .carry_plugin_approval(&carry_id, &carry_version, &carry_permissions)
-                        .is_none()
-                        && official_tools
-                        && !active_full
-                    {
-                        state.approve_plugin(&carry_id, &carry_version, &carry_permissions);
-                    }
-                    match source {
-                        Some(source) => {
-                            state.record_plugin_source(&carry_id, source);
-                            if let Some(tree) = &tree {
-                                state.set_plugin_source_tree(&carry_id, tree);
-                            }
-                        }
-                        None => state.forget_plugin_source(&carry_id),
-                    }
-                });
-                self.link
-                    .shared
-                    .request(crate::winc::Request::PluginGrantsChanged(self.link.key));
-                if !moved
-                    && !replaced_locally
-                    && self.config.plugins_active.get(&id).copied() != Some(false)
-                    && let Some(pending) = self
-                        .state
-                        .plugin_pending(&id, &version, &permissions)
-                        .filter(|pending| !pending.is_empty())
-                        .map(<[Permission]>::to_vec)
-                {
-                    let name = self
-                        .plugin_in(&folder)
-                        .map(|plugin| plugin.name().to_owned())
-                        .unwrap_or_else(|| id.clone());
-                    let approval = PluginApproval {
-                        id: id.clone(),
-                        folder: folder.clone(),
-                        development: false,
-                        version,
-                        permissions,
-                        change: None,
-                    };
-                    if self.approval_at(&folder).as_ref() == Some(&approval) {
-                        self.notify_plugin_permissions(&name, approval, pending);
-                    } else if let Some(plugins) = self.plugins.as_mut()
-                        && !plugins
-                            .deferred_permission_prompts
-                            .iter()
-                            .any(|(f, _)| f == &folder)
-                    {
-                        plugins.deferred_permission_prompts.push((folder, id));
-                    }
-                }
-                self.refresh_community_view();
-                self.request_redraw();
-                self.plugin_update_installed(Some(&installed));
+            Ok(installed @ PluginOperation::Installed { .. }) => {
+                self.record_plugin_install(installed, false)
             }
             Ok(PluginOperation::Removed {
                 id,

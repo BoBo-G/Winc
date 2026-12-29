@@ -26,6 +26,8 @@ pub struct AuxSession {
 pub enum AuxKind {
     /// 大纲。
     Outline,
+    /// 已打开的编辑器。
+    OpenEditors,
     /// 「搜索」标签，列出查找结果。
     Search,
     /// 书签。
@@ -33,11 +35,17 @@ pub enum AuxKind {
 }
 
 impl AuxKind {
-    const ALL: [AuxKind; 3] = [AuxKind::Outline, AuxKind::Search, AuxKind::Bookmarks];
+    const ALL: [AuxKind; 4] = [
+        AuxKind::Outline,
+        AuxKind::OpenEditors,
+        AuxKind::Search,
+        AuxKind::Bookmarks,
+    ];
 
     fn key(self) -> &'static str {
         match self {
             AuxKind::Outline => "outline",
+            AuxKind::OpenEditors => "openEditors",
             AuxKind::Search => "search",
             AuxKind::Bookmarks => "bookmarks",
         }
@@ -66,6 +74,8 @@ pub struct AuxSearch {
     pub query: String,
     /// 文件筛选的文字。
     pub mask: String,
+    /// 在多根项目中从文件树查找时所选的根。
+    pub mask_root: Option<PathBuf>,
     /// 不搜索的文件的文字。
     pub exclude: String,
     /// 是否也搜索被忽略的文件。
@@ -118,6 +128,7 @@ pub(super) fn aux_json(aux: &AuxSession) -> Json {
             ("word", Json::Bool(s.whole_word)),
             ("regex", Json::Bool(s.regex)),
         ];
+        search.extend(s.mask_root.as_ref().map(|root| ("maskRoot", path(root))));
         search.extend(s.dir.as_ref().map(|dir| ("dir", path(dir))));
         fields.push(("search", Json::object(search)));
     }
@@ -156,6 +167,7 @@ pub(super) fn read_aux(s: &BTreeMap<String, Json>) -> Option<AuxSession> {
         AuxSearch {
             query: text("query"),
             mask: text("mask"),
+            mask_root: s.get("maskRoot").and_then(Json::as_str).map(PathBuf::from),
             exclude: text("exclude"),
             include_ignored: flag(s, "ignored"),
             mask_on: flag(s, "maskOn"),
@@ -176,7 +188,7 @@ pub(super) fn read_aux(s: &BTreeMap<String, Json>) -> Option<AuxSession> {
             Some((AuxKind::from_key(kind)?, flag(t, "right")))
         })
         .filter(|&(kind, _)| match kind {
-            AuxKind::Outline => false,
+            AuxKind::Outline | AuxKind::OpenEditors => false,
             AuxKind::Search => search.is_some(),
             AuxKind::Bookmarks => true,
         })

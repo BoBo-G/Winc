@@ -41,6 +41,12 @@ impl ReplaceTally {
     }
 }
 
+impl GlobalSearch {
+    fn replacement_pending(&self) -> bool {
+        self.replacing.is_some() || !self.row_replacing.is_empty()
+    }
+}
+
 impl App {
     /// 弹出确认框，用户确认后执行全部替换。
     ///
@@ -50,7 +56,7 @@ impl App {
     pub(in crate::app) fn ask_replace_all(&mut self) {
         let g = &self.panels.global;
 
-        if g.replacing.is_some() || !g.row_replacing.is_empty() {
+        if g.replacement_pending() {
             self.flash(t!("workspace-replace-all-busy"));
         } else if g.due.is_some() || g.engine.is_running() {
             self.flash(t!("workspace-replace-all-searching"));
@@ -77,11 +83,13 @@ impl App {
     /// 主文本写明文件数、匹配数和替换文字，说明文本提示操作无法撤销。
     /// 「替换」为默认按钮（`↩`），「取消」对应 `Esc`。
     fn confirm_replace_all(&mut self) {
-        let total = self.panels.global.engine.total();
+        let g = &self.panels.global;
+        let version = g.engine.version();
+        let replacement = g.replace.text().to_owned();
         if self.window.handle.is_some() {
             use crate::app::AlertButton;
-            let files = self.panels.global.engine.results.len();
-            let replacement = self.panels.global.replace.text();
+            let total = g.engine.total();
+            let files = g.engine.results.len();
             let message = if replacement.is_empty() {
                 t!(
                     "workspace-replace-all-confirm-delete",
@@ -94,7 +102,7 @@ impl App {
                     "workspace-replace-all-confirm",
                     files = files,
                     total = total,
-                    replacement = replacement
+                    replacement = replacement.as_str()
                 )
             };
             let buttons = vec![
@@ -103,37 +111,40 @@ impl App {
             ];
             let warning = t!("workspace-replace-all-warning");
             self.show_alert(&message, warning, buttons, None, move |index, _| {
-                (index == 0).then_some(UserEvent::ReplaceAllConfirmed(total))
+                (index == 0).then(|| UserEvent::ReplaceAllConfirmed(version, replacement.clone()))
             });
             return;
         }
 
         // 没有窗口（测试中）时直接替换。
-        self.replace_all_confirmed(total);
+        self.replace_all_confirmed(version, replacement);
     }
 
     /// 处理确认框上的全部替换确认。
     ///
-    /// 仅当结果与弹出确认框时相同（期间没有重新搜索、总处数不变）时替换；
-    /// 否则在状态栏说明原因，不替换用户未确认的结果。
-    pub(in crate::app) fn replace_all_confirmed(&mut self, total: usize) {
+    /// 重新搜索或移除匹配都会改变版本号，即使新旧结果数量相同也要重新确认。
+    pub(in crate::app) fn replace_all_confirmed(&mut self, version: u64, replacement: String) {
         let g = &self.panels.global;
-        if g.replacing.is_some() || !g.row_replacing.is_empty() {
+        if g.replacement_pending() {
             self.flash(t!("workspace-replace-all-busy"));
             return;
         }
-        if g.due.is_some() || g.engine.is_running() || g.engine.total() != total {
+        if g.engine.version() != version
+            || g.engine.is_running()
+            || g.replace.text() != replacement
+            || self.global_stale()
+        {
             self.flash(t!("workspace-replace-all-changed"));
             return;
         }
-        self.replace_all_global();
+        self.replace_all_global(replacement);
     }
 
     /// 替换结果列表中剩余的全部匹配，在状态栏提示结果，之后重新搜索。
     ///
     /// 已打开的文件在文档中替换，在界面线程完成；没有打开的文件需要逐个读取、写回磁盘，文件数可达
     /// 数千个，在后台完成，结束后由 [`App::poll_replace_all`] 提示结果。
-    pub(in crate::app) fn replace_all_global(&mut self) {
+    fn replace_all_global(&mut self, replacement: String) {
         let Some(query) = self.panels.global.engine.query().cloned() else {
             return;
         };
@@ -143,7 +154,6 @@ impl App {
         let files_left = std::mem::take(&mut self.panels.global.engine.results);
         self.panels.global.engine.clear();
         self.panels.global.rebuild_rows();
-        let replacement = self.panels.global.replace.text().to_owned();
         self.panels.global.replace.remember();
 
         let mut tally = ReplaceTally::default();

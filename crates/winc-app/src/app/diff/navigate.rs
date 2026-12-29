@@ -61,7 +61,9 @@ impl App {
         let source = self.diff_source(&path, true)?;
         let source_id = self.editor.documents[source].id;
         self.editor.active = Some(source);
+        let previous = self.diff.navigation_tab.replace(id);
         let result = f(self);
+        self.diff.navigation_tab = previous;
         if self.editor.active().map(|d| d.id) == Some(source_id)
             && let Some(index) = self.editor.index_of(id)
         {
@@ -107,15 +109,6 @@ impl App {
     /// 差异的光标在右侧文件中时，返回该文件的文档（不为此打开文件）。
     pub(in crate::app) fn diff_navigation_doc(&self) -> Option<&Document> {
         self.diff_editing_doc(self.active_diff_view()?)
-    }
-
-    /// 导航的结果到达时核对的当前位置：（文档，光标）。差异的光标在右侧文件中时取该文件的文档，
-    /// 与从差异中发起时记下的一致（见 [`App::in_diff_navigation`]）。
-    pub(in crate::app) fn navigation_here(&self) -> Option<(DocumentId, usize)> {
-        let doc = self
-            .diff_navigation_doc()
-            .or_else(|| self.editor.active())?;
-        Some((doc.id, doc.selection.head))
     }
 
     /// 差异中光标在窗口中的位置：横坐标和所在显示行的顶边（逻辑像素），行的位置算法同差异的

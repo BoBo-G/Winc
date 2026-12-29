@@ -342,6 +342,12 @@ pub(in crate::app) fn provides(
         extensions.chain(entry.file_names.iter().cloned())
     });
     push(t!("settings-plugin-provides-file-icons"), unique(icons));
+    let folders =
+        (plugin.directory_icons.iter()).flat_map(|entry| entry.directory_names.iter().cloned());
+    push(
+        t!("settings-plugin-provides-directory-icons"),
+        unique(folders),
+    );
     let themes = assets.themes.iter().map(|theme| theme.name());
     push(t!("settings-plugin-provides-themes"), unique(themes));
     let localizations = assets.localizations.iter().map(|loc| loc.name.as_str());

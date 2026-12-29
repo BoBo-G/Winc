@@ -216,17 +216,7 @@ impl Layout {
             editor.h,
         );
 
-        let search = if search_rows.0 > 0.0 {
-            let w = SEARCH_WIDTH.min(editor.w - 48.0).max(0.0);
-            Rect::new(
-                editor.right() - SCROLLBAR_HIT - 8.0 - w,
-                editor.y + 8.0,
-                w,
-                search_rows.0 + search_rows.1,
-            )
-        } else {
-            Rect::default()
-        };
+        let search = Self::search_rect(editor, search_rows);
 
         Layout {
             window,
@@ -266,6 +256,21 @@ impl Layout {
             column: Rect::default(),
             git_panel: Rect::default(),
             git_divider: Rect::default(),
+        }
+    }
+
+    /// 按当前窗格的编辑区和该文档的查找、替换行高放置查找条。
+    pub fn search_rect(editor: Rect, search_rows: (f32, f32)) -> Rect {
+        if search_rows.0 > 0.0 {
+            let w = SEARCH_WIDTH.min(editor.w - 48.0).max(0.0);
+            Rect::new(
+                editor.right() - SCROLLBAR_HIT - 8.0 - w,
+                editor.y + 8.0,
+                w,
+                search_rows.0 + search_rows.1,
+            )
+        } else {
+            Rect::default()
         }
     }
 
@@ -385,8 +390,16 @@ pub fn editor_max_scroll(lines: usize, view_height: f32, line_height: f32) -> f6
 
 /// 返回编辑区内容的总高度（逻辑像素），供滚动条使用：最大滚动距离加一屏的高度。
 pub fn editor_content_height(lines: usize, view_height: f32, line_height: f32) -> f32 {
-    (editor_max_scroll(lines, view_height, line_height) * f64::from(line_height)) as f32
-        + view_height
+    scroll_content_height(
+        editor_max_scroll(lines, view_height, line_height),
+        view_height,
+        line_height,
+    )
+}
+
+/// 按纵向滚动上限（显示行）计算滚动条对应的内容高度（逻辑像素）。
+pub fn scroll_content_height(max_scroll: f64, view_height: f32, line_height: f32) -> f32 {
+    (max_scroll * f64::from(line_height)) as f32 + view_height
 }
 
 /// 返回竖直滚动条的滑块位置；内容不超过可视高度时没有滑块，返回 `None`。
@@ -605,6 +618,8 @@ pub enum Scrollbar {
     Commit,
     /// 文件视图底部大纲符号列表的竖直滚动条。
     Outline,
+    /// 「已打开的编辑器」列表的竖直滚动条。
+    OpenEditors,
     /// 提交视图中提交历史一组的竖直滚动条。
     CommitHistory,
     /// Git 面板中日志提交列表的竖直滚动条。

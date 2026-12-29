@@ -407,7 +407,13 @@ impl App {
         let Some(text) = self.block_source(element) else {
             return false;
         };
-        self.try_copy_text(text)
+        self.copy_markdown_block_text(text)
+    }
+
+    /// 把 Markdown 块原文写入剪贴板；包含表格时一并写入富文本 HTML 以便粘贴到 Office。
+    fn copy_markdown_block_text(&mut self, text: String) -> bool {
+        let html = winc_preview::markdown::to_html::markdown_source_table_html(&text);
+        self.set_clipboard_code(text, html, false)
     }
 
     /// `element` 当前的块类型，排版与当前文字不一致或不可转换时返回 `None`。
@@ -659,7 +665,7 @@ impl App {
         transaction.after = Selection::point(caret);
         transaction.extra_after = Vec::new();
         if let Some(text) = cut
-            && !self.try_copy_text(text)
+            && !self.copy_markdown_block_text(text)
         {
             return false;
         }

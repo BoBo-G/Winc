@@ -21,6 +21,7 @@ use super::worktree::RemoveCheck;
 use crate::app::NoticeKind;
 use crate::app::animation::{Clock, TREE_ANIMATION};
 use crate::app::input::context_menu::{MenuCommand, MenuEntry};
+use crate::app::lifecycle::notice::NoticeAction;
 use crate::app::{AlertButton, App, UserEvent};
 use crate::askpass::{Listener, Question};
 
@@ -192,6 +193,8 @@ impl StashOp {
 pub(super) enum Then {
     /// 没有了：说一声做完了。
     Nothing,
+    /// 推送结果提供 Git 输出入口，便于查看远端返回的评审链接等信息。
+    Pushed,
     /// 工作树变了：重新取工作树列表。
     Refresh,
     /// 克隆了仓库：重新取列表，打开它，`true` 是在新窗口打开。
@@ -1301,11 +1304,15 @@ impl App {
                     self.confirm_force_delete_branch(name, also_remote)
                 }
                 Ok((summary, then)) => {
-                    if summary.is_empty() {
-                        self.flash(t!("git-op-done", what = done.what));
+                    let message = if summary.is_empty() {
+                        t!("git-op-done", what = done.what)
                     } else {
-                        let what = done.what;
-                        self.flash(t!("git-op-done-summary", what = what, summary = summary));
+                        t!("git-op-done-summary", what = done.what, summary = summary)
+                    };
+                    if matches!(then, Then::Pushed) {
+                        self.notify_with(NoticeKind::Done, message, NoticeAction::GitOutput);
+                    } else {
+                        self.flash(message);
                     }
                     if let Then::RenamedBranch(old, new) = &then {
                         self.rename_favorite_branch(old, new);

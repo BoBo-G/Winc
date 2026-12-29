@@ -127,9 +127,15 @@ impl App {
             let (x, y) = self.pointer.mouse;
             match self.aux_drop_at(tab, x, y).filter(|_| moving) {
                 Some((drop, _)) => self.drop_aux_tab(tab, drop),
-                // 没有拖动：按在文件树下方大纲的标题行上是展开或收起。
+                // 没有拖动：按在文件树下方大纲或上方「已打开的编辑器」的标题行上是展开或收起。
                 None if !moving && tab == crate::app::AuxTab::Outline && !self.outline_docked() => {
                     self.toggle_outline_section();
+                }
+                None if !moving
+                    && tab == crate::app::AuxTab::OpenEditors
+                    && !self.open_editors_docked() =>
+                {
+                    self.press_open_editors(crate::app::OpenEditorTarget::Header);
                 }
                 None => {}
             }
@@ -161,6 +167,7 @@ impl App {
                 | Drag::TerminalGroupSplit { .. }
                 | Drag::TerminalListEdge { .. }
                 | Drag::OutlineDivider { .. }
+                | Drag::OpenEditorsDivider { .. }
                 | Drag::SectionDivider { .. }
                 | Drag::CommitDrawerDivider { .. }
         );
@@ -178,6 +185,15 @@ impl App {
         self.end_stale_text_drag();
         let (text_drag, dropped) = (self.pointer.drag, self.text_drop());
         self.end_pointer_drag();
+        if button == MouseButton::Left
+            && let Drag::AltClick { origin, pos, shift } = text_drag
+        {
+            if shift {
+                self.select_columns(origin, None);
+            } else {
+                self.toggle_cursor(pos);
+            }
+        }
         if let Drag::MoveText { at, .. } = text_drag {
             self.release_text_drag(at, dropped);
         }

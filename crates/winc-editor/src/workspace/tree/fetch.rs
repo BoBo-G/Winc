@@ -19,6 +19,8 @@ pub struct DirFetch {
     expanded: HashSet<PathBuf>,
     /// 是否继续读唯一的子目录：展开时它们合并显示为一行。
     chain: bool,
+    /// 视图层是否隐藏以 `.` 开头的隐藏文件与目录（用于紧凑目录预读判断）。
+    hide_hidden: bool,
     /// 递归展开时最多找的目录数和目录项数；`None` 为不递归。
     limits: Option<(usize, usize)>,
     /// 读目录的方式。
@@ -90,8 +92,8 @@ impl DirFetch {
                 let Ok(children) = children else {
                     continue;
                 };
-                let sole = sole_folder(&children).filter(|_| self.chain);
-                queue.extend(sole.map(|only| only.path.clone()));
+                let sole = sole_folder(&children, self.hide_hidden).filter(|_| self.chain);
+                queue.extend(sole.map(|only| children[only].path.clone()));
                 let open = |child: &&DirEntry| {
                     child.kind == EntryKind::Dir && self.expanded.contains(&child.path)
                 };
@@ -152,6 +154,7 @@ impl Workspace {
             dirs: vec![entry.path.clone()],
             expanded: self.expanded.clone(),
             chain: self.compact,
+            hide_hidden: self.hide_hidden,
             limits,
             listing: self.listing,
         })
@@ -176,6 +179,7 @@ impl Workspace {
             dirs,
             expanded: self.expanded.clone(),
             chain: false,
+            hide_hidden: false,
             limits: None,
             listing: self.listing,
         })

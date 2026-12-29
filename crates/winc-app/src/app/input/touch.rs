@@ -431,6 +431,10 @@ impl App {
     ///
     /// 用于窗口失焦、移动、缩放或被遮挡时；此后迟到的移动和抬手事件不产生操作。
     pub(in crate::app) fn cancel_touch(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(context) = &self.ime.context {
+            context.cancel_touches();
+        }
         let active = self.input.touch.active();
         if let Some(action) = self.input.touch.cancel_gesture() {
             self.apply_touch(action);

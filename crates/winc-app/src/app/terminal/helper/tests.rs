@@ -132,6 +132,38 @@ fn opens_ignore_local_tabs_and_warn_for_disconnected_ssh_tabs() {
 }
 
 #[test]
+fn open_url_ignores_local_or_invalid_requests_and_forwards_remote_loopback() {
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    app.terminal.tabs.push(TermTab::new(1, Size::default()));
+    let mut ssh = TermTab::new(2, Size::default());
+    let target = winc_backend::Target::new("terminal-open-url-offline").unwrap();
+    ssh.remote_target = Some(target.clone());
+    app.terminal.tabs.push(ssh);
+    let open = |tab, url: &str| FromHelper::Event {
+        tab,
+        event: Event::OpenUrl(url.to_owned()),
+    };
+    for (tab, url) in [
+        (1, "http://localhost:5000"),
+        (3, "http://localhost:5000"),
+        (2, "file:///etc/passwd"),
+        (2, "http://localhost:5000/\n"),
+    ] {
+        app.terminal_message(open(tab, url));
+        assert!(app.notices.is_empty(), "{tab}:{url}");
+    }
+    app.terminal_message(open(2, "http://localhost:5000"));
+    assert!(
+        app.notices
+            .text()
+            .is_some_and(|text| text.contains(target.as_str()) && text.contains("5000"))
+    );
+}
+
+#[test]
 fn a_folder_on_a_remote_host_opens_ssh_into_it() {
     let target = winc_backend::Target::new("me@devbox:22022").unwrap();
     let dir = winc_backend::virtual_path(&target, b"/srv/it's here");

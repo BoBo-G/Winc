@@ -152,7 +152,7 @@ impl App {
         );
         let mut out = String::new();
         let mut targets = Vec::new();
-        let single = query.replace('\r', "").replace('\n', "↵");
+        let single = crate::field::single_line(query);
         if single.is_empty() {
             let _ = writeln!(out, "# {summary}");
         } else {

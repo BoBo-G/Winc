@@ -6,7 +6,7 @@ use cpui_render::{Font, Frame, Rect};
 use winc_i18n::t;
 
 use super::*;
-use crate::app::{Focus, OutlineTarget, ResultRow, SyncState};
+use crate::app::{Focus, OutlineTarget, PickerPart, ResultRow, SearchHistorySource, SyncState};
 use winc_layout::{
     PANEL_CHEVRON, PANEL_LEFT, PANEL_TEXT, PanelButton, PanelParts, PanelTool, RowAction,
     SearchButton, SidebarView, row_actions,
@@ -203,20 +203,17 @@ fn draw_panel_header(app: &App, frame: &mut Frame<'_>, parts: &PanelParts) {
     let p = &*app.palette;
     let header = parts.header;
 
-    let has_results = !app.panels.global.engine.results.is_empty();
-
     for (rect, tool) in parts.tools {
-        // 没有结果时「清除」「全部折叠」置灰；显示方式随时可以切换，下次搜索沿用。对话框只搜
-        // 目录，没有打开目录时置灰。
-        let enabled = match tool {
-            PanelTool::Refresh | PanelTool::Layout => true,
-            PanelTool::OpenDialog => app.editor.workspace.is_some(),
-            PanelTool::Clear | PanelTool::OpenInEditor | PanelTool::CollapseAll => has_results,
-        };
+        if rect.w == 0.0 {
+            continue;
+        }
+        let enabled = app.panel_tool_enabled(tool);
+        let open = tool == PanelTool::More
+            && app.overlays.menu_button == Some(crate::app::MenuButton::SearchMore);
         let hovered = enabled && app.pointer.hover == Hover::Panel(PanelButton::Tool(tool));
-        draw_button(frame, p, rect, header, hovered, false);
+        draw_button(frame, p, rect, header, hovered, open);
 
-        let color = match (enabled, hovered) {
+        let color = match (enabled, hovered || open) {
             (false, _) => p.text_dim,
             (true, true) => p.text,
             (true, false) => p.text_muted,
@@ -224,6 +221,7 @@ fn draw_panel_header(app: &App, frame: &mut Frame<'_>, parts: &PanelParts) {
         let c = center(rect);
 
         match tool {
+            PanelTool::More => icons::more(frame, c, color, header),
             PanelTool::Refresh => icons::refresh(frame, c, color, header),
             PanelTool::Clear => icons::clear_results(frame, c, color, header),
             PanelTool::OpenInEditor => icons::open_file(frame, c, color, header),
@@ -287,7 +285,7 @@ fn draw_panel_inputs(
         parts.history,
         panel,
         hovered(PanelButton::History),
-        true,
+        SearchHistorySource::Panel,
     );
 
     // 过渡途中文字按过渡结束后的高度排版，只绘制在当前的框内。
@@ -504,6 +502,12 @@ fn draw_summary(app: &App, frame: &mut Frame<'_>, parts: &PanelParts) {
                 total = total,
                 more = more
             )
+        };
+        // 没有语义引用能力时按名字搜索，结果中也可能包含同名的其他符号。
+        let text = if g.saved_options.is_some() {
+            t!("workspace-search-text-matches", summary = text.as_str())
+        } else {
+            text
         };
         (text, p.text_muted)
     };
@@ -978,11 +982,18 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
             let rect = app.hits.status.iter().find(|(_, i)| *i == item)?.0;
             Some((rect, crate::view::status::update_tooltip(app)?))
         }
-        Hover::PickerPart(part @ crate::app::PickerPart::ConfigureShortcut(_)) => {
+        Hover::PickerPart(
+            part @ (PickerPart::ConfigureShortcut(_) | PickerPart::RemoveBookmarks(_)),
+        ) => {
             let rect = app.hits.picker_parts.iter().find(|(_, p)| *p == part)?.0;
-            Some((rect, t!("settings-keys-edit").to_owned()))
+            let tip = match part {
+                PickerPart::RemoveBookmarks(None) => t!("cmd-clear-bookmarks"),
+                PickerPart::RemoveBookmarks(Some(_)) => t!("menu-remove-bookmark"),
+                _ => t!("settings-keys-edit"),
+            };
+            Some((rect, tip.to_owned()))
         }
-        Hover::PickerPart(part @ crate::app::PickerPart::StarRow(row)) => {
+        Hover::PickerPart(part @ PickerPart::StarRow(row)) => {
             let rect = app.hits.picker_parts.iter().find(|(_, p)| *p == part)?.0;
             let branch = app.git.branches.get(app.picker_branch_at(row)?)?;
             let tip = if app.is_favorite_branch(branch) {
@@ -993,11 +1004,7 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
             Some((rect, tip.to_owned()))
         }
         // 分支选择器的拉取、推送、获取：写明会做什么（和谁差几个提交、推到哪里）；不能用时写原因。
-        Hover::PickerPart(
-            part @ (crate::app::PickerPart::Pull
-            | crate::app::PickerPart::Push
-            | crate::app::PickerPart::Fetch),
-        ) => {
+        Hover::PickerPart(part @ (PickerPart::Pull | PickerPart::Push | PickerPart::Fetch)) => {
             let rect = app.hits.picker_parts.iter().find(|(_, p)| *p == part)?.0;
             let command = app.picker_action_command(part);
             let label = app.menu_label(command);
@@ -1382,22 +1389,8 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
         Hover::Panel(PanelButton::Tool(tool)) => {
             let parts = app.panel_parts();
             let rect = parts.tools.iter().find(|(_, t)| *t == tool)?.0;
-            let label = match tool {
-                PanelTool::Refresh => t!("workspace-search-tool-refresh"),
-                PanelTool::Clear => t!("workspace-search-tool-clear"),
-                PanelTool::OpenInEditor => t!("workspace-search-tool-open-in-editor"),
-                PanelTool::OpenDialog => {
-                    let name = t!("workspace-search-tool-open-dialog");
-                    return Some((rect, with_key(name, Some(Action::OpenSearchDialog))));
-                }
-                PanelTool::Layout if app.search_tree() => t!("workspace-tip-show-as-list"),
-                PanelTool::Layout => t!("workspace-tip-show-as-tree"),
-                PanelTool::CollapseAll if app.panels.global.all_collapsed() => {
-                    t!("workspace-search-tool-expand-all")
-                }
-                PanelTool::CollapseAll => t!("workspace-search-tool-collapse-all"),
-            };
-            Some((rect, label.to_owned()))
+            let action = (tool == PanelTool::OpenDialog).then_some(Action::OpenSearchDialog);
+            Some((rect, with_key(app.panel_tool_label(tool), action)))
         }
         Hover::Panel(
             button @ (PanelButton::Expand

@@ -20,7 +20,7 @@ pub struct StatusState {
     pub(in crate::app) until: Option<Instant>,
     /// 状态栏右侧各项的过渡状态。
     pub(crate) motion: StatusMotion,
-    /// Markdown 文档的字数。
+    /// 纯文本和 Markdown 文档的字数。
     pub(crate) words: words::Words,
     /// 各目录在项目配置中指定的窗口标识色（`0xRRGGBB`）。
     pub(crate) colors: HashMap<PathBuf, u32>,

@@ -59,7 +59,9 @@ pub(crate) struct EditorCaches {
 
 /// 编辑区顶部的输入条：查找条与跳转条。
 pub(crate) struct InputBars {
-    /// 当前查找的内容、各文档里已找到的匹配和替换状态。
+    /// 按文档保存的非活动查找条。
+    pub(in crate::app) sessions: editor::find::FindSessions,
+    /// 当前文档的查找条件、匹配和替换状态。
     pub search: Search,
     /// 查找条的界面状态。
     pub find: editor::find::FindBar,

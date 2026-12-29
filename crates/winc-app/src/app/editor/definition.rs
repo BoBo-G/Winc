@@ -1,7 +1,7 @@
 //! 转到定义（`F12`、`⌘` 单击、右键菜单）和查找引用（`⇧F12`）。
 //!
 //! 文本查找作为语言服务器的回退：定义按常见的声明写法在文本中查找（见 `winc_editor::definition`），
-//! 先查当前文件，没有再在后台搜索整个项目；查找引用是全字匹配、区分大小写的全局搜索。
+//! 先查当前文件，没有再在后台搜索整个项目；仅在没有引用查询能力时按名字做全字匹配。
 //! 光标原本就在定义上时，转到定义改为列出该名字的用法：局部变量只在当前文件中找，
 //! 其余在项目中全字搜索后，再在后台按词法分析剔除注释、字符串、
 //! 无关语言和其他同名定义中的命中（见 `winc_editor::usages`）。
@@ -21,6 +21,15 @@ use winc_syntax::{Language, Token};
 use super::*;
 use crate::app::lsp::LspSource;
 use winc_layout::SidebarView;
+
+/// 后台查找的位置。源文档或显示该文档的标签发生变化时，旧结果不再适用。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) struct NavigationPoint {
+    tab: DocumentId,
+    pub document: DocumentId,
+    revision: u64,
+    selection: winc_core::Selection,
+}
 
 /// 协议位置及其来源，打开目标文档后按约定的编码换算为字符偏移。
 #[derive(Debug, Clone)]
@@ -194,14 +203,26 @@ pub struct DefinitionSearch {
     hint_due: Option<Instant>,
     /// 是否提示过正在依赖目录中查找：找完时收起这条提示。
     hinted: bool,
-    /// 发起查找时的文档和光标位置（由 `start_place_search` 填入）。
+    /// 发起查找时的文档、版本和选区（由 `start_place_search` 填入）。
     ///
     /// 搜索结束时用户已经换了标签或挪了光标，就不再弹浮窗、提示或跳转：
     /// 把结果放到其他位置只会打断用户。
-    origin: Option<(DocumentId, usize)>,
+    origin: Option<NavigationPoint>,
 }
 
 impl App {
+    /// 差异中取实际编辑的源文档，与临时切入源文档发起查询时的位置一致。
+    pub(in crate::app) fn navigation_here(&self) -> Option<NavigationPoint> {
+        let active = self.editor.active()?;
+        let doc = self.diff_navigation_doc().unwrap_or(active);
+        Some(NavigationPoint {
+            tab: self.diff.navigation_tab.unwrap_or(active.id),
+            document: doc.id,
+            revision: doc.revision,
+            selection: doc.selection,
+        })
+    }
+
     /// 返回预览文字内的着色范围，按原文中的起点换算。
     pub(crate) fn place_highlight(&self, place: &Place) -> Vec<Token> {
         let mut tokens = Vec::new();
@@ -219,8 +240,7 @@ impl App {
                     row.indent
                 }
                 None => {
-                    let name = winc_editor::display_name(&place.path);
-                    let language = self.editor.detect_language(&name);
+                    let language = self.editor.detect_language(&place.path);
                     return winc_syntax::highlight_block(language, &place.preview)
                         .into_iter()
                         .next()
@@ -294,7 +314,7 @@ impl App {
         if self.navigate_in_diff(false) {
             return;
         }
-        if !self.lsp_navigate(false) {
+        if !self.lsp_definition(false) {
             self.text_definition();
         }
     }
@@ -303,7 +323,7 @@ impl App {
     ///
     /// 原窗格的光标、滚动与标签保持不变；已分栏时在下一个窗格打开，未分栏时向右拆分。
     pub(in crate::app) fn go_to_definition_beside(&mut self) {
-        if !self.lsp_navigate_beside() {
+        if !self.lsp_definition(true) {
             self.text_definition_beside();
         }
     }
@@ -327,11 +347,9 @@ impl App {
             return;
         };
         let language = doc.highlighter.language();
-        let ignore_case = Filter::ignores_case(&name, language);
-        let (Some(local), Some(filter)) = (
-            Finder::new(&name, true, ignore_case),
-            Filter::new(&name, language),
-        ) else {
+        let Some((local, filter)) =
+            Filter::for_definition(&name, language, doc.text().rope(), doc.selection.head)
+        else {
             return;
         };
         let filter = filter.with_file_types(self.editor.file_associations());
@@ -912,6 +930,8 @@ impl App {
 
     /// 按输入框的文字筛选列表：路径或所在行的内容包含输入的文字（不区分大小写）即保留。
     pub(in crate::app) fn places_refresh(&mut self) {
+        // 筛选或移除后，可见行与书签的对应关系已改变，不能继续使用上一帧的按钮。
+        self.hits.picker_parts.clear();
         let query = self.overlays.picker.input.text().trim().to_lowercase();
         let Some(places) = self.overlays.picker.places() else {
             return;
@@ -929,7 +949,12 @@ impl App {
             .collect();
     }
 
-    /// 处理列表中的回车：关闭面板并跳转到所选的一处。
+    /// 单击位置浮窗中的结果时是否默认在旁边窗格打开。
+    pub(in crate::app) fn places_open_beside_on_click(&self) -> bool {
+        self.config.open_places_beside == Some(true)
+    }
+
+    /// 单击或按回车确认选中项，关闭浮窗并跳转到所选位置。
     pub(in crate::app) fn places_accept(&mut self) {
         let Some(&i) = self.overlays.picker.hits.get(self.overlays.picker.selected) else {
             return;
@@ -963,27 +988,12 @@ impl App {
         }
     }
 
-    /// 查找引用（`⇧F12`）：对光标所在的名字做全字匹配、区分大小写的全局搜索。
-    ///
-    /// 结果显示在侧栏的搜索面板中。没有打开目录时在状态栏提示。
-    ///
-    /// 在差异中时按光标所在的一侧查找（见 [`App::navigate_in_diff`]）。
+    /// 优先查询语义引用。当前文档没有相应的语言服务时，按名字做全字匹配。
     pub(in crate::app) fn find_references(&mut self) {
-        if self.navigate_in_diff(true) {
-            return;
-        }
-        if !self.lsp_navigate(true) {
-            self.text_references();
-        }
-    }
-
-    /// 在侧栏中查找全字匹配。
-    pub(in crate::app) fn text_references(&mut self) {
-        if self.editor.workspace.is_none() {
-            self.flash(t!("editor-open-folder-first"));
-            return;
-        }
-        if let Some(name) = self.name_at_caret() {
+        if !self.navigate_in_diff(true)
+            && !self.lsp_references()
+            && let Some(name) = self.name_at_caret()
+        {
             self.references_of(&name);
         }
     }
@@ -994,6 +1004,11 @@ impl App {
             self.flash(t!("editor-open-folder-first"));
             return;
         }
+        self.panels.global.saved_options.get_or_insert((
+            self.panels.global.case_sensitive,
+            self.panels.global.whole_word,
+            self.panels.global.regex,
+        ));
         self.panels.global.case_sensitive = true;
         self.panels.global.whole_word = true;
         self.panels.global.regex = false;
@@ -1023,22 +1038,22 @@ fn filter_results(
 ) -> Vec<FileResult> {
     if usages {
         results.retain(|file| file.path.extension().is_none() || filter.is_related(&file.path));
-        run_filter_pool(filter, true, &mut results, dirty);
+        filter_files(filter, true, &mut results, dirty);
         return results;
     }
     let (mut related, mut other): (Vec<_>, Vec<_>) = results
         .into_iter()
         .partition(|file| filter.is_related(&file.path));
-    run_filter_pool(filter, false, &mut related, dirty);
+    filter_files(filter, false, &mut related, dirty);
     if !related.is_empty() {
         return related;
     }
-    run_filter_pool(filter, false, &mut other, dirty);
+    filter_files(filter, false, &mut other, dirty);
     other
 }
 
-/// 在线程池中并行调用 [`filter_file`] 过滤 `results` 并移除已清空的文件。
-fn run_filter_pool(
+/// 按文件并行过滤 `results`，移除不再有匹配的文件。
+fn filter_files(
     filter: &Filter,
     usages: bool,
     results: &mut Vec<FileResult>,
@@ -1049,25 +1064,42 @@ fn run_filter_pool(
     }
     let threads = std::thread::available_parallelism()
         .map_or(2, |n| n.get())
-        .min(MAX_SEARCH_THREADS)
-        .min(results.len());
-    let files = Mutex::new(results.iter_mut());
-    std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                // 先取出下一个文件、放开锁，再处理：写在 `while let` 的条件里时，锁要到循环体
-                // 结束才放开，各线程只能轮流工作。
-                loop {
-                    let next = files.lock().unwrap_or_else(PoisonError::into_inner).next();
-                    let Some(file) = next else {
-                        break;
-                    };
-                    filter_file(filter, usages, file, dirty);
-                }
-            });
-        }
+        .min(MAX_SEARCH_THREADS);
+    for_each_file(results.iter_mut(), threads, |file| {
+        filter_file(filter, usages, file, dirty);
     });
     results.retain(|file| !file.matches.is_empty());
+}
+
+/// 由调用线程和帮手线程分担逐文件的工作，最多 `limit` 个文件同时进行。
+pub(in crate::app) fn for_each_file<T>(
+    files: impl ExactSizeIterator<Item = T> + Send,
+    limit: usize,
+    work: impl Fn(T) + Sync,
+) {
+    let threads = limit.min(files.len());
+    if threads <= 1 {
+        return files.for_each(work);
+    }
+    let files = Mutex::new(files);
+    let run = || loop {
+        // 取出文件后先放开锁，再处理，避免等待一次读取时阻塞其他线程。
+        let next = files.lock().unwrap_or_else(PoisonError::into_inner).next();
+        let Some(file) = next else { break };
+        work(file);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            // 线程资源不足时，调用线程和已启动的线程仍会完成全部文件。
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, run)
+                .is_err()
+            {
+                break;
+            }
+        }
+        run();
+    });
 }
 
 /// 剔除一个文件中不算数的命中。

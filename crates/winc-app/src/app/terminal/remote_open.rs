@@ -1,5 +1,4 @@
-//! SSH 终端中 `winc` 命令发出的打开请求：在请求来源终端所连的主机上打开目录或文件；以及
-//! 终端所连的主机。
+//! 终端启动时的连接目标，以及远端终端中 `winc` 命令发出的打开请求。
 //!
 //! 请求由集成脚本经 OSC 777 发出，辅助进程核对会话随机数和路径后转为 [`Event::Open`]。
 
@@ -7,6 +6,34 @@ use std::path::Path;
 
 use super::*;
 use crate::app::NoticeKind;
+
+impl TermTab {
+    /// 本机启动的 WSL 只影响终端输入，不参与远端文件打开或主机标签的处理。
+    pub(super) fn set_launch_target(
+        &mut self,
+        target: Option<winc_backend::Target>,
+        open_host: Option<&winc_backend::Target>,
+        launch: &helper::Launch,
+    ) {
+        self.local_wsl = launch.local_wsl(cfg!(windows)).map(str::to_owned);
+        self.set_host_shown(target.is_some() && target.as_ref() != open_host);
+        self.set_remote_target(target);
+    }
+
+    /// 记下启动终端时连接的远端目标并更新标签上的主机名。
+    pub(crate) fn set_remote_target(&mut self, target: Option<winc_backend::Target>) {
+        self.remote_target = target;
+        self.refresh_remote_label();
+    }
+
+    /// 只采用启动时确定的发行版，不能从程序上报的当前目录推断 shell。
+    pub(super) fn wsl_distro(&self) -> Option<&str> {
+        match &self.remote_target {
+            Some(target) => target.distro(),
+            None => self.local_wsl.as_deref(),
+        }
+    }
+}
 
 impl App {
     fn terminal_pane(&self, id: u16) -> Option<&TermTab> {
@@ -16,14 +43,21 @@ impl App {
             .find(|pane| pane.id == id)
     }
 
-    /// 终端 `id`（可以是拆分出的）启动时连接的 SSH 主机；本机、WSL 的终端为 `None`。
+    /// 终端 `id`（可以是拆分出的）启动时连接的远端目标。本机启动的终端没有远端目标。
     ///
     /// 取来源终端的连接，不取活动终端或工作区：两者可能在另一台主机上。
     pub(super) fn terminal_remote_target(&self, id: u16) -> Option<winc_backend::Target> {
         self.terminal_pane(id)?.remote_target.clone()
     }
 
-    /// 终端报告的绝对路径属于启动时连接的主机。独立 SSH 终端用自己的目录解析相对路径。
+    /// 文件和网址打开请求只来自安装了集成脚本的 Unix 远端终端。
+    fn terminal_open_target(&self, id: u16) -> Option<winc_backend::Target> {
+        self.terminal_remote_target(id).filter(|target| {
+            !winc_backend::remote::host(target).is_some_and(winc_backend::remote::Host::is_windows)
+        })
+    }
+
+    /// 终端报告的绝对路径属于启动时连接的主机。独立远端终端用自己的目录解析相对路径。
     pub(in crate::app) fn terminal_root(&self, id: u16) -> Option<PathBuf> {
         let pane = self.terminal_pane(id)?;
         let root = self.editor.root();
@@ -74,7 +108,7 @@ impl App {
     /// 在终端 `id` 所连的主机上打开 `path`：目录按窗口设置打开，文件在本窗口打开并转到
     /// `line` 行 `col` 列（从 1 起，0 表示未指定）。
     ///
-    /// 来源终端不是 Unix 主机上的 SSH 终端或路径不合法时忽略请求，主机已断开时提示错误。
+    /// 来源终端没有远端目标、目标是 Windows 主机或路径不合法时忽略请求，连接已断开时提示错误。
     pub(super) fn terminal_open(
         &mut self,
         id: u16,
@@ -83,14 +117,11 @@ impl App {
         line: u64,
         col: u64,
     ) {
-        let Some(target) = self.terminal_remote_target(id) else {
+        let Some(target) = self.terminal_open_target(id) else {
             return;
         };
         // 辅助进程已校验路径；主程序仍逐项核对，不依赖对端的实现。
-        if !winc_pty::protocol::is_remote_open_path(path)
-            || winc_backend::remote::host(&target)
-                .is_some_and(winc_backend::remote::Host::is_windows)
-        {
+        if !winc_pty::protocol::is_remote_open_path(path) {
             return;
         }
         // 连接已断开时不打开：否则会留下一个无法读取的空标签页。
@@ -114,5 +145,18 @@ impl App {
         });
         self.open_path_or_new(&path, pos);
         self.raise();
+    }
+
+    /// 打开远端终端 `id` 中 `$BROWSER` 助手发出的网址：指向回环地址时先转发端口再在本机打开，
+    /// 其余合法网址交给系统默认浏览器。
+    ///
+    /// 来源终端不是 Unix 远端终端（SSH、容器、WSL）或网址不合法时忽略请求。
+    pub(super) fn terminal_open_url(&mut self, id: u16, url: &str) {
+        if let Some(target) = self.terminal_open_target(id)
+            && winc_pty::protocol::is_remote_open_url(url)
+        {
+            self.open_url_for_target(Some(target), url);
+            self.request_redraw();
+        }
     }
 }

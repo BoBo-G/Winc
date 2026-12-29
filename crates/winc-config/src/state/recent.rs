@@ -1,6 +1,18 @@
 //! 最近列表的打开时间、移除和别名，以及命令面板中最近用过的条目。
 
-use super::{BTreeMap, Json, MAX_RECENT_FILES, Path, PathBuf, State};
+use super::{BTreeMap, Json, Path, PathBuf, State};
+
+/// 最近打开的目录的最大数量（个），全部列在「打开最近的项目」中。
+pub const MAX_RECENT: usize = 150;
+
+/// 最近打开的文件的最大数量（个），列在「打开最近的项目」的目录之后。
+pub const MAX_RECENT_FILES: usize = 50;
+
+/// 项目名菜单列出的最近目录数（个），与徽章颜色数相同：菜单中的目录颜色互不相同。
+pub const RECENT_IN_MENU: usize = BADGE_COLORS;
+
+/// 项目徽章的颜色数量（种）。
+pub const BADGE_COLORS: usize = 10;
 
 /// 最近列表的附加状态。
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -26,11 +38,105 @@ const MAX_RECENT_COMMANDS: usize = 50;
 const ALIAS_LENGTH: usize = 128;
 
 impl State {
+    /// 记录打开了一个目录：移到最前面，超出 [`MAX_RECENT`] 的从末尾移除。
+    ///
+    /// 首次进入最近列表的目录会被分配一个徽章颜色。
+    pub fn remember(&mut self, folder: &Path) {
+        // 置顶的目录留在原处，其余的排在置顶的目录之后。
+        if !self.recent_pinned(folder) {
+            self.recent.retain(|p| p != folder);
+            self.recent
+                .insert(self.pinned_count(), folder.to_path_buf());
+        }
+        self.recent.truncate(MAX_RECENT);
+        self.refresh_recent_folders();
+    }
+
+    /// 从最近列表中移除文件 `file`（文件已不存在，或用户选择移除）。
+    pub fn forget_file(&mut self, file: &Path) {
+        self.recent_files.retain(|p| p != file);
+        self.prune_recent_details();
+    }
+
+    /// 从最近列表中移除已经不存在的目录 `folder`。
+    ///
+    /// 同时丢弃该目录的现场；该目录是上次退出时的目录时，清空 `last`。其徽章颜色被释放，
+    /// 供之后的目录使用。
+    pub fn forget(&mut self, folder: &Path) {
+        self.sessions.retain(|s| s.folder != folder);
+        if self.last.as_deref() == Some(folder) {
+            self.last = None;
+        }
+        self.remove_recent_folder(folder);
+    }
+
+    /// 返回目录 `folder` 的徽章颜色（值在 `0..BADGE_COLORS` 之内）；不在最近列表的前
+    /// [`BADGE_COLORS`] 个中时按名字计算一个。
+    pub fn badge_color(&self, folder: &Path) -> usize {
+        self.badges
+            .iter()
+            .find(|(p, _)| p == folder)
+            .map_or_else(|| preferred_color(folder), |&(_, color)| color)
+    }
+
+    /// 最近目录列表变化后，同步目录附加信息和徽章颜色。
+    fn refresh_recent_folders(&mut self) {
+        self.prune_recent_details();
+        self.assign_badges();
+    }
+
+    /// 使最近列表前 [`BADGE_COLORS`] 个目录各有一个互不相同的颜色。
+    ///
+    /// 已有的颜色保持不变，新来的目录从按名字算出的颜色起向后取第一个未占用的颜色。
+    pub(super) fn assign_badges(&mut self) {
+        // 先保留已有的颜色，再给新来的目录分配：新来的目录排在列表最前面，先分配会占用其他
+        // 目录已有的颜色。
+        let mut taken = [false; BADGE_COLORS];
+        let mut colors: Vec<Option<usize>> = self
+            .recent
+            .iter()
+            .take(BADGE_COLORS)
+            .map(|folder| {
+                let color = self
+                    .badges
+                    .iter()
+                    .find(|(p, _)| p == folder)
+                    .map(|&(_, color)| color)
+                    .filter(|&color| color < BADGE_COLORS && !taken[color])?;
+                taken[color] = true;
+                Some(color)
+            })
+            .collect();
+
+        for (folder, color) in self.recent.iter().zip(&mut colors) {
+            if color.is_none() {
+                let start = preferred_color(folder);
+                let free = (0..BADGE_COLORS)
+                    .map(|i| (start + i) % BADGE_COLORS)
+                    .find(|&c| !taken[c])
+                    .unwrap_or(start);
+                taken[free] = true;
+                *color = Some(free);
+            }
+        }
+
+        self.badges.retain(|(path, color)| {
+            *color < BADGE_COLORS
+                && !self.recent.contains(path)
+                && self.sessions.iter().any(|session| session.folder == *path)
+        });
+        self.badges.extend(
+            self.recent
+                .iter()
+                .cloned()
+                .zip(colors.into_iter().flatten()),
+        );
+    }
+
     /// 从最近列表中移除目录 `folder`；现场、上次的目录和别名都保留，以后打开时仍可恢复。
     pub fn remove_recent_folder(&mut self, folder: &Path) {
         self.recent.retain(|path| path != folder);
-        self.prune_recent_details();
-        self.assign_badges();
+        self.refresh_recent_folders();
     }
 
     /// 移除启动时查出已不存在的目录和文件。打开时间与检查前不同的条目已重新打开，予以保留。
@@ -47,8 +153,7 @@ impl State {
         });
         self.recent_files
             .retain(|path| files.get(path) != Some(&details.file_times.get(path).copied()));
-        self.prune_recent_details();
-        self.assign_badges();
+        self.refresh_recent_folders();
     }
 
     /// 清空最近目录、最近文件和最近用过的命令。现场、上次的目录和别名都保留。
@@ -56,8 +161,7 @@ impl State {
         self.recent.clear();
         self.recent_files.clear();
         self.recent_details.commands.clear();
-        self.prune_recent_details();
-        self.assign_badges();
+        self.refresh_recent_folders();
     }
 
     /// 返回命令面板中最近用过的条目的标识，最近的在前，其中可能有当前不存在的条目。
@@ -105,7 +209,7 @@ impl State {
     }
 
     /// 最近列表开头置顶的目录数。
-    pub(super) fn pinned_count(&self) -> usize {
+    fn pinned_count(&self) -> usize {
         let pins = &self.recent_details.pinned;
         self.recent.iter().filter(|p| pins.contains(p)).count()
     }
@@ -192,7 +296,7 @@ impl State {
     }
 
     /// 丢掉已不在列表中的打开时间，以及既不在列表中、也没有现场的目录的别名。
-    pub(super) fn prune_recent_details(&mut self) {
+    fn prune_recent_details(&mut self) {
         let details = &mut self.recent_details;
         (details.folder_times).retain(|path, _| self.recent.contains(path));
         (details.file_times).retain(|path, _| self.recent_files.contains(path));
@@ -297,4 +401,18 @@ impl State {
 fn read_time(value: &Json) -> Option<u64> {
     let time = value.as_number()?;
     (time > 0.0 && time < (1u64 << 53) as f64 && time.fract() == 0.0).then_some(time as u64)
+}
+
+/// 返回按目录名计算的颜色：32 位 FNV-1a 哈希对 `BADGE_COLORS` 取余。
+///
+/// 选用 FNV-1a 是因为其结果在各平台、各版本间一致，标准库的哈希不保证这一点。
+fn preferred_color(folder: &Path) -> usize {
+    let name = folder.file_name().unwrap_or(folder.as_os_str());
+    let hash = name
+        .as_encoded_bytes()
+        .iter()
+        .fold(0x811c_9dc5_u32, |h, &b| {
+            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+        });
+    hash as usize % BADGE_COLORS
 }

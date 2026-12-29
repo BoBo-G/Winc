@@ -5,6 +5,40 @@ use super::*;
 use winc_keymap::Action;
 
 #[test]
+fn replacing_after_switching_panes_uses_the_documents_own_search() {
+    let dir = sample_folder("panes-replace");
+    let left = dir.join("left.txt");
+    let right = dir.join("right.txt");
+    for path in [&left, &right] {
+        std::fs::write(path, "red blue").unwrap();
+    }
+    let mut app = app_with(&left, false);
+    let pane = app.editor.panes.focused;
+    let find = |app: &mut App, query: &str, replacement: &str| {
+        app.open_find(true, false);
+        app.edit_field(|field| field.insert(query));
+        app.set_focus(Focus::Replace);
+        app.edit_field(|field| field.insert(replacement));
+    };
+    find(&mut app, "red", "green");
+    app.run_action(Action::SplitRight);
+    app.open_path(&right);
+    let other = app.editor.active().unwrap().id;
+    find(&mut app, "blue", "orange");
+    app.focus_pane(pane);
+    app.run_action(Action::ReplaceAll);
+    assert_eq!(
+        app.editor.active().unwrap().text().substring(0, 20),
+        "green blue"
+    );
+    assert_eq!(
+        app.editor.document(other).unwrap().text().substring(0, 20),
+        "red blue"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn closing_a_document_removes_it_from_every_pane() {
     let dir = sample_folder("panes-close");
     let mut app = app_with(&dir.join("short.rs"), false);

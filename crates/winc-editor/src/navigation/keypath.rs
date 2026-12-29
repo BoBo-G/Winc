@@ -67,11 +67,11 @@ fn is_plain(key: &str) -> bool {
 
 /// 返回字符位置 `pos`（`char` 偏移，从 0 起）处的键路径。
 ///
-/// `language` 不是 `json`、`yaml`、`toml` 时返回空路径；光标不在任何键内时同样为空。本函数
-/// 不检查文件大小，调用方应在文件超过 [`KEY_PATH_MAX`] 字节时跳过。
+/// 仅对 `json`、`jsonc`、`yaml` 和 `toml` 查找。光标不在键内时返回空路径。
+/// 调用方应在文件超过 [`KEY_PATH_MAX`] 字节时跳过。
 pub fn key_path(text: &Rope, language: &str, pos: usize) -> Vec<Segment> {
     match language {
-        "json" => json(prefix(text, pos), text.chars_at(pos.min(text.len_chars()))),
+        "json" | "jsonc" => json(prefix(text, pos), text.chars_at(pos.min(text.len_chars()))),
         "yaml" => yaml(text, pos),
         "toml" => toml(text, pos),
         _ => Vec::new(),

@@ -2,6 +2,23 @@
 
 use crate::lang::Language;
 
+/// `less` 的元数据。
+pub(in crate::lang) static LESS: Language = Language {
+    id: "less",
+    name: "Less",
+    extensions: &["less"],
+    limn: Some(limn::lang::scss),
+    line_comments: &["//"],
+    block_comments: &[("/*", "*/")],
+    single_quote_string: true,
+    names_in_strings: true,
+    name_chars: &['-'],
+    name_sigils: &['-', '@'],
+    indent_after: &['{'],
+    indent_unit: "  ",
+    ..crate::lang::DEFAULT
+};
+
 /// `liquid` 的元数据。
 pub(in crate::lang) static LIQUID: Language = Language {
     id: "liquid",
@@ -464,18 +481,5 @@ pub(in crate::lang) static R: Language = Language {
     backtick_string: true,
     indent_after: &['{', '(', '['],
     indent_unit: "  ",
-    ..crate::lang::DEFAULT
-};
-
-/// `restructuredtext` 的元数据。
-pub(in crate::lang) static RESTRUCTUREDTEXT: Language = Language {
-    id: "restructuredtext",
-    name: "reStructuredText",
-    extensions: &["rst"],
-    limn: Some(limn::lang::rst),
-    line_comments: &[".."],
-    cjk_pairs: true,
-    surround: &['*', '`'],
-    indent_unit: "   ",
     ..crate::lang::DEFAULT
 };

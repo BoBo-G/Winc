@@ -10,7 +10,7 @@ use crate::app::workspace::search_dialog::preview::PreviewLines;
 use crate::app::workspace::search_dialog::{
     CLOSE_MARK, DialogPart, DialogParts, DockParts, PREVIEW_PAD, SIDE,
 };
-use crate::app::{Focus, Hover, PICKER_ICON_X, PICKER_ROW, PICKER_TEXT_X};
+use crate::app::{Focus, Hover, PICKER_ICON_X, PICKER_ROW, PICKER_TEXT_X, SearchHistorySource};
 use crate::view::editor::places::{
     PlacesView, draw_code_from, draw_rows, draw_title, places_count,
 };
@@ -99,7 +99,7 @@ fn draw_dialog(app: &mut App, frame: &mut Frame<'_>) {
     );
     icons::close(frame, center(close), CLOSE_MARK, p.text_muted, close);
 
-    // 查询框：右端是三个开关和「过滤」，过滤打开时下面是文件掩码和「排除」。
+    // 查询框：右端是搜索历史、三个开关和「过滤」，过滤打开时下面是文件掩码和「排除」。
     // Vim 的普通模式中按键作用于结果列表：输入框显示为未聚焦。
     let typing = !app.search_dialog_normal();
     let focused = app.focus == Focus::SearchDialog && typing;
@@ -161,6 +161,14 @@ fn draw_dialog(app: &mut App, frame: &mut Frame<'_>) {
     let preview = {
         let app = &*app;
         let d = &app.search_dialog;
+        crate::view::find_bar::draw_history_button(
+            app,
+            frame,
+            parts.history,
+            card,
+            hovered(app, DialogPart::History),
+            SearchHistorySource::Dialog,
+        );
         let on = [d.case_sensitive, d.whole_word, d.regex];
         let toggles =
             [0, 1, 2].map(|i| (parts.options[i], on[i], hovered(app, DialogPart::Option(i))));
@@ -208,7 +216,9 @@ fn draw_dialog(app: &mut App, frame: &mut Frame<'_>) {
             };
             let view = PlacesView::of(places, &d.hits, d.selected, hover, d.scroll);
             let list = parts.list.list;
-            frame.within(list, |frame| draw_rows(app, frame, &parts.list, &view));
+            frame.within(list, |frame| {
+                draw_rows(app, frame, &parts.list, &view, None)
+            });
 
             // 预览：标题行与列表的行对齐，是文件图标、文件名和所在目录；下面是选中处周围的代码。
             let head = parts.preview_head;
@@ -342,6 +352,7 @@ pub(in crate::view) fn tooltip(app: &App, frame: &mut Frame<'_>) -> Option<(Rect
     let d = &app.search_dialog;
     let stroke = |key, mods| Stroke { key, mods }.label(Os::CURRENT);
     match part {
+        DialogPart::History => Some((parts.history, SearchButton::History.label())),
         DialogPart::Option(i) => {
             let button = [SearchButton::Case, SearchButton::Word, SearchButton::Regex][i];
             Some((parts.options[i], button.label()))
@@ -425,7 +436,7 @@ pub(in crate::view) fn draw_dock(app: &mut App, frame: &mut Frame<'_>) {
             };
             let view = PlacesView::of(places, &d.hits, d.selected, hover, d.scroll);
             let list = dock.list.list;
-            frame.within(list, |frame| draw_rows(app, frame, &dock.list, &view));
+            frame.within(list, |frame| draw_rows(app, frame, &dock.list, &view, None));
             let divider = Rect::new(dock.preview.x, dock.preview.y, 1.0, dock.preview.h);
             frame.rect_clipped(divider, 0.0, p.separator, card);
             let place = places.items.get(d.selected)?;

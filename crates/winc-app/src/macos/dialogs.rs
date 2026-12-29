@@ -417,9 +417,7 @@ unsafe fn fill_menu(
                 checked = Some(entry);
             }
         }
-        // macOS 14.4+ 的 CocoaMenu 计算带 `setSubtitle:` 菜单项（尤其是全员带副标题的子菜单，
-        // 如「将分支重置到此提交」）的固有宽度存在缺陷，未设 `minimumWidth` 时面板会塌陷到约 30pt。
-        // 按系统菜单字体实测标题与副标题宽度设置最小宽度，避免被截断，同时不影响更宽时的自然展开。
+        // 按系统菜单字体实测标题与副标题宽度，避免 AppKit 低估菜单宽度。
         if subtitles && items.iter().flatten().any(|item| item.subtitle.is_some()) {
             let current: f64 = msg_send![menu, minimumWidth];
             let needed = subtitle_menu_min_width(items);

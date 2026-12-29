@@ -67,9 +67,8 @@ impl App {
                 .get(i)
                 .map(|folder| self.recent_menu_icon(folder)),
             MenuCommand::GroupFolder(..) => Some(MenuIcon::Folder),
-            MenuCommand::ShowTab(i) | MenuCommand::CompareWithTab(i) => {
-                self.editor.documents.get(i).map(|_| MenuIcon::Tab(i))
-            }
+            MenuCommand::CompareWithTab(id) => self.tab_index(id).map(MenuIcon::Tab),
+            MenuCommand::ShowTab(i) => self.editor.documents.get(i).map(|_| MenuIcon::Tab(i)),
             MenuCommand::UseLanguage(_) | MenuCommand::UsePlainText => {
                 let language = match command {
                     MenuCommand::UseLanguage(i) => self.editor.languages().get(i).copied()?,
@@ -162,7 +161,7 @@ impl App {
                 icons::file(frame, (x + 2.0, y + 0.5), glyph, color, clip);
             }
             MenuIcon::PluginFile(index, glyph, [dark, light]) => {
-                if !self.draw_plugin_file_icon(frame, index, (x + w / 2.0, y + h / 2.0), clip) {
+                if !self.draw_plugin_icon(frame, index, (x + w / 2.0, y + h / 2.0), clip) {
                     let color =
                         cpui_render::Color::hex(if self.palette.dark { dark } else { light });
                     icons::file(frame, (x + 2.0, y + 0.5), glyph, color, clip);
@@ -195,7 +194,7 @@ impl App {
                     let name = crate::app::workspace::tab_names::tab_icon_name(doc);
                     let center = (x + 2.0 + icons::FILE_WIDTH / 2.0, y + 8.0);
                     let plugin = self.plugin_file_icon(&name);
-                    if !plugin.is_some_and(|i| self.draw_plugin_file_icon(frame, i, center, clip)) {
+                    if !plugin.is_some_and(|i| self.draw_plugin_icon(frame, i, center, clip)) {
                         let (glyph, color) = self.palette.file_icon(&name);
                         // 文件图标 12 × 15。
                         icons::file(frame, (x + 2.0, y + 0.5), glyph, color, clip);

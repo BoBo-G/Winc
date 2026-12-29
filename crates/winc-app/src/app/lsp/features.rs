@@ -5,9 +5,12 @@
 
 use std::time::{Duration, Instant};
 
-use winc_lsp::{InteractiveResponse, PositionEncoding, Request, RequestError, RequestId, Response};
+use winc_lsp::{
+    Completion, InteractiveResponse, PositionEncoding, Request, RequestError, RequestId, Response,
+};
 
 use super::*;
+use crate::app::editor::definition::NavigationPoint;
 
 mod plugin;
 pub(in crate::app) use plugin::Attached;
@@ -17,12 +20,9 @@ pub(in crate::app) use plugin::Attached;
 /// 给正在索引的服务器留出应答时间，同时限制等待回退操作的时长。
 pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// 重命名、执行命令、拉取诊断与搜索工作区符号的时限（秒，30）。
+/// 引用查询、重命名、格式化等可能需要分析整个工作区的请求时限（秒，30）。
 ///
-/// 重命名与执行命令要遍历整个工作区，拉取诊断要检查文件及其依赖，搜索工作区符号首次要建立
-/// 全工程的符号索引，耗时随项目规模增长，大型
-/// 项目常需数秒。重命名等待期间文档只读，用户可按 `Esc` 随时取消，因此取较长的上限，只防止
-/// 服务器无应答时一直等待。
+/// 首次索引和检查依赖在大型项目中常需数秒。显式查询允许用户取消，时限用于防止服务器无应答。
 pub(in crate::app) const WORKSPACE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// 待处理请求的键。同一类别的新查询替换旧查询。
@@ -69,15 +69,18 @@ pub(super) enum Lane {
 }
 
 /// 语言服务器格式化、全文修复或整理导入任务所处的阶段。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::app) enum LspTaskStep {
     /// 直接格式化全文或选区（`textDocument/formatting`、`textDocument/rangeFormatting`）。
     Format,
     /// 查询作用于全文的一类代码操作（`textDocument/codeAction`），以 `only` 限定为所带的类别，
-    /// 例如 `source.fixAll`。
-    Source(&'static str),
+    /// 例如 `source.fixAll`；第二项表示该类别是否来自用户显式配置的 `format.codeActionsOnSave`
+    /// （为 `true` 时允许对仅声明 `codeActionProvider: true`、未列 `codeActionKinds` 的服务器尝试请求）。
+    Source(String, bool),
     /// 延迟获取所选操作的编辑内容（`codeAction/resolve`），带有查询时的类别。
-    ResolveSource(&'static str),
+    ResolveSource(String),
+    /// 手动保存中获准的服务器命令。命令可能有副作用，不能重发或改问其他服务器。
+    ExecuteSource,
 }
 
 /// 收到应答后要执行的操作。
@@ -140,10 +143,12 @@ pub(super) enum Feature {
     ResolveInlay(crate::app::hits::InlaySpot),
     /// 以服务器拉取的诊断替换它在文档中的诊断。各服务器、各文档的请求互不替换。
     PullDiagnostics,
-    /// 查询符号位置，定义和引用失败时执行文本查找。
+    /// 查询符号位置。
     Navigate {
         /// 查询的目的。
         goal: super::navigation::Goal,
+        /// 发起导航的标签和源文档位置。差异和源文件可能共用同一选区。
+        origin: NavigationPoint,
         /// 发起请求时光标所在的名字。
         name: String,
     },
@@ -197,8 +202,10 @@ impl Feature {
     fn retries_content_modified(&self) -> bool {
         matches!(
             self,
-            Self::FormatTask { .. }
-                | Self::Hover
+            Self::FormatTask {
+                step: LspTaskStep::Source(..) | LspTaskStep::ResolveSource(_) | LspTaskStep::Format,
+                ..
+            } | Self::Hover
                 | Self::Signature
                 | Self::Navigate { .. }
                 | Self::Symbols
@@ -214,7 +221,7 @@ impl Feature {
             }
             Self::Hover => Mode::Stream,
             Self::FormatTask {
-                step: LspTaskStep::Format | LspTaskStep::Source(_),
+                step: LspTaskStep::Format | LspTaskStep::Source(..),
                 ..
             }
             | Self::Signature
@@ -347,19 +354,52 @@ pub(super) struct Pending {
     attempt: u8,
 }
 
-impl App {
-    /// 取消此窗口内该类仍未结束的查询。
-    pub(super) fn cancel_lsp(&mut self, lane: Lane) {
-        let hub = self.lsp_hub();
-        let mut hub = hub.borrow_mut();
-        for (key, session) in &mut self.lsp.sessions {
+impl Pending {
+    pub(super) fn reference_origin(&self) -> Option<NavigationPoint> {
+        match self.feature {
+            Feature::Navigate {
+                goal: navigation::Goal::References,
+                origin,
+                ..
+            } => Some(origin),
+            _ => None,
+        }
+    }
+
+    /// 连接断开后，合并组和格式化任务需收尾，引用查询还可改问其他服务器。
+    pub(super) fn needs_disconnect(&self) -> bool {
+        self.group.is_some()
+            || matches!(self.feature, Feature::FormatTask { .. })
+            || self.reference_origin().is_some()
+    }
+
+    /// 补全列表可随输入更新，其他交互结果只适用于请求发出时的文本和选区。
+    fn accepts_result(&self, app: &App, doc: &Document) -> bool {
+        self.doc == doc.id
+            && ((self.revision, self.selection) == (doc.revision, doc.selection)
+                || matches!(self.feature, Feature::Completion)
+                    && app.lsp.completion.has_lsp_pending())
+    }
+}
+
+impl Manager {
+    /// 取消此窗口内该类仍未结束的查询，同时丢弃已经收到的部分应答。
+    fn cancel_lane(&mut self, hub: &mut Hub, lane: Lane) {
+        for (key, session) in &mut self.sessions {
             if let Some(pending) = session.requests.remove(&lane) {
                 hub.cancel(key, pending.id);
                 if let Some(group) = pending.group {
-                    self.lsp.groups.remove(&group);
+                    self.groups.remove(&group);
                 }
             }
         }
+    }
+}
+
+impl App {
+    pub(super) fn cancel_lsp(&mut self, lane: Lane) {
+        let hub = self.lsp_hub();
+        self.lsp.cancel_lane(&mut hub.borrow_mut(), lane);
     }
 
     /// 清除已分离文档的查询缓存和当前可见界面。
@@ -390,6 +430,7 @@ impl App {
     ) -> Option<std::time::Instant> {
         let manifest = (self.manifest_tick(now).into_iter())
             .chain(self.lsp_workspace_symbols_tick(now))
+            .chain(self.reference_tick(now))
             .min();
         // 就地重命名期间不查询悬停说明、补全等：临时修改不发给服务器。
         if self.lsp_renaming() {
@@ -484,33 +525,28 @@ impl App {
         self.lsp_find_in(id, f)
     }
 
-    /// 格式化/修复请求 `token` 是否仍在等待任一服务器的应答。
-    pub(in crate::app) fn lsp_format_task_waiting(&self, token: u64) -> bool {
-        self.lsp.sessions.values().any(|session| {
-            session.requests.values().any(|pending| {
+    /// 同一格式化任务可以依次查询多台服务器，但同时只等待一个请求。
+    fn format_task_request(&self, token: u64) -> Option<(&ServerKey, Lane)> {
+        self.lsp.sessions.iter().find_map(|(key, session)| {
+            session.requests.iter().find_map(|(&lane, pending)| {
                 matches!(pending.feature, Feature::FormatTask { token: t, .. } if t == token)
+                    .then_some((key, lane))
             })
         })
     }
 
-    /// 取消格式化/修复请求 `token`，并返回对应的服务器键。
+    /// 格式化或修复请求是否仍在等待服务器的应答。
+    pub(in crate::app) fn lsp_format_task_waiting(&self, token: u64) -> bool {
+        self.format_task_request(token).is_some()
+    }
+
+    /// 取消格式化或修复请求，返回实际处理此请求的服务器。
     pub(in crate::app) fn lsp_format_task_cancel(&mut self, token: u64) -> Option<ServerKey> {
-        let mut found = None;
-        for (key, session) in &mut self.lsp.sessions {
-            let lane = session.requests.iter().find_map(|(&lane, pending)| {
-                matches!(pending.feature, Feature::FormatTask { token: t, .. } if t == token)
-                    .then_some(lane)
-            });
-            if let Some(pending) = lane.and_then(|lane| session.requests.remove(&lane)) {
-                found = Some((key.clone(), pending.id));
-                break;
-            }
-        }
-        if let Some((key, id)) = found {
-            self.lsp_hub().borrow_mut().cancel(&key, id);
-            return Some(key);
-        }
-        None
+        let (key, lane) = self.format_task_request(token)?;
+        let key = key.clone();
+        let pending = self.lsp.sessions.get_mut(&key)?.requests.remove(&lane)?;
+        self.lsp_hub().borrow_mut().cancel(&key, pending.id);
+        Some(key)
     }
 
     /// 返回服务器 `key` 协商的能力；服务器未就绪或正在关闭时返回 `None`。
@@ -644,14 +680,7 @@ impl App {
         if let Some(lane) = lane
             && (attempt == 0 || lane != Lane::Hover)
         {
-            for (key, session) in &mut self.lsp.sessions {
-                if let Some(old) = session.requests.remove(&lane) {
-                    hub.cancel(key, old.id);
-                    if let Some(group) = old.group {
-                        self.lsp.groups.remove(&group);
-                    }
-                }
-            }
+            self.lsp.cancel_lane(&mut hub, lane);
         }
         let mut sent = Vec::new();
         for (index, key) in keys.iter().enumerate() {
@@ -677,7 +706,16 @@ impl App {
                 send_changes(client, doc, record);
             }
             let uri = record.uri.clone();
-            let Some(request) = hub.request(key, owner, uri, doc.revision, request) else {
+            let save_token = match feature {
+                Feature::FormatTask {
+                    token,
+                    step: LspTaskStep::ExecuteSource,
+                } => Some(token),
+                _ => None,
+            };
+            let Some(request) =
+                hub.request_with_save(key, owner, uri, doc.revision, request, save_token)
+            else {
                 continue;
             };
             sent.push((index, request, caps.encoding));
@@ -755,18 +793,21 @@ impl App {
             }
             return;
         }
+        // 导航结果已失效时也不再向下一台服务器发送同一查询。
+        if let Feature::Navigate { origin, .. } = pending.feature
+            && self.navigation_here() != Some(origin)
+        {
+            return;
+        }
         if self.resend_content_modified(&key, &pending, &result) {
             return;
         }
         if let Some((rest, make)) = &pending.retry
-            && unanswered(&pending.feature, &result)
+            && self.unanswered(&key, &pending.feature, &result)
             && let Some(doc) = self.editor.document(pending.doc)
             && doc.revision == pending.revision
             && (doc.selection == pending.selection
-                || !matches!(
-                    pending.feature,
-                    Feature::Navigate { .. } | Feature::Signature
-                ))
+                || !matches!(pending.feature, Feature::Signature))
         {
             let mode = Mode::One { retry: true };
             let feature = pending.feature.clone();
@@ -830,24 +871,18 @@ impl App {
             self.lsp_card_actions_result(key, code_actions(parts, revisions));
             return;
         }
-        let completion =
-            matches!(pending.feature, Feature::Completion) && self.lsp.completion.has_lsp_pending();
-        if !self.editor.active().is_some_and(|doc| {
-            doc.id == pending.doc
-                && (completion
-                    || (doc.revision, doc.selection) == (pending.revision, pending.selection))
-        }) {
+        if !self
+            .editor
+            .active()
+            .is_some_and(|doc| pending.accepts_result(self, doc))
+        {
             return;
         }
         match pending.feature {
             Feature::Completion => {
-                let lists = (parts.into_iter())
-                    .filter_map(|part| match part.result {
-                        Ok(Response::Completion(Some(list))) => {
-                            Some((part.key, part.encoding, list))
-                        }
-                        _ => None,
-                    })
+                let lists = parts
+                    .into_iter()
+                    .filter_map(|part| completion_reply(part.key, part.encoding, part.result))
                     .collect();
                 self.lsp_completion_result(lists);
             }
@@ -997,31 +1032,30 @@ impl App {
             }
             return;
         }
-        // 差异的光标在右侧文件中时，请求来自该文件的文档（见 `App::in_diff_navigation`）。
-        let in_diff = self.diff_navigation_doc();
-        let from_diff = in_diff.is_some();
-        let completion =
-            matches!(pending.feature, Feature::Completion) && self.lsp.completion.has_lsp_pending();
-        if !in_diff.or_else(|| self.editor.active()).is_some_and(|doc| {
-            doc.id == pending.doc
-                && (completion
-                    || (doc.revision == pending.revision && doc.selection == pending.selection))
-        }) {
-            return;
-        }
-        // 从差异中发起的只有导航：结果在该文件的文档中处理。
-        if from_diff {
-            if let Feature::Navigate { goal, name } = pending.feature {
-                self.in_active_diff(|app| {
-                    app.in_diff_navigation(|app| {
-                        app.lsp_navigation_result(key, goal, name, wake, encoding, result)
-                    })
-                });
+        // 导航在重试前已核对标签、版本和选区。差异中的查询在发起请求的源文档中处理。
+        let in_diff = self.diff_navigation_doc().is_some();
+        if let Feature::Navigate { goal, name, .. } = pending.feature {
+            let navigate = |app: &mut App| {
+                app.lsp_navigation_result(key, goal, name, wake, encoding, result);
+            };
+            if in_diff {
+                self.in_active_diff(|app| app.in_diff_navigation(navigate));
+            } else {
+                navigate(self);
             }
             return;
         }
+        if in_diff
+            || !self
+                .editor
+                .active()
+                .is_some_and(|doc| pending.accepts_result(self, doc))
+        {
+            return;
+        }
         match pending.feature {
-            Feature::SemanticFull
+            Feature::Navigate { .. }
+            | Feature::SemanticFull
             | Feature::SemanticRange(_)
             | Feature::Symbols
             | Feature::Folding
@@ -1070,10 +1104,9 @@ impl App {
             }
 
             Feature::Completion => {
-                let lists = match result {
-                    Ok(Response::Completion(Some(list))) => vec![(key, encoding, list)],
-                    _ => Vec::new(),
-                };
+                let lists = completion_reply(key, encoding, result)
+                    .into_iter()
+                    .collect();
                 self.lsp_completion_result(lists);
             }
 
@@ -1093,44 +1126,64 @@ impl App {
                 }
             }
 
-            Feature::Navigate { goal, name } => {
-                self.lsp_navigation_result(key, goal, name, wake, encoding, result);
-            }
             Feature::SwitchSourceHeader => {
                 self.switch_header_source_result(result);
             }
         }
     }
+
+    /// 应答是否没有可用的结果，可以改问下一个服务器：服务器出错、不支持，或结果为空。
+    ///
+    /// 超时不改问：已经等待了一个请求时限，再问下一个会使等待加倍。
+    fn unanswered(
+        &self,
+        key: &ServerKey,
+        feature: &Feature,
+        result: &Result<Response, RequestError>,
+    ) -> bool {
+        match result {
+            Err(RequestError::Timeout) => false,
+            Err(_) => true,
+            Ok(
+                Response::Definition(places)
+                | Response::Navigation(places)
+                | Response::References(places)
+                | Response::Interactive(InteractiveResponse::Locations(places)),
+            ) => places.is_empty(),
+            Ok(Response::Interactive(InteractiveResponse::TypeHierarchyItems(items))) => {
+                items.is_empty()
+            }
+            Ok(Response::Interactive(InteractiveResponse::Signature(signature))) => {
+                signature.is_none()
+            }
+            Ok(Response::Interactive(InteractiveResponse::Symbols(symbols))) => symbols.is_empty(),
+            Ok(Response::Interactive(InteractiveResponse::Folding(ranges))) => ranges.is_empty(),
+            Ok(Response::Interactive(InteractiveResponse::Actions(actions))) => match feature {
+                Feature::FormatTask {
+                    step: LspTaskStep::Source(kind, _),
+                    token,
+                } => self.save_action_index(key, *token, actions, kind).is_none(),
+                _ => actions.is_empty(),
+            },
+            Ok(_) => false,
+        }
+    }
 }
 
-/// 应答是否没有可用的结果，可以改问下一个服务器：服务器出错、不支持，或结果为空。
-///
-/// 超时不改问：已经等待了一个请求时限，再问下一个会使等待加倍。
-fn unanswered(feature: &Feature, result: &Result<Response, RequestError>) -> bool {
-    match result {
-        Err(RequestError::Timeout) => false,
-        Err(_) => true,
-        Ok(
-            Response::Definition(places)
-            | Response::Navigation(places)
-            | Response::References(places)
-            | Response::Interactive(InteractiveResponse::Locations(places)),
-        ) => places.is_empty(),
-        Ok(Response::Interactive(InteractiveResponse::TypeHierarchyItems(items))) => {
-            items.is_empty()
-        }
-        Ok(Response::Interactive(InteractiveResponse::Signature(signature))) => signature.is_none(),
-        Ok(Response::Interactive(InteractiveResponse::Symbols(symbols))) => symbols.is_empty(),
-        Ok(Response::Interactive(InteractiveResponse::Folding(ranges))) => ranges.is_empty(),
-        Ok(Response::Interactive(InteractiveResponse::Actions(actions))) => match feature {
-            Feature::FormatTask {
-                step: LspTaskStep::Source(kind),
-                ..
-            } => !(actions.iter()).any(|action| action.edits_within(kind, true)),
-            _ => actions.is_empty(),
-        },
-        Ok(_) => false,
-    }
+/// 协议中的 `null` 同样是完整的空补全列表。保留每台服务器的空应答，失败的请求不参与合并。
+fn completion_reply(
+    key: ServerKey,
+    encoding: PositionEncoding,
+    result: Result<Response, RequestError>,
+) -> Option<(ServerKey, PositionEncoding, Completion)> {
+    let Ok(Response::Completion(list)) = result else {
+        return None;
+    };
+    let list = list.unwrap_or(Completion {
+        incomplete: false,
+        items: Vec::new(),
+    });
+    Some((key, encoding, list))
 }
 
 /// 把各服务器的代码操作按顺序合在一起，每项带有给出它的服务器此次运行的唤醒标识。

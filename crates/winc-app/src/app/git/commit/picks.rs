@@ -495,7 +495,7 @@ fn rebuild_picked(
     not_utf8: impl FnOnce(&str) -> String,
     build: impl FnOnce(&str, &str, &dyn Fn(u64, Range<usize>) -> Pick) -> String,
 ) -> Result<Vec<u8>, String> {
-    use winc_core::diff::{hunk_key, line_hunks_with, lines};
+    use winc_core::diff::{keyed_hunks, lines};
     let path = &file.path;
     let name = winc_editor::display_name(path).into_owned();
     refuse_link(path, &name)?;
@@ -516,13 +516,9 @@ fn rebuild_picked(
     }
     // 各处改动和取消勾选的记录一一对应（见 `assign`），内容相同的几处各按各的勾选处理。
     let (a, b) = (lines(&head), lines(&disk));
-    let all: Vec<(u64, Range<usize>)> = (line_hunks_with(&head, &disk, indent_heuristic)
-        .into_iter())
-    .map(|h| {
-        let key = hunk_key(a[h.old.clone()].iter().copied(), b[h.new].iter().copied());
-        (key, h.old)
-    })
-    .collect();
+    let all: Vec<_> = keyed_hunks(&a, &b, indent_heuristic)
+        .map(|(hunk, key)| (key, hunk.old))
+        .collect();
     let picks = picks(&file.skipped.changes, &all);
     let pick = |key, old| exact_hunk(&all, key, &old).map_or(Pick::Apply, |h| picks[h].clone());
     let mut text = build(&head, &disk, &pick);

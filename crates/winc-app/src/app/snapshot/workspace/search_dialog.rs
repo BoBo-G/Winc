@@ -61,10 +61,19 @@ fn dock_find_in_current_file_works_on_untitled_and_exports_or_copies() {
         "INFO boot\nERROR first ERROR repeat\nWARN skip\nERROR second\n",
     );
     app.open_search(false);
+    app.bars.find.input.set_text("ERROR");
     app.bars.search.query = "ERROR".to_owned();
     app.search_changed();
 
+    // 另一窗口清空历史后，停靠和关闭查询框都不能把原词写回。
+    app.state.remember_search("ERROR");
+    let mut stored = app.state.clone();
+    stored.search_history.clear();
+    app.state_stored(app.store.state_requests, stored, None);
     app.dock_find_in_current_file();
+    app.set_focus(Focus::SearchDialog);
+    app.search_dialog_escape();
+    assert!(app.state.search_history.is_empty());
     app.search_dialog.engine.wait();
     app.poll_search_dialog(Instant::now());
 
@@ -96,7 +105,7 @@ fn dock_find_in_current_file_works_on_untitled_and_exports_or_copies() {
     assert!(!exported.contains("WARN skip"));
 }
 
-/// 指定目录查找只返回该目录下的匹配，停靠到底部面板后可导出到编辑器。
+/// 从历史中重新搜索仍限定在指定目录，不改动侧栏查询；停靠后可导出到编辑器。
 #[test]
 fn open_search_dialog_in_dir_scopes_results_and_docks_to_panel() {
     let dir = search_folder("search-dialog-dir-dock");
@@ -109,13 +118,27 @@ fn open_search_dialog_in_dir_scopes_results_and_docks_to_panel() {
 
     let mut app = app_with(&dir, false);
     paint(&mut app);
+    app.state.remember_search("needle");
+    app.panels.global.query.set_text("other");
     app.open_search_dialog_in_dir(sub_a.clone());
-    app.search_dialog.query.set_text("needle");
-    app.search_dialog_changed(true);
+    app.toggle_search_mask();
+    let button = app.search_dialog_parts().history;
+    click(
+        &mut app,
+        (button.x + button.w / 2.0, button.y + button.h / 2.0),
+    );
+    // 另一窗口刚写入一条历史，仍应使用菜单打开时显示的查询。
+    app.state.remember_search("other");
+    app.run_menu_command(MenuCommand::PickSearchHistory(0));
+    assert_eq!(app.focus, Focus::SearchDialog);
+    assert_eq!(app.panels.global.query.text(), "other");
     app.search_dialog.engine.wait();
     app.poll_search_dialog(Instant::now());
 
+    // 清空历史不能清掉当前结果，停靠时关闭浮窗也不能重新保存已清除的查询。
+    app.clear_search_history();
     app.dock_search_results();
+    assert!(app.state.search_history.is_empty());
     assert!(app.docked_search_shown());
     assert_eq!(app.search_dialog.hits.len(), 1);
     assert_eq!(

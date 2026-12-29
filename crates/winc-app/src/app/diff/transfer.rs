@@ -218,10 +218,16 @@ impl App {
     ///
     /// 逐个比较已打开文档的路径，不访问磁盘。
     pub(crate) fn file_compare_document(&self, path: &Path) -> Option<&Document> {
+        self.file_compare_index(path)
+            .map(|i| &self.editor.documents[i])
+    }
+
+    /// 按比较时记录的文档路径定位，避免重新解析符号链接。
+    fn file_compare_index(&self, path: &Path) -> Option<usize> {
         self.editor
             .documents
             .iter()
-            .find(|doc| doc.path.as_deref() == Some(path) && doc.holds_file_text())
+            .position(|doc| doc.path.as_deref() == Some(path) && doc.holds_file_text())
     }
 
     /// 返回文件比较 `view` 中，跟随的文档版本已变的各侧及其新内容。
@@ -395,7 +401,9 @@ impl App {
             .collect::<String>();
         let (tab, paths, lines) = (doc.id, pair.paths.clone(), ranges[to].clone());
         let count = self.editor.documents.len();
-        let destination = self.editor.open_document_pending(&paths[to]);
+        let destination = self
+            .file_compare_index(&paths[to])
+            .unwrap_or_else(|| self.editor.open_document_pending(&paths[to]));
         let opened = self.editor.documents.len() > count;
         let doc = &self.editor.documents[destination];
         self.disk.compares.transfers.pending = Some(Transfer {
@@ -439,7 +447,8 @@ impl App {
             (self.file_compare_document(&transfer.paths[from])).and_then(|d| d.text().rope());
         let refused = if !doc.holds_file_text() || doc.text().rope().is_none() {
             Some(t!("editor-compare-no-text"))
-        } else if doc.text().rope() != Some(&transfer.shown[transfer.to])
+        } else if doc.path.as_ref() != Some(&transfer.paths[transfer.to])
+            || doc.text().rope() != Some(&transfer.shown[transfer.to])
             || source.is_some_and(|text| text != &transfer.shown[from])
         {
             Some(t!("editor-compare-changed"))

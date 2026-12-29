@@ -3,7 +3,8 @@
 //! 文件为 JSONC，`folders` 列出各目录：`path` 为相对项目文件所在目录的路径或绝对路径，`name`
 //! 为可选的显示名；远端目录另写 `host`（`ssh` 主机名），`path` 为远端绝对路径。第一项为打开的
 //! 目录，其余为附加目录。打开的标签等现场记在状态文件中（见 [`crate::Session`]），不写入项目
-//! 文件。改写时只替换 `folders` 的值，保留其余内容和注释。
+//! 文件。本机项目文件的顶层布尔值 `watch` 覆盖主机的递归监视和快速打开索引开关。
+//! 改写时只替换 `folders` 的值，保留其余内容和注释。
 //!
 //! 其他编辑器的项目文件只读：VS Code 的 `.code-workspace`、Sublime Text 的 `.sublime-project`
 //! 同样列出 `folders`；IDEA 的项目见 [`foreign`]。
@@ -87,14 +88,33 @@ pub fn is_project_file(path: &Path) -> bool {
 ///
 /// 读不了文件时返回 [`ProjectError::Io`]，内容无效或不是项目文件时返回 [`ProjectError::Invalid`]。
 pub fn read_project(path: &Path) -> Result<Vec<ProjectFolder>, ProjectError> {
+    read_project_with_watch(path).map(|(folders, _)| folders)
+}
+
+/// 同 [`read_project`]，一并返回本机 `.winc-project` 中指定的监视开关。
+///
+/// # Errors
+///
+/// 同 [`read_project`]。
+pub fn read_project_with_watch(
+    path: &Path,
+) -> Result<(Vec<ProjectFolder>, Option<bool>), ProjectError> {
     let kind = project_kind(path).ok_or(ProjectError::Invalid)?;
     let text = winc_backend::fs::read_to_string(path).map_err(ProjectError::Io)?;
     let dir = path.parent().unwrap_or(Path::new(""));
-    let folders = match kind {
-        ProjectKind::Idea => foreign::parse_ipr(&text, dir),
-        ProjectKind::Winc | ProjectKind::VsCode | ProjectKind::Sublime => parse_project(&text, dir),
+    if kind == ProjectKind::Idea {
+        return foreign::parse_ipr(&text, dir)
+            .map(|folders| (folders, None))
+            .ok_or(ProjectError::Invalid);
+    }
+    let (root, _) = Json::parse_jsonc(&text).ok_or(ProjectError::Invalid)?;
+    let folders = project_folders(&root, dir).ok_or(ProjectError::Invalid)?;
+    let watch = if kind == ProjectKind::Winc && !winc_backend::is_remote(path) {
+        root.get("watch").and_then(Json::as_bool)
+    } else {
+        None
     };
-    folders.ok_or(ProjectError::Invalid)
+    Ok((folders, watch))
 }
 
 /// 解析项目文件的内容 `text`，相对路径按目录 `dir` 展开；无效或没有目录时返回 `None`。
@@ -104,6 +124,10 @@ pub fn read_project(path: &Path) -> Result<Vec<ProjectFolder>, ProjectError> {
 /// 按 POSIX 的写法解析在同一主机上（见 [`winc_backend::resolve`]）。
 pub fn parse_project(text: &str, dir: &Path) -> Option<Vec<ProjectFolder>> {
     let (root, _) = Json::parse_jsonc(text)?;
+    project_folders(&root, dir)
+}
+
+fn project_folders(root: &Json, dir: &Path) -> Option<Vec<ProjectFolder>> {
     let entries = root.as_object()?.get("folders")?.as_array()?;
     let folders: Vec<ProjectFolder> = entries
         .iter()

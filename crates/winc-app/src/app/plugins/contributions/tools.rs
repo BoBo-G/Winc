@@ -214,6 +214,26 @@ pub(super) fn tool_commands(
     Some(commands)
 }
 
+/// 已批准的权限是否覆盖工具命令及其对程序查找路径的修改。
+pub(in crate::app::plugins) fn permits_tool(
+    tool: &plugin::Tool,
+    grants: &[Permission],
+    debugger: bool,
+) -> bool {
+    if !grants.contains(&Permission::Process)
+        && (debugger
+            || tool
+                .env
+                .iter()
+                .any(|(name, _)| plugin::changes_program_lookup(name)))
+    {
+        return false;
+    }
+    tool.platforms
+        .iter()
+        .all(|platform| plugin::permits_tool(grants, &tool.command, platform == Platform::Windows))
+}
+
 impl Contributions {
     /// 收集插件 `plugin` 的工具。`tools_only` 为 `true` 时只收集语言服务器和调试适配器。
     pub(super) fn add_tools(
@@ -244,16 +264,7 @@ impl Contributions {
                 if !tool.when.settings_hold(&settings) {
                     continue;
                 }
-                if (!grants.contains(&Permission::Process)
-                    && tool
-                        .env
-                        .iter()
-                        .any(|(name, _)| plugin::changes_program_lookup(name)))
-                    || (field == "debuggers" && !grants.contains(&Permission::Process))
-                    || !tool.platforms.iter().all(|platform| {
-                        plugin::permits_tool(grants, &tool.command, platform == Platform::Windows)
-                    })
-                {
+                if !permits_tool(tool, grants, field == "debuggers") {
                     problems.push(uncovered(field, &tool.command));
                     continue;
                 }

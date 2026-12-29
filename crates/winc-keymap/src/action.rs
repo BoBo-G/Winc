@@ -141,6 +141,10 @@ pub enum Action {
     /// 将文件树中选中的文件或目录复制为提示词。
     CopyAsPrompt,
     CopyReference,
+    /// 复制当前文件及选中行在远程仓库中的网页链接（`HEAD` 永久链接）。
+    CopyGitWebLink,
+    /// 在浏览器中打开当前文件及选中行在远程仓库中的网页。
+    OpenGitWebLink,
     CopyAbsoluteReference,
     RevealInFinder,
     CopyActivePath,
@@ -325,6 +329,8 @@ pub enum Action {
     CompareWithClipboard,
     /// 把当前文档与磁盘上已保存的版本比较。
     CompareWithSaved,
+    /// 比较选中的两个标签，或为当前标签选择另一个标签比较。
+    CompareOpenTabs,
 
     Find,
     Replace,
@@ -354,10 +360,14 @@ pub enum Action {
     FindInFolder,
     /// 折叠文件树中的所有已展开目录。
     CollapseAllFolders,
+    /// 显示或隐藏文件树中以 `.` 开头的隐藏文件。
+    ToggleHiddenFiles,
 
     ToggleSidebar,
     FocusSidebar,
     ShowFiles,
+    /// 显示或隐藏「已打开」列表。
+    ShowOpenEditors,
     ShowOutline,
     /// 显示或隐藏问题面板。
     ToggleProblems,
@@ -792,6 +802,7 @@ impl Action {
             | InsertSnippet
             | CompareWithClipboard
             | CompareWithSaved
+            | CompareOpenTabs
             | CursorLeft
             | CursorRight
             | CursorUp

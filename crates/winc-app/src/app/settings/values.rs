@@ -128,6 +128,20 @@ impl App {
                 winc_layout::outline_position_label(position).to_owned(),
                 false,
             )
+        } else if setting == Setting::OpenEditorsPosition {
+            let position = self.config.open_editors_position.unwrap_or_default();
+            (
+                winc_layout::outline_position_label(position).to_owned(),
+                false,
+            )
+        } else if setting == Setting::FilesEncoding {
+            let enc = self
+                .config
+                .files_encoding
+                .as_deref()
+                .and_then(winc_editor::Encoding::from_key)
+                .unwrap_or(winc_editor::Encoding::Utf8);
+            (winc_editor::encoding::label(enc).to_owned(), false)
         } else if setting == Setting::TextWidth {
             let choice = self.config.markdown_text_width.unwrap_or_default();
             (winc_layout::text_width_label(choice).to_owned(), false)

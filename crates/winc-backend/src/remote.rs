@@ -44,7 +44,8 @@ pub(crate) use registry::connection;
 use registry::{CONNECTION_EPOCH, CONNECTIONS};
 pub use registry::{
     Connecting, connected, connection_epoch, connection_state, connection_to, disconnect,
-    disconnect_all, is_connected, is_save_overdue, is_stalled, register, requests,
+    disconnect_all, is_connected, is_save_overdue, is_stalled, probe_after_resume, register,
+    requests,
 };
 pub use running::{Feed, Running, Stopper, spawn};
 #[cfg(feature = "test-support")]
@@ -120,6 +121,10 @@ struct Waiting {
 }
 
 impl Link {
+    fn lock_heard(&self) -> std::sync::MutexGuard<'_, Instant> {
+        self.heard.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn reserve(&self) -> io::Result<(u32, mpsc::Receiver<Frame>)> {
         let (sender, receiver) = mpsc::channel();
         let id = {
@@ -131,7 +136,7 @@ impl Link {
             waiting.next = waiting.next.wrapping_add(1);
             // 此前没有请求在等待：对端此前的安静不算数，从现在算起。
             if waiting.replies.is_empty() {
-                *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+                *self.lock_heard() = Instant::now();
             }
             waiting.replies.insert(id, sender);
             id
@@ -214,7 +219,7 @@ impl Link {
     fn receive(&self, mut input: impl io::Read) {
         // 读到不合协议的帧、输入结束、读取出错：都无法继续使用该连接。
         while let Ok(Some(frame)) = wire::read_frame(&mut input) {
-            *self.heard.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+            *self.lock_heard() = Instant::now();
             if self.stalled.load(Ordering::Relaxed) && !self.write_blocked(Instant::now()) {
                 self.set_stalled(false);
             }
@@ -246,6 +251,11 @@ impl Link {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.notify_closed();
+    }
+
+    /// 读取线程与唤醒探测都可能发现连接中断，只通知一次。
+    fn notify_closed(&self) {
         let hook = (self.on_close.lock())
             .unwrap_or_else(PoisonError::into_inner)
             .take();
@@ -274,8 +284,7 @@ impl Link {
     }
 
     fn check_progress(&self, now: Instant, probed: &mut Option<Instant>) -> bool {
-        let heard = *self.heard.lock().unwrap_or_else(PoisonError::into_inner);
-        let (stalled, probe) = check(heard, probed, now);
+        let (stalled, probe) = check(*self.lock_heard(), probed, now);
         if stalled || self.write_blocked(now) {
             self.set_stalled(true);
         }
@@ -308,20 +317,11 @@ impl Link {
                 probed = None;
                 continue;
             }
-            // 先取当前时刻，再读 `heard`：两次读取之间到达的帧使 `heard` 不早于 `now`，不会
-            // 被当作探测之前收到的帧。
+            // 先取当前时刻再读 `heard`，以免把两次读取之间到达的帧当作探测前收到的帧。
             let now = Instant::now();
-            let probe = link.check_progress(now, &mut probed);
             // 探测复用有界写入队列，检查线程不等待管道，每轮只保留一次探测。
-            if probe && let Ok((id, _)) = link.reserve() {
-                if link
-                    .enqueue(kind::PING, id, Vec::new(), now + PROBE, &|| false)
-                    .is_ok()
-                {
-                    ping = Some(id);
-                } else {
-                    link.forget(id);
-                }
+            if link.check_progress(now, &mut probed) {
+                ping = link.ping(now + PROBE).map(|(id, _)| id);
             }
         }
     }
@@ -484,7 +484,7 @@ impl Connection {
         reply.finish()
     }
 
-    /// 设置连接意外中断（对端退出、`ssh` 因网络中断结束）时调用的函数，在读取应答的线程上
+    /// 设置连接意外中断（对端退出、`ssh` 中断、唤醒探测超时）时调用的函数，在后台线程上
     /// 调用一次；本程序主动断开时不调用。已有的函数被替换。
     pub fn on_close(&self, hook: impl FnOnce() + Send + 'static) {
         *(self.link.on_close.lock()).unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));

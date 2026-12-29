@@ -7,12 +7,19 @@ use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEn
 /// 维基链接 `[[名字]]` 的地址前缀，其后是名字（可以带 `#标题`）：按文件名查找，不是路径。
 pub const WIKI: &str = "\u{1}wiki:";
 
-/// 解析时启用的扩展：GFM 的表格、删除线、任务列表、提示块，以及脚注、公式和维基链接。文首的
-/// YAML 由 [`parse`] 处理。
+/// 标记前紧邻奇数个反斜杠时，标记按普通文字处理。
+pub(super) fn escaped(before: &str) -> bool {
+    before.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
+}
+
+/// 启用表格、删除线、任务列表、提示块、上下标、脚注、公式和维基链接。
+/// 文首的 YAML 由 [`parse`] 处理。
 pub(super) fn options() -> Options {
     Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_SUBSCRIPT
+        | Options::ENABLE_SUPERSCRIPT
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_GFM
         | Options::ENABLE_MATH

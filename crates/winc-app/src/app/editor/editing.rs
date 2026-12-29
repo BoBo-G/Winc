@@ -398,8 +398,8 @@ impl App {
 
     /// 返回编辑区内容的总高度（逻辑像素），供滚动条使用：可滚动的距离加一屏高度。
     pub(in crate::app) fn content_height(&self) -> f32 {
-        editor_content_height(
-            self.row_count(),
+        scroll_content_height(
+            self.max_scroll_line(),
             self.scroll_track().h,
             self.fonts.line_height,
         )
@@ -625,6 +625,16 @@ impl App {
             Some(html) => self.clipboard.set_html(html, text, whole_line),
             None => self.clipboard.set_text(text, whole_line),
         };
+        self.finish_clipboard_write(written)
+    }
+
+    /// 同时把富文本 `html` 和纯文本回退 `text` 写入剪贴板（用于只读 Markdown 预览复制表格）。
+    pub(in crate::app) fn set_clipboard_rich_html(&mut self, text: String, html: String) -> bool {
+        let written = self.clipboard.set_rich_html(html, text);
+        self.finish_clipboard_write(written)
+    }
+
+    fn finish_clipboard_write(&mut self, written: bool) -> bool {
         if written {
             self.forget_remote_copy();
         } else {
@@ -670,6 +680,21 @@ impl App {
 
     /// 复制选区（`cut` 为 `true` 时剪切）；没有选区时操作光标所在的整行。
     pub(in crate::app) fn copy(&mut self, cut: bool) {
+        // 日志面板与编辑器可同时显示，优先按焦点复制详情选区或完整提交号。
+        if self.log_focused() {
+            if cut {
+                return;
+            }
+            match self.log_selected_text() {
+                Some(text) => {
+                    if self.try_copy_text(text) {
+                        self.flash(t!("editor-selection-copied"));
+                    }
+                }
+                None => self.press_log(crate::app::git::log::LogTarget::CopyOid),
+            }
+            return;
+        }
         // 三栏合并左右只读栏有选区时复制该选区（只读，剪切不修改）。
         if self.copy_merge_side() {
             return;
@@ -681,30 +706,20 @@ impl App {
             }
             return;
         }
-        // 日志标签：详情中有选中文字时复制选中的文字，否则复制选中提交的完整提交号，
-        // 效果同点击详情中的提交号。
-        if self.log_focused() {
-            if cut {
-                return;
-            }
-            match self.log_selected_text() {
-                Some(text) => {
-                    self.set_clipboard(text, false);
-                    self.flash(t!("editor-selection-copied"));
-                }
-                None => self.press_log(crate::app::git::log::LogTarget::CopyOid),
-            }
-            return;
-        }
         // 表格：复制选中的单元格（表格只读，剪切也只复制）。
         if self.table_focused() {
             self.copy_table();
             return;
         }
-        // 预览中只复制选中的文字（预览只读，剪切也只复制）。
+        // 预览中只复制选中的文字（预览只读，剪切也只复制）；若选区包含表格，同时写入富文本 HTML。
         if self.markdown_focused() {
             if let Some(text) = self.markdown_selected_text() {
-                self.set_clipboard(text, false);
+                match self.markdown_selected_table_html() {
+                    Some(html) => {
+                        self.set_clipboard_rich_html(text, html);
+                    }
+                    None => self.set_clipboard(text, false),
+                }
                 self.flash(t!("editor-selection-copied"));
             }
             return;
@@ -743,7 +758,12 @@ impl App {
             content.push_str(doc.line_ending.as_str());
         }
 
-        let html = self.build_copy_html(&[range], content.len());
+        let html = if self.markdown_live() {
+            winc_preview::markdown::to_html::markdown_source_table_html(&content)
+                .or_else(|| self.build_copy_html(&[range], content.len()))
+        } else {
+            self.build_copy_html(&[range], content.len())
+        };
         if self.set_clipboard_code(content, html, whole_line) && cut {
             self.run(if whole_line {
                 Command::DeleteLine

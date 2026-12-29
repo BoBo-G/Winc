@@ -24,6 +24,7 @@ impl App {
     /// 返回命令 `command` 的菜单项文字。
     pub(crate) fn menu_label(&self, command: MenuCommand) -> MenuLabel {
         match command {
+            MenuCommand::SearchTool(tool) => MenuLabel::plain(self.panel_tool_label(tool)),
             MenuCommand::PageOption(i) => {
                 let target = self.overlays.context_menu.as_ref().map(|menu| &menu.target);
                 match target {
@@ -39,6 +40,27 @@ impl App {
             }
             MenuCommand::PluginContribution(index) => {
                 MenuLabel::plain(self.plugin_menu_title(index))
+            }
+            MenuCommand::Font(i) | MenuCommand::FallbackFont(i)
+                if winc_i18n::locale() == winc_i18n::Locale::ZhCn =>
+            {
+                // 保留主名供检索和区分同名字体。写入配置仍使用字体索引对应的主名。
+                let Some(family) = cpui_render::installed_fonts().get(i) else {
+                    return MenuLabel::plain("");
+                };
+                let alias = family.aliases.iter().find(|name| {
+                    name.as_str() != family.name
+                        && name.chars().any(|c| matches!(c, '㐀'..='䶿' | '一'..='鿿'))
+                        && !name.chars().any(|c| matches!(c, 'ぁ'..='ヿ' | '가'..='힣'))
+                });
+                MenuLabel {
+                    title: alias.map_or_else(
+                        || family.name.clone(),
+                        |name| format!("{name} ({})", family.name),
+                    ),
+                    subtitle: None,
+                    tooltip: None,
+                }
             }
             MenuCommand::Locale(i) => MenuLabel::plain(
                 self.locale_choices()
@@ -126,7 +148,10 @@ impl App {
             // 块把手菜单里的各项：标题随操作而定。
             MenuCommand::MarkdownBlock(op) => MenuLabel::plain(op.label()),
             MenuCommand::GroupFolder(i, j) => self.group_folder_label(i, j),
-            MenuCommand::ShowTab(i) | MenuCommand::CompareWithTab(i) => self.tab_list_label(i),
+            MenuCommand::ShowTab(i) => self.tab_list_label(i),
+            MenuCommand::CompareWithTab(id) => self
+                .tab_index(id)
+                .map_or_else(|| MenuLabel::plain(""), |i| self.tab_list_label(i)),
             MenuCommand::ShowTableSheet(i) => {
                 let name = self
                     .active_table()
@@ -140,8 +165,8 @@ impl App {
                     MenuLabel::plain(name)
                 }
             }
-            MenuCommand::CompareWithActive => {
-                let name = self.editor.active().map(|doc| doc.name().into_owned());
+            MenuCommand::CompareWithActive(id) => {
+                let name = self.editor.document(id).map(|doc| doc.name().into_owned());
                 let name = name.unwrap_or_default();
                 MenuLabel::plain(&t!("menu-compare-with-tab", name = name))
             }
@@ -243,20 +268,17 @@ impl App {
                 MenuLabel::plain(key)
             }
             MenuCommand::PickSearchHistory(i) => {
-                let title = self
-                    .state
-                    .search_history
-                    .get(i)
-                    .map(|q| {
-                        let single: String =
-                            q.chars().map(|c| if c == '\n' { '↵' } else { c }).collect();
-                        if single.chars().count() > 48 {
-                            format!("{}…", single.chars().take(48).collect::<String>())
-                        } else {
-                            single
-                        }
-                    })
-                    .unwrap_or_default();
+                let target = self.overlays.context_menu.as_ref().map(|menu| &menu.target);
+                let Some(MenuTarget::SearchHistory(_, queries)) = target else {
+                    return MenuLabel::plain("");
+                };
+                let query = queries.get(i).map_or("", String::as_str);
+                let text = crate::field::single_line(query);
+                let mut chars = text.chars();
+                let mut title: String = chars.by_ref().take(48).collect();
+                if chars.next().is_some() {
+                    title.push('…');
+                }
                 MenuLabel {
                     title,
                     subtitle: None,

@@ -558,7 +558,15 @@ impl App {
                 }
                 // 以输入法在按键时直接提交的文字（如拼音输入法下的中文标点）代替按键本身的字符。
                 #[cfg(target_os = "macos")]
-                let event = crate::macos::with_inserted_text(event);
+                let event = {
+                    let Some((event, modifiers)) = crate::macos::with_inserted_text(event) else {
+                        return;
+                    };
+                    if let Some(state) = modifiers {
+                        self.modifiers_changed(state);
+                    }
+                    event
+                };
                 self.on_key(&event);
             }
             WindowEvent::Ime(ime) => self.on_ime(ime),
@@ -759,7 +767,7 @@ impl App {
             UserEvent::CopyError(text) => self.set_clipboard(text, false),
             UserEvent::RemoteStage => self.remote_stage_changed(),
             UserEvent::RemoteHealth => self.request_redraw(),
-            UserEvent::RemoteClosed(target) => self.remote_closed(&target),
+            UserEvent::RemoteClosed(target) => self.check_remote(Some(&target)),
             UserEvent::PortForwarded(done) => self.port_forwarded(*done),
             UserEvent::RemoteShells => {
                 self.relayout();
@@ -821,7 +829,7 @@ impl App {
             UserEvent::GitForcePush => self.run_git_sync(true),
             UserEvent::GitForcePushDialog => self.submit_forced_push(),
             UserEvent::GitCommitTodo(ok) => self.todo_confirmed(ok),
-            UserEvent::GitPushConfirmed(intent, never) => self.push_confirmed(intent, never),
+            UserEvent::GitSyncConfirmed(never) => self.sync_confirmed(never),
             UserEvent::GitShowLog => self.git_show_log(),
             UserEvent::GitOutput => self.refresh_git_output(),
             UserEvent::GitProgress => self.clone_progressed(),
@@ -836,7 +844,12 @@ impl App {
                 self.git_commit_and_sync();
             }
             UserEvent::GitUndoCommit => self.undo_last_commit(),
-            UserEvent::ReplaceAllConfirmed(total) => self.replace_all_confirmed(total),
+            UserEvent::ReplaceAllConfirmed(version, replacement) => {
+                self.replace_all_confirmed(version, replacement)
+            }
+            UserEvent::ClearListedBookmarks(first, digest) => {
+                self.clear_listed_bookmarks(first, digest)
+            }
             UserEvent::RunApproved(plan) => self.approved_run(plan.0, plan.1),
             UserEvent::Debug => self.poll_debug(),
             UserEvent::DebugApproved(entry) => self.approved_debug(*entry),
@@ -1024,6 +1037,8 @@ impl App {
             #[cfg(target_os = "macos")]
             UserEvent::NativeText(text) => self.insert_native_text(text),
             #[cfg(target_os = "macos")]
+            UserEvent::DirectTouch(touch) => self.on_touch(touch),
+            #[cfg(target_os = "macos")]
             UserEvent::LookUp => {
                 if let (Some((text, (x, y), size)), Some(window)) =
                     (self.look_up_target(), &self.window.handle)
@@ -1057,7 +1072,12 @@ impl App {
             UserEvent::CommandMenu(tag) => self.run_command_menu(tag),
             #[cfg(not(target_os = "macos"))]
             UserEvent::CommandMenu(_) => {}
-            UserEvent::Delete(paths, permanent) => self.delete_entries(&paths, permanent),
+            UserEvent::Delete(paths, permanent) => {
+                // 询问期间工作区可能发生变化，不能再删除已移出工作区或成为根目录的项目。
+                if paths.iter().all(|p| self.can_delete_entry(p)) {
+                    self.delete_entries(paths, permanent);
+                }
+            }
             UserEvent::DeleteTheme(path) => self.delete_theme(&path),
             UserEvent::Formatted => self.poll_formatting(),
             UserEvent::HttpDone => self.poll_http(),

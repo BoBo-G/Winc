@@ -1,6 +1,17 @@
-//! 差异视图的几何布局与横向滚动范围计算。
+//! 差异视图的几何布局与滚动范围计算。
 
 use super::*;
+
+/// 展开靠近文件末尾的折叠段后，允许其后的改动留在视口顶部。滚动条和滚动限制共用此范围。
+pub(crate) fn diff_max_scroll(view: &DiffView, height: f32, line_height: f32) -> f64 {
+    let normal = winc_layout::editor_max_scroll(view.scroll_rows().max(1), height, line_height);
+    let last = view
+        .open_folds
+        .iter()
+        .rev()
+        .find(|(gap, _)| *gap < view.hunks.len());
+    last.map_or(normal, |&(gap, _)| normal.max(view.hunk_pos(gap)))
+}
 
 /// 差异的横向滚动范围，以及两侧水平滚动条的轨道。
 ///

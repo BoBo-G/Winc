@@ -65,6 +65,7 @@ const SYNTAX_KEYS: [&str; super::SYNTAX_COUNT] = [
     "attribute",
     "escape",
     "macro",
+    "variant",
 ];
 /// `colors.ansi` 的键，顺序同 `Tokens::ansi`。
 pub const ANSI_KEYS: [&str; 16] = [

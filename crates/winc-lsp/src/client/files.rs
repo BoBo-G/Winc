@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use globset::{GlobBuilder, GlobMatcher};
-use notify::event::EventKind;
+use notify::event::{EventKind, ModifyKind};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 
 pub use remote::{RemoteChange, RemoteFiles, RemoteReport, RemoteWatch};
@@ -67,6 +67,7 @@ impl Drop for StartGuard {
 const CREATE: u8 = 1;
 const CHANGE: u8 = 2;
 const DELETE: u8 = 4;
+const ALL_KINDS: u8 = CREATE | CHANGE | DELETE;
 
 /// 报告给服务器的变化类型，取值依据 LSP 规范的 `FileChangeType`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,11 +88,79 @@ impl Change {
     }
 }
 
+/// 监视路径保留主机上的写法；仅 Windows 另存忽略大小写的比较键。
+///
+/// 比较仍由 `Path` 按段进行，避免把同名开头的相邻目录当成子目录。登记的目录和每条变化都只
+/// 转换一次，匹配多个模式时复用。
+#[derive(Debug, Clone)]
+struct WatchPath {
+    original: PathBuf,
+    folded: Option<PathBuf>,
+}
+
+impl WatchPath {
+    fn new(path: PathBuf, windows: bool) -> Self {
+        let folded = windows.then(|| Self::windows_key(&path));
+        Self {
+            original: path,
+            folded,
+        }
+    }
+
+    /// 按单个字符转大写，避免词尾 Σ 的上下文规则，也不把一个字符展开成多个字符。
+    /// 例如 `İ` 和 `i` 后接组合点仍是两个不同的名字。
+    fn windows_key(path: &Path) -> PathBuf {
+        let Some(text) = path.to_str().filter(|text| !text.is_ascii()) else {
+            return path.as_os_str().to_ascii_uppercase().into();
+        };
+        let mut key = String::with_capacity(text.len());
+        for c in text.chars() {
+            let mut upper = c.to_uppercase();
+            key.push(match (upper.next(), upper.next()) {
+                (Some(one), None) => one,
+                _ => c,
+            });
+        }
+        key.into()
+    }
+
+    fn key(&self) -> &Path {
+        self.folded.as_deref().unwrap_or(&self.original)
+    }
+
+    fn starts_with(&self, base: &Self) -> bool {
+        self.key().starts_with(base.key())
+    }
+
+    /// 保留相对路径的原始写法。前缀大小写不一致时按段跳过，转换大小写可能改变字节数。
+    fn strip_prefix(&self, base: &Self) -> Option<&Path> {
+        if let Ok(relative) = self.original.strip_prefix(&base.original) {
+            return Some(relative);
+        }
+        if self.folded.is_none() || !self.starts_with(base) {
+            return None;
+        }
+        let mut parts = self.original.components();
+        for _ in &base.original {
+            parts.next()?;
+        }
+        Some(parts.as_path())
+    }
+}
+
+impl PartialEq for WatchPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for WatchPath {}
+
 /// 一条监视模式：起点目录、相对于起点的 glob 和要报告的变化类型。
 #[derive(Clone)]
 struct Rule {
     /// 起点目录。
-    base: PathBuf,
+    base: WatchPath,
     /// 相对于起点、以 `/` 分隔的路径要匹配的 glob。
     glob: GlobMatcher,
     /// glob 是否涉及起点以下的子目录。
@@ -104,8 +173,7 @@ impl Rule {
     /// 解码一个 `FileSystemWatcher`。字符串模式不是绝对路径时以服务器根目录 `root` 为起点。
     /// `remote` 为服务器所在的远端主机，本机时为 `None`。
     fn parse(watcher: Value<'_>, root: &Path, remote: Option<&dyn RemoteFiles>) -> Option<Rule> {
-        let kinds = (watcher.field("kind").and_then(Value::number::<u8>))
-            .unwrap_or(CREATE | CHANGE | DELETE);
+        let kinds = (watcher.field("kind").and_then(Value::number::<u8>)).unwrap_or(ALL_KINDS);
         let pattern = watcher.field("globPattern")?;
         let (base, glob) = match pattern.string() {
             Some(text) => split(&text, root, remote),
@@ -118,14 +186,15 @@ impl Rule {
                 )
             }
         };
+        let windows = remote::windows(remote);
         let matcher = GlobBuilder::new(&glob)
             .literal_separator(true)
-            .case_insensitive(remote::windows(remote))
+            .case_insensitive(windows)
             .build()
             .ok()?
             .compile_matcher();
         Some(Rule {
-            base,
+            base: WatchPath::new(base, windows),
             recursive: glob.contains('/') || glob.contains("**"),
             glob: matcher,
             kinds,
@@ -133,12 +202,11 @@ impl Rule {
     }
 
     /// `path` 是否落在起点以下且与 glob 匹配。
-    fn matches(&self, path: &Path) -> bool {
-        let Ok(relative) = path.strip_prefix(&self.base) else {
+    fn matches(&self, path: &WatchPath) -> bool {
+        let Some(relative) = path.strip_prefix(&self.base) else {
             return false;
         };
-        let parts: Vec<_> = relative.iter().map(|part| part.to_string_lossy()).collect();
-        !parts.is_empty() && self.glob.is_match(parts.join("/"))
+        !relative.as_os_str().is_empty() && self.glob.is_match(relative)
     }
 }
 
@@ -176,15 +244,18 @@ fn split(pattern: &str, root: &Path, remote: Option<&dyn RemoteFiles>) -> (PathB
     (PathBuf::from(base), parts[literal..].join("/"))
 }
 
-/// 一个受系统监视的目录。
+/// 本机和远端按相同的目录与递归范围复用监视。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Watched {
-    /// 模式中写的目录。
-    base: PathBuf,
-    /// 解析符号链接后的真实路径，与 `base` 相同时为 `None`。系统按真实路径报告变化。
-    real: Option<PathBuf>,
-    /// 是否连同子目录一起监视。
+struct Target {
+    base: WatchPath,
     recursive: bool,
+}
+
+/// 一个受系统监视的目录。
+struct Watched {
+    target: Target,
+    /// 解析符号链接后的真实路径，与模式中的目录相同时为 `None`。系统按真实路径报告变化。
+    real: Option<PathBuf>,
 }
 
 /// 各登记的模式和据此监视的目录，供读取线程与监视线程共用。
@@ -199,22 +270,31 @@ struct Rules {
 impl Rules {
     /// 把系统报告的真实路径换回模式中写的路径。
     fn local(&self, path: PathBuf) -> PathBuf {
+        #[cfg(target_os = "macos")]
         for watched in &self.watched {
+            let base = &watched.target.base.original;
             if let Some(real) = &watched.real
-                && !path.starts_with(&watched.base)
+                && !path.starts_with(base)
                 && let Ok(rest) = path.strip_prefix(real)
             {
-                return watched.base.join(rest);
+                return base.join(rest);
             }
         }
         path
     }
 
     /// 返回与 `path` 匹配的各模式要报告的 `WatchKind` 位之并。
-    fn kinds(&self, path: &Path) -> u8 {
-        (self.registered.iter().flat_map(|(_, rules)| rules))
-            .filter(|rule| rule.matches(path))
-            .fold(0, |kinds, rule| kinds | rule.kinds)
+    fn kinds(&self, path: &WatchPath) -> u8 {
+        let mut kinds = 0;
+        for rule in self.registered.iter().flat_map(|(_, rules)| rules) {
+            if rule.kinds & !kinds != 0 && rule.matches(path) {
+                kinds |= rule.kinds;
+                if kinds == ALL_KINDS {
+                    break;
+                }
+            }
+        }
+        kinds
     }
 }
 
@@ -222,22 +302,28 @@ impl Rules {
 ///
 /// 包含服务器根目录 `root` 的上级目录只监视这一层：递归监视会把根目录之外的整棵上级目录树都登记
 /// 到系统，有的系统按目录计数，会占满监视名额。
-fn plan(rules: &[(String, Vec<Rule>)], root: &Path) -> Vec<(PathBuf, bool)> {
-    let mut wanted: Vec<(PathBuf, bool)> = (rules.iter().flat_map(|(_, rules)| rules))
+fn plan(rules: &[(String, Vec<Rule>)], root: &WatchPath) -> Vec<Target> {
+    let mut wanted: Vec<_> = (rules.iter().flat_map(|(_, rules)| rules))
         .map(|rule| {
-            let above = root.starts_with(&rule.base) && rule.base != root;
-            (rule.base.clone(), rule.recursive && !above)
+            let above = root != &rule.base && root.starts_with(&rule.base);
+            Target {
+                base: rule.base.clone(),
+                recursive: rule.recursive && !above,
+            }
         })
         .collect();
     // 同一目录递归的排在前面，去重时保留它。
-    wanted.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-    wanted.dedup_by(|next, kept| next.0 == kept.0);
-    let covered = |(dir, _): &(PathBuf, bool), all: &[(PathBuf, bool)]| {
-        all.iter()
-            .any(|(other, recursive)| *recursive && other != dir && dir.starts_with(other))
-    };
-    let all = wanted.clone();
-    wanted.retain(|item| !covered(item, &all));
+    wanted.sort_by(|a, b| {
+        a.base
+            .key()
+            .cmp(b.base.key())
+            .then(b.recursive.cmp(&a.recursive))
+    });
+    // 按路径段排序后，递归目录覆盖的子目录连续，始终与最后保留的目录比较。
+    wanted.dedup_by(|next, kept| match kept.recursive {
+        true => next.base.starts_with(&kept.base),
+        false => next.base == kept.base,
+    });
     wanted
 }
 
@@ -386,7 +472,7 @@ impl FileWatch {
     fn start(&self) -> Option<mpsc::Sender<Work>> {
         let (work, inbox) = mpsc::channel();
         let mut worker = Worker {
-            root: self.root.clone(),
+            root: WatchPath::new(self.root.clone(), self.windows()),
             remote: self.remote.clone(),
             rules: Arc::clone(&self.rules),
             send: self.send.clone(),
@@ -416,7 +502,7 @@ impl Drop for FileWatch {
 
 /// 远端主机上的一项活跃或启动中的目录监视。
 struct FarWatch {
-    target: (PathBuf, bool),
+    target: Target,
     watch: Box<dyn RemoteWatch>,
     done: Arc<AtomicBool>,
 }
@@ -431,7 +517,7 @@ impl FarWatch {
 /// 监视线程的状态：系统监视器及合并变化所需的共享数据。
 struct Worker {
     /// 服务器根目录。
-    root: PathBuf,
+    root: WatchPath,
     /// 服务器所在的远端主机，本机时为 `None`。
     remote: Option<Arc<dyn RemoteFiles>>,
     /// 登记的模式和正在监视的目录。
@@ -530,32 +616,27 @@ impl Worker {
         let old = std::mem::take(&mut lock(&self.rules).watched);
         let mut kept = Vec::new();
         for watched in old {
-            if wanted.contains(&(watched.base.clone(), watched.recursive)) {
+            if wanted.contains(&watched.target) {
                 kept.push(watched);
             } else {
-                let _ = watcher.unwatch(watched.real.as_ref().unwrap_or(&watched.base));
+                let base = &watched.target.base.original;
+                let _ = watcher.unwatch(watched.real.as_ref().unwrap_or(base));
             }
         }
-        for (base, recursive) in wanted {
-            if kept
-                .iter()
-                .any(|w| w.base == base && w.recursive == recursive)
-            {
+        for target in wanted {
+            if kept.iter().any(|w| w.target == target) {
                 continue;
             }
-            let real = real_path(&base);
-            let dir = real.as_ref().unwrap_or(&base);
-            let watched = match recursive {
+            let base = &target.base.original;
+            let real = real_path(base);
+            let dir = real.as_ref().unwrap_or(base);
+            let watched = match target.recursive {
                 true => winc_watch::watch_tree(watcher, dir),
                 false => watcher.watch(dir, RecursiveMode::NonRecursive),
             };
             // 不存在的目录监视不了；之后再有登记变化时重试。
             if watched.is_ok() {
-                kept.push(Watched {
-                    base,
-                    real,
-                    recursive,
-                });
+                kept.push(Watched { target, real });
             }
         }
         lock(&self.rules).watched = kept;
@@ -567,7 +648,7 @@ impl Worker {
     ///
     /// 先开始新增的再停止多余的：启动要往返一次并遍历目录，期间原有的监视继续报告。没能开始或
     /// 已经结束的监视丢弃，之后再有登记变化时重试；超时后仍在启动中的监视予以保留。
-    fn adjust_remote(&mut self, remote: &dyn RemoteFiles, wanted: &[(PathBuf, bool)]) -> bool {
+    fn adjust_remote(&mut self, remote: &dyn RemoteFiles, wanted: &[Target]) -> bool {
         self.far.retain(FarWatch::active);
         let epoch = {
             let mut state = lock(&self.wait.0);
@@ -602,7 +683,7 @@ impl Worker {
                     let _ = work.send(Work::Remote(change));
                 }
             });
-            if let Ok(watch) = remote.watch(&item.0, item.1, report) {
+            if let Ok(watch) = remote.watch(&item.base.original, item.recursive, report) {
                 self.far.push(FarWatch {
                     target: item.clone(),
                     watch,
@@ -650,9 +731,11 @@ impl Batch {
         if matches!(event.kind, EventKind::Access(_)) {
             return;
         }
-        let arrived = winc_watch::arrived(&event.kind);
-        for path in event.paths {
-            *self.paths.entry(path).or_default() |= arrived;
+        // 同批内连续改名时，以最后一次改名的方向为准，普通修改保留先前的新建标记。
+        let rename = matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)));
+        for (index, path) in event.paths.into_iter().enumerate() {
+            let arrived = self.paths.entry(path).or_default();
+            *arrived = winc_watch::arrived(&event.kind, index) || (!rename && *arrived);
         }
     }
 
@@ -661,6 +744,7 @@ impl Batch {
         match change {
             RemoteChange::Started => {}
             RemoteChange::Path { path, arrived } => {
+                // 远端同批消息无序，普通变化也可能来自改名前的路径。
                 *self.paths.entry(path).or_default() |= arrived;
             }
             RemoteChange::Lost => self.lost = true,
@@ -678,11 +762,12 @@ fn notification(
     batch: Batch,
     remote: Option<&dyn RemoteFiles>,
 ) -> Option<String> {
-    let mut paths: Vec<(PathBuf, bool, u8)> = {
+    let windows = remote::windows(remote);
+    let mut paths: Vec<(WatchPath, bool, u8)> = {
         let rules = lock(rules);
         (batch.paths.into_iter())
             .filter_map(|(path, arrived)| {
-                let path = rules.local(path);
+                let path = WatchPath::new(rules.local(path), windows);
                 let kinds = rules.kinds(&path);
                 (kinds != 0).then_some((path, arrived, kinds))
             })
@@ -691,23 +776,38 @@ fn notification(
     if paths.is_empty() {
         return None;
     }
-    paths.sort();
-    let names: Vec<&Path> = paths.iter().map(|(path, ..)| path.as_path()).collect();
+    // 多项监视可能以不同大小写报告同一文件。新建或改名到这里的路径优先，保留其原始写法。
+    paths.sort_unstable_by(|a, b| {
+        a.0.key()
+            .cmp(b.0.key())
+            .then(b.1.cmp(&a.1))
+            .then_with(|| a.0.original.cmp(&b.0.original))
+    });
+    let names = paths.iter().map(|(path, ..)| path.original.as_path());
     let exist = match remote {
-        Some(remote) => remote.exist(&names),
-        None => (names.iter())
+        Some(remote) => remote.exist(&names.collect::<Vec<_>>()),
+        None => names
             .map(|path| std::fs::symlink_metadata(path).is_ok())
             .collect(),
     };
     let mut out = String::new();
+    let mut created = None;
     for (&(ref path, arrived, kinds), exists) in paths.iter().zip(exist) {
         let change = match exists {
             false => Change::Deleted,
-            true if arrived => Change::Created,
+            true if arrived => {
+                created = Some(path);
+                Change::Created
+            }
+            // 只改大小写时，原路径仍能访问。已收到目标的通知就不再把原路径当成修改。
+            // 两条都标为新建时（如旧版远端的改名通知）无法判定方向，保留两个原始路径。
+            true if created == Some(path) => continue,
             true => Change::Changed,
         };
-        let uri = remote::uri(remote, path).filter(|_| kinds & change.kind() != 0);
-        let Some(uri) = uri else {
+        if kinds & change.kind() == 0 {
+            continue;
+        }
+        let Some(uri) = remote::uri(remote, &path.original) else {
             continue;
         };
         out.push_str(if out.is_empty() { "" } else { "," });
@@ -722,6 +822,5 @@ fn notification(
     })
 }
 
-// 测试中的路径按 Unix 写法。
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;

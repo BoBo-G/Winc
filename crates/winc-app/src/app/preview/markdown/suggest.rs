@@ -7,6 +7,7 @@
 //! 输入的文字仍写入文档，列表只处理 ↑↓、回车、Tab 和 Esc。模糊匹配的文件来自快速打开的文件表，
 //! 不另外遍历磁盘。
 
+use winc_keymap::{Action, KeyCode, Mods, Stroke};
 use winc_preview::markdown::paragraph::Target;
 use winit::keyboard::{Key, NamedKey};
 
@@ -273,16 +274,35 @@ impl App {
         Some((doc.id, doc.revision, start, kind, query))
     }
 
-    /// 列表画出来了时处理不带修饰键的 ↑↓（换选中的一项）、回车和 Tab（写入）、Esc（关掉），
-    /// 返回是否处理了这个键。
+    /// 只在快捷键仍绑定到上下移动时用它选择代码补全候选。此时 Vim 映射、插件和
+    /// 两段组合键已经优先处理过。
+    pub(in crate::app) fn suggest_shortcut(&mut self, stroke: Stroke, actions: &[Action]) -> bool {
+        if stroke.mods != Mods::CTRL
+            || !matches!(stroke.key, KeyCode::Char('p' | 'n'))
+            || !matches!(
+                self.preview.markdown.suggest.at,
+                Some((_, _, Kind::LanguageServer))
+            )
+        {
+            return false;
+        }
+        let key = match actions.first() {
+            Some(Action::CursorUp) => NamedKey::ArrowUp,
+            Some(Action::CursorDown) => NamedKey::ArrowDown,
+            _ => return false,
+        };
+        self.suggest_key(&Key::Named(key))
+    }
+
+    /// 处理列表的方向键、回车、Tab 和 Esc，返回是否已处理。
     ///
     /// 输入法正在组字、Vim 不在插入模式时不接管：按键交给输入法和 Vim。
     pub(in crate::app) fn suggest_key(&mut self, key: &Key) -> bool {
-        let m = self.pointer.modifiers;
-        let modified = m.shift_key() || m.control_key() || m.alt_key() || m.super_key();
-        let shown = self.hits.suggest_card.is_some();
-        let composing = !self.preedit_at(Focus::Editor).is_empty();
-        if self.focus != Focus::Editor || !shown || modified || composing || !self.vim_typing() {
+        if self.hits.suggest_card.is_none()
+            || self.focus != Focus::Editor
+            || !self.preedit_at(Focus::Editor).is_empty()
+            || !self.vim_typing()
+        {
             return false;
         }
         if matches!(

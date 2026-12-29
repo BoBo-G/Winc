@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
-use notify::event::{EventKind, ModifyKind};
+use notify::event::{EventKind, ModifyKind, RenameMode};
 use notify::{ErrorKind, RecursiveMode, Watcher as _};
 
 /// 两次要求重新扫描之间的最短间隔（秒）。
@@ -223,12 +223,17 @@ fn watch_subtree(
     Ok(())
 }
 
-/// 系统通知是否表示路径新建或改名到这里。
-pub fn arrived(kind: &EventKind) -> bool {
-    matches!(
-        kind,
-        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_))
-    )
+/// 系统通知中的第 `index` 条路径（从 0 起）是否为新建或改名的目标。
+///
+/// 一条通知同时包含改名前后的路径时，第二条才是目标。系统未区分方向时沿用新建标记，
+/// 接收端按路径是否仍然存在判断删除。
+pub fn arrived(kind: &EventKind, index: usize) -> bool {
+    match kind {
+        EventKind::Modify(ModifyKind::Name(RenameMode::From)) => false,
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => index == 1,
+        EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(_)) => true,
+        _ => false,
+    }
 }
 
 /// 判断一次通知要做的事；打开、读取文件不算变化，没有消息要发送。
@@ -249,13 +254,19 @@ fn classify_mapped(
             event
                 .paths
                 .iter()
-                .map(|path| {
+                .enumerate()
+                .map(|(index, path)| {
                     let mapped = real
                         .and_then(|real| path.strip_prefix(real).ok())
                         .filter(|_| !path.starts_with(base))
                         .map(|rest| base.join(rest));
                     let path = mapped.as_deref().unwrap_or(path);
-                    let mut message = vec![if arrived(&event.kind) { b'C' } else { b'P' }];
+                    let tag = if arrived(&event.kind, index) {
+                        b'C'
+                    } else {
+                        b'P'
+                    };
+                    let mut message = vec![tag];
                     message.extend_from_slice(&path_bytes(path));
                     message.push(0);
                     message

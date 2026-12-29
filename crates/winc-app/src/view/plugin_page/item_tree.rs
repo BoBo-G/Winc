@@ -183,7 +183,10 @@ fn draw_item(
     let arrow = item.expandable.then_some(f32::from(u8::from(look.open)));
     let icon = match &item.icon {
         Some(ItemIcon::File(name)) => Some(RowIcon::File(name)),
-        Some(ItemIcon::Folder) => Some(RowIcon::Folder(look.open)),
+        Some(ItemIcon::Folder) => Some(RowIcon::Folder {
+            name: &item.text,
+            open: look.open,
+        }),
         Some(ItemIcon::Image(_)) | None => None,
     };
     place.draw_lead(app, frame, arrow, icon);

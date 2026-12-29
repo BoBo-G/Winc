@@ -855,7 +855,7 @@ fn escape_prose(text: &str) -> String {
     out
 }
 
-/// 转义会被解析为标记的字符：反斜杠、`*`、反引号、`]`、`<`、`~`、`$`，以及不在词中的 `_`。
+/// 转义会被解析为标记的字符：反斜杠、`*`、反引号、`]`、`<`、`~`、`^`、`$`，以及不在词中的 `_`。
 ///
 /// 方括号只转义右边一个：`\[47\]` 会被当成公式的定界符，而左边没有对应的 `]` 的 `[` 不是链接。
 fn escape(text: &str) -> String {
@@ -866,7 +866,7 @@ fn escape(text: &str) -> String {
         let underscore = c == '_'
             && !(inside_word(i.checked_sub(1).and_then(|k| chars.get(k)))
                 && inside_word(chars.get(i + 1)));
-        if matches!(c, '\\' | '*' | '`' | ']' | '<' | '~' | '$') || underscore {
+        if matches!(c, '\\' | '*' | '`' | ']' | '<' | '~' | '^' | '$') || underscore {
             out.push('\\');
         }
         out.push(c);
@@ -880,7 +880,7 @@ fn trim_breaks(text: &str) -> &str {
     loop {
         let trimmed = (text.strip_prefix("\\\n").map(str::trim_start)).or_else(|| {
             text.strip_suffix('\\')
-                .filter(|t| !escaped(t))
+                .filter(|t| !super::syntax::escaped(t))
                 .map(str::trim_end)
         });
         match trimmed {
@@ -888,11 +888,6 @@ fn trim_breaks(text: &str) -> &str {
             None => return text,
         }
     }
-}
-
-/// `text` 末尾是否有奇数个反斜杠，即紧随其后的字符被转义。
-fn escaped(text: &str) -> bool {
-    text.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1
 }
 
 /// 属性字符串 `attrs` 的 `class` 属性中是否包含独立的类名 `wanted`。

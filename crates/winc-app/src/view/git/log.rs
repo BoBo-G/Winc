@@ -1047,7 +1047,7 @@ fn draw_list(
             app,
             frame,
             commit,
-            (author_x, (date_x, date_w), hash_x, row, show),
+            (author_x, date_x, hash_x, row, show),
             columns,
             now,
             list,
@@ -1123,7 +1123,7 @@ fn draw_author_and_time(
     app: &App,
     frame: &mut Frame<'_>,
     commit: &Commit,
-    (author_x, (date_x, date_w), hash_x, row, show): (f32, (f32, f32), f32, Rect, f32),
+    (author_x, date_x, hash_x, row, show): (f32, f32, f32, Rect, f32),
     columns: Columns,
     now: i64,
     list: Rect,
@@ -1132,15 +1132,20 @@ fn draw_author_and_time(
 ) {
     let p = &*app.palette;
     let (y, lh) = (row.y, row.h);
+    // 日期右对齐、头像左对齐。短日期空出的宽度留给同一行的作者，不移动列分隔线。
+    let time = columns.date.then(|| list_time(commit, now));
+    let time_x = time.as_ref().map_or(hash_x, |time| {
+        hash_x - frame.measure(Font::mono(app.fonts.ui_small), time)
+    });
     if let Some(author_w) = columns.author {
-        let clip = Rect::new(author_x, y, date_x - author_x - 8.0, lh).intersect(list);
+        let clip = Rect::new(author_x, y, (time_x - author_x - 8.0).max(0.0), lh).intersect(list);
         draw_avatar(app, frame, commit, (author_x + 8.0, y + lh / 2.0), clip);
         // 头像的可点击范围：宽 16 逻辑像素、高为整行，略大于头像本身。
         let avatar = Rect::new(author_x, y, 16.0, lh).intersect(list);
         hits.push((avatar, LogTarget::Avatar(i)));
         if show > 0.0 {
             // 按完全展开后的宽度截短，展开过程中由该列裁切，「…」的位置不随展开变化。
-            let room = author_w - AUTHOR_PAD;
+            let room = (author_w + (time_x - date_x) - AUTHOR_PAD).max(0.0);
             let name = truncate_end(frame, &commit.author, app.fonts.ui_small, room);
             let ink = p.text_muted.alpha(p.text_muted.a * show);
             ui_text_small(frame, app, author_x + 22.0, row, &name, ink, clip);
@@ -1157,22 +1162,10 @@ fn draw_author_and_time(
             clip,
         );
     }
-    if !columns.date {
-        return;
+    if let Some(time) = time {
+        let clip = Rect::new(time_x, y, hash_x - time_x, lh).intersect(list);
+        mono(app, frame, (time_x, row), &time, p.text_dim, clip);
     }
-    // 等宽字体、右对齐，使各行的时、分逐位对齐（见 `list_time`）。
-    let time = list_time(commit, now);
-    // 作者一列在时间左边让出 8：较长的写法（英文的「Yesterday」）可以伸进这一段。
-    let clip = Rect::new(date_x - 8.0, y, date_w + 8.0, lh).intersect(list);
-    let w = frame.measure(Font::mono(app.fonts.ui_small), &time);
-    mono(
-        app,
-        frame,
-        (date_x + date_w - w, row),
-        &time,
-        p.text_dim,
-        clip,
-    );
 }
 
 /// 算出时间一列的宽度（逻辑像素）：列表中时间各种写法（今天、昨天、今年、往年）里最宽的一种，

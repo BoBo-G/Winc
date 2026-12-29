@@ -26,8 +26,11 @@ pub const PYTHON: &[(&str, &str)] = &[
 /// 按用户的登录 shell 设置环境变量和参数、启动它并注入上面各脚本的脚本；第一个参数是脚本所在
 /// 的目录。用于 WSL 发行版和远端主机。
 pub const LAUNCH: &[(&str, &str)] = &[("wsl.sh", include_str!("../shell/wsl.sh"))];
-/// Bash 和 Zsh 共用的远端打开命令。
-const REMOTE_OPEN: &[(&str, &str)] = &[("winc-open.sh", include_str!("../shell/winc-open.sh"))];
+/// Bash 和 Zsh 共用的远端打开命令，以及远端 `$BROWSER` 助手脚本。
+const REMOTE_OPEN: &[(&str, &str)] = &[
+    ("winc-open.sh", include_str!("../shell/winc-open.sh")),
+    ("winc-browser.sh", include_str!("../shell/winc-browser.sh")),
+];
 
 /// 远端主机上默认放集成脚本的目录，相对于用户的主目录：服务程序安装目录下的 `shell`。
 pub const REMOTE_DIR: &str = ".winc-server/shell";
@@ -40,6 +43,7 @@ pub const REMOTE_INSTALL: &str = concat!(
     r#"/*|[A-Za-z]:/*) d=$1 ;; *) d=$HOME/$1 ;; esac; d=$d/shell; shift; "#,
     r#"while [ $# -gt 1 ]; do f=$d/$1; tmp=$f.new.$$; "#,
     r#"mkdir -p "${f%/*}" && (set -C; printf %s "$2" > "$tmp") || exit 1; "#,
+    r#"case $1 in winc-browser.sh) chmod 700 "$tmp" || { rm -f "$tmp"; exit 1; } ;; esac; "#,
     r#"mv -f "$tmp" "$f" || { rm -f "$tmp"; exit 1; }; shift 2; done; printf %s "$d""#,
 );
 
@@ -47,15 +51,21 @@ pub const REMOTE_INSTALL: &str = concat!(
 /// 随机数，脚本报告命令行时附带它。
 pub const REMOTE_NONCE: &str = "@WINC_NONCE@";
 
+/// [`remote_command`] 中代表 `$BROWSER` 助手随机数的记号：与 [`REMOTE_NONCE`] 独立，仅用于
+/// 校验 `OSC 777;winc-open-url`，避免子进程借此伪造命令块或打开远端文件。
+pub const REMOTE_BROWSER_NONCE: &str = "@WINC_BROWSER_NONCE@";
+
 /// `sh -c` 的参数依次为脚本目录、提示符开关、Python 环境（开关或环境的目录）、指定的
-/// shell、远端打开开关和随机数。随机数必须放在最后，以免辅助进程误替换目录或程序名中的相同记号。
+/// shell、远端打开开关、网址打开随机数和主随机数。主随机数必须放在最后，以免辅助进程误替换
+/// 目录或程序名中的相同记号。
 const REMOTE_START: &str = concat!(
     r#"[ -n "$4" ] && export SHELL=$4; d=$1; "#,
     r#"[ -r "$d/wsl.sh" ] && "#,
     r#"{ [ "$2" = 0 ] && export WINC_PROMPT=0; "#,
     r#"case $3 in 0) export WINC_PYTHON=0 ;; 1) ;; "#,
     r#""~"*) export WINC_PYTHON_ENV="$HOME${3#"~"}" ;; *) export WINC_PYTHON_ENV="$3" ;; esac; "#,
-    r#"WINC_NONCE=$6 WINC_REMOTE_OPEN=$5 exec sh "$d/wsl.sh" "$d"; }; "#,
+    r#"[ "$5" = 1 ] && [ -x "$d/winc-browser.sh" ] && [ -n "$6" ] && [ -z "${BROWSER-}" ] && export BROWSER="$d/winc-browser.sh" WINC_BROWSER_NONCE="$6"; "#,
+    r#"WINC_NONCE=$7 WINC_REMOTE_OPEN=$5 exec sh "$d/wsl.sh" "$d"; }; "#,
     r#"exec "${SHELL:-/bin/sh}" -l"#,
 );
 
@@ -98,7 +108,7 @@ pub fn remote_command(
     let remote_open = u8::from(remote_open);
     let dir = single_quoted(dir);
     format!(
-        "exec sh -c '{REMOTE_START}' winc {dir} {prompt} {python} {shell} {remote_open} {REMOTE_NONCE}"
+        "exec sh -c '{REMOTE_START}' winc {dir} {prompt} {python} {shell} {remote_open} {REMOTE_BROWSER_NONCE} {REMOTE_NONCE}"
     )
 }
 
@@ -124,16 +134,17 @@ mod tests {
         // 整个脚本包在单引号里：其中不能有单引号；`!` 在 tcsh 的单引号里仍然引出历史。
         assert!(!REMOTE_START.contains(['\'', '!', '\n']));
         let command = remote_command(false, "1", None, true, "/srv/shell");
-        assert!(command.ends_with("' winc '/srv/shell' 0 '1' '' 1 @WINC_NONCE@"));
-        let chosen = remote_command(true, "0", Some("/it's/fish"), false, "/it's/@WINC_NONCE@");
         assert!(
-            chosen
-                .ends_with(r"' winc '/it'\''s/@WINC_NONCE@' 1 '0' '/it'\''s/fish' 0 @WINC_NONCE@")
+            command.ends_with("' winc '/srv/shell' 0 '1' '' 1 @WINC_BROWSER_NONCE@ @WINC_NONCE@")
         );
+        let chosen = remote_command(true, "0", Some("/it's/fish"), false, "/it's/@WINC_NONCE@");
+        assert!(chosen.ends_with(
+            r"' winc '/it'\''s/@WINC_NONCE@' 1 '0' '/it'\''s/fish' 0 @WINC_BROWSER_NONCE@ @WINC_NONCE@"
+        ));
         let names: Vec<_> = remote().map(|(name, _)| name).collect();
         assert!(names.contains(&"wsl.sh") && names.contains(&"zsh/.zshenv"));
-        assert!(names.contains(&"winc-open.sh"));
-        assert_eq!(names.len(), 8);
+        assert!(names.contains(&"winc-open.sh") && names.contains(&"winc-browser.sh"));
+        assert_eq!(names.len(), 9);
     }
 
     /// 集成脚本写到服务程序安装目录下的 `shell`：目录留空时是 `~/.winc-server`，`~/` 开头的
@@ -155,7 +166,16 @@ mod tests {
         ];
         for (root, folder) in cases {
             let output = std::process::Command::new("sh")
-                .args(["-c", REMOTE_INSTALL, "winc", root, "zsh/.zshenv", "content"])
+                .args([
+                    "-c",
+                    REMOTE_INSTALL,
+                    "winc",
+                    root,
+                    "zsh/.zshenv",
+                    "content",
+                    "winc-browser.sh",
+                    "#!/bin/sh\n",
+                ])
                 .env("HOME", &home)
                 .output()
                 .unwrap();
@@ -163,6 +183,12 @@ mod tests {
             assert_eq!(output.stdout, folder.as_os_str().as_encoded_bytes());
             let written = std::fs::read_to_string(folder.join("zsh/.zshenv"));
             assert_eq!(written.as_deref().ok(), Some("content"), "{root}");
+            let mode = std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(folder.join("winc-browser.sh"))
+                    .unwrap()
+                    .permissions(),
+            );
+            assert_eq!(mode & 0o777, 0o700, "{root}");
         }
         let _ = std::fs::remove_dir_all(&home);
     }

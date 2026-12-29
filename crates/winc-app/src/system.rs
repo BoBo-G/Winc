@@ -358,10 +358,7 @@ pub fn move_to_trash(path: &Path) -> io::Result<()> {
     {
         // WSL 发行版中的路径是网络路径，没有回收站：在发行版内直接删除，不交给系统再询问一次。
         if has_no_trash(path, true) {
-            return remove_many(vec![path.to_path_buf()])
-                .into_iter()
-                .next()
-                .map_or(Ok(()), |(_, result)| result);
+            return winc_backend::fs::remove_all(path);
         }
         crate::windows::move_to_recycle_bin(path)
     }
@@ -377,19 +374,7 @@ pub fn move_to_trash(path: &Path) -> io::Result<()> {
 }
 
 /// 批量永久删除 `paths` 中的各项：返回与 `paths` 顺序一致的结果。
-///
-/// Windows 上位于 WSL 发行版中的路径按发行版分组后在发行版内批量删除，避开文件共享无法删除
-/// Linux 符号链接的问题，同时减少跨系统往返。其余路径经 `winc_backend::fs::remove_all` 删除。
 pub fn remove_many(paths: Vec<std::path::PathBuf>) -> Vec<(std::path::PathBuf, io::Result<()>)> {
-    if !cfg!(windows) {
-        return paths
-            .into_iter()
-            .map(|path| {
-                let result = winc_backend::fs::remove_all(&path);
-                (path, result)
-            })
-            .collect();
-    }
     paths
         .into_iter()
         .map(|path| {
@@ -400,8 +385,7 @@ pub fn remove_many(paths: Vec<std::path::PathBuf>) -> Vec<(std::path::PathBuf, i
 }
 
 /// 批量把路径移到系统废纸篓（远端路径和 WSL 路径直接删除）：Windows 上使用默认废纸篓时，
-/// WSL 路径按发行版批量删除，多个本机路径走单次 `SHFileOperationW` 批量调用，避免大批量回滚或
-/// 删除时按文件逐个弹窗确认。
+/// 多个本机路径走单次 `SHFileOperationW` 调用，避免逐个弹窗确认。
 pub fn trash_many(
     paths: Vec<std::path::PathBuf>,
     trash: fn(&Path) -> io::Result<()>,
@@ -409,20 +393,14 @@ pub fn trash_many(
     #[cfg(windows)]
     if std::ptr::fn_addr_eq(trash, move_to_trash as fn(&Path) -> io::Result<()>) {
         let mut results = Vec::new();
-        let mut wsl_paths = Vec::new();
         let mut local_batch = Vec::new();
         for path in paths {
-            if winc_backend::is_remote(&path) {
+            if has_no_trash(&path, true) {
                 let res = winc_backend::fs::remove_all(&path);
                 results.push((path, res));
-            } else if has_no_trash(&path, true) {
-                wsl_paths.push(path);
             } else {
                 local_batch.push(path);
             }
-        }
-        if !wsl_paths.is_empty() {
-            results.extend(remove_many(wsl_paths));
         }
         if !local_batch.is_empty() {
             match crate::windows::move_all_to_recycle_bin(&local_batch) {

@@ -44,7 +44,7 @@ pub fn outline_position_label(position: winc_config::OutlinePosition) -> &'stati
     }
 }
 
-/// 返回把大纲移到 `position` 的菜单项的名字。
+/// 返回把大纲或「已打开的编辑器」移到 `position` 的菜单项的名字。
 pub fn outline_move_label(position: winc_config::OutlinePosition) -> &'static str {
     use winc_config::OutlinePosition::{Bottom, Right, Sidebar};
     match position {

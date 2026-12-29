@@ -15,9 +15,6 @@ pub(super) const LOG_SEEK_LIMIT: usize = 10_000;
 /// 用户可点击「定位到 HEAD」或按当前分支筛选。
 pub(super) const LOG_HEAD_SEEK_LIMIT: usize = 2_000;
 
-/// 第一批日志实测耗时达到该阈值且缺少 `commit-graph` 时，提示用户一键建立索引。
-const SLOW_LOG_THRESHOLD: Duration = Duration::from_secs(2);
-
 /// 自动读取更多历史以定位提交的目标。
 #[derive(Debug, Clone)]
 pub(super) enum SeekTarget {
@@ -135,9 +132,13 @@ impl App {
                     generation,
                     result,
                     stream,
+                } => self.log_commits_arrived(doc, generation, result, stream),
+                Loaded::LogMetadata {
+                    doc,
+                    generation,
                     unmerged,
-                    elapsed,
-                } => self.log_commits_arrived(doc, generation, result, stream, unmerged, elapsed),
+                    suggest_graph,
+                } => self.log_metadata_arrived(doc, generation, unmerged, suggest_graph),
                 Loaded::CommitGraph {
                     root,
                     cancel,
@@ -478,8 +479,6 @@ impl App {
         generation: u64,
         result: Result<Vec<Commit>, String>,
         stream: Option<RepositoryLog>,
-        unmerged: Option<std::collections::HashSet<String>>,
-        elapsed: Option<Duration>,
     ) {
         let Some(view) = self
             .git
@@ -490,55 +489,53 @@ impl App {
             return;
         };
         let arrival = view.finish(generation, result);
-        if matches!(arrival, Arrival::Applied { first: true }) {
-            view.unmerged = unmerged;
-        }
         // 结果已应用且尚未读取完毕时保留流，用于读取下一批；其余情况（作废、读取完毕、出错）移除。
         if let (Arrival::Applied { .. }, false, Some(stream)) = (arrival, view.complete, stream) {
             self.git.log.streams.insert(doc, (generation, stream));
         }
         match arrival {
-            Arrival::Applied { first } => {
-                if first {
-                    self.maybe_prompt_commit_graph(doc, elapsed);
-                }
-                self.log_batch_applied(doc, first);
-            }
+            Arrival::Applied { first } => self.log_batch_applied(doc, first),
             Arrival::Dropped => {}
             Arrival::Refetch => self.load_log(doc),
         }
     }
 
-    /// 第一批日志实测耗时较长（含超时失败）且本地仓库缺少 `commit-graph` 时，提示用户一键建立索引。
-    fn maybe_prompt_commit_graph(&mut self, doc: DocumentId, elapsed: Option<Duration>) {
-        if !elapsed.is_some_and(|d| d >= SLOW_LOG_THRESHOLD) {
+    /// 只向原来的日志补上合并标记，加载较慢且缺少索引的仓库每次会话只提示一次。
+    fn log_metadata_arrived(
+        &mut self,
+        doc: DocumentId,
+        generation: u64,
+        unmerged: Option<HashSet<String>>,
+        suggest_graph: bool,
+    ) {
+        // 隐藏的日志要等再次显示才刷新，此时版本号还没变化。
+        if self.git.log.dirty.contains(&doc) {
             return;
         }
-        let Some(root) = self
-            .log_document(doc)
-            .and_then(|d| d.log.as_deref())
-            .filter(|v| {
-                (!v.commits.is_empty() || v.error.is_some())
-                    && v.repositories.is_empty()
-                    && !v.query.skips_commits()
-            })
-            .and_then(|v| v.root.clone())
+        let Some(view) = self
+            .log_document_mut(doc)
+            .and_then(|d| d.log.as_deref_mut())
+            .filter(|view| view.generation() == generation)
         else {
             return;
         };
-        if winc_backend::is_remote(&root)
-            || self.git.log.commit_graph_prompted.contains(&root)
-            || self
-                .git
-                .log
-                .commit_graph_building
-                .as_ref()
-                .is_some_and(|(r, _)| r == &root)
-            || winc_editor::git::has_commit_graph(&root)
+        // 补标记期间翻页失败会清空提交，此时只保留建立索引的建议。
+        if !view.commits.is_empty() {
+            view.unmerged = unmerged;
+        }
+        let Some(root) = view.root.as_ref().filter(|_| suggest_graph).cloned() else {
+            return;
+        };
+        if self
+            .git
+            .log
+            .commit_graph_building
+            .as_ref()
+            .is_some_and(|(r, _)| r == &root)
+            || !self.git.log.commit_graph_prompted.insert(root.clone())
         {
             return;
         }
-        self.git.log.commit_graph_prompted.insert(root.clone());
         let name = self.log_repository_name(&root);
         self.notify_detailed(
             NoticeKind::Info,

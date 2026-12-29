@@ -93,6 +93,7 @@ close-confirm-window = 要关闭此窗口吗？
 net-proxy = 连不上代理服务器
 net-proxy-auth = 代理服务器要求认证
 net-certificate = 无法验证服务器的证书
+net-tls = 无法与服务器建立安全连接
 net-timeout = 连接超时
 net-network = 连不上服务器
 net-server = 服务器返回了错误

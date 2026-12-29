@@ -63,6 +63,88 @@ impl App {
         self.request_redraw();
     }
 
+    /// 提交「候选回退编码」（`files.fallbackEncodings`）并写回配置；空值清除配置。
+    pub(super) fn settings_commit_fallback_encodings(&mut self, value: Option<String>) {
+        let text = value.as_deref().unwrap_or("");
+        let mut out = Vec::new();
+        for part in text.split([',', '，', '、']) {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match winc_config::canonical_fallback_encoding(trimmed) {
+                Some(canonical) => {
+                    let s = canonical.to_owned();
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+                None => {
+                    self.settings.error = Some((
+                        Setting::FilesFallbackEncodings,
+                        t!("settings-files-fallback-encodings-invalid", value = trimmed),
+                    ));
+                    self.request_redraw();
+                    return;
+                }
+            }
+        }
+        self.settings_close_field();
+        let next = (!out.is_empty()).then_some(out);
+        if self.config.files_fallback_encodings != next {
+            self.config.files_fallback_encodings = next;
+            self.save_config();
+            self.apply_encoding_settings();
+        }
+        self.request_redraw();
+    }
+
+    /// 设置「默认编码」（`files.encoding`），写回配置并同步编辑器和解码器。
+    pub(in crate::app) fn set_files_encoding(&mut self, encoding: winc_editor::Encoding) {
+        let next = (encoding != winc_editor::Encoding::Utf8)
+            .then(|| encoding.key().map(str::to_owned))
+            .flatten();
+        if self.config.files_encoding != next {
+            self.config.files_encoding = next;
+            self.save_config();
+            self.apply_encoding_settings();
+        }
+        self.request_redraw();
+    }
+
+    /// 把用户配置与当前项目配置中的 `files.encoding`、`files.fallbackEncodings` 应用到
+    /// 新建文件默认编码及 `winc-search` 解码器（打开文件、大文件和全局搜索共用）。
+    pub(in crate::app) fn apply_encoding_settings(&mut self) {
+        let project = self.project_format();
+        let default_key = project
+            .as_ref()
+            .and_then(|c| c.files_encoding.as_deref())
+            .or(self.config.files_encoding.as_deref());
+        let default_enc = default_key
+            .and_then(winc_editor::Encoding::from_key)
+            .unwrap_or(winc_editor::Encoding::Utf8);
+        self.editor.set_default_encoding(default_enc);
+
+        let mut codecs = Vec::new();
+        if let winc_editor::Encoding::Legacy(codec) = default_enc {
+            codecs.push(codec);
+        }
+        let fallbacks = project
+            .as_ref()
+            .and_then(|c| c.files_fallback_encodings.as_deref())
+            .or(self.config.files_fallback_encodings.as_deref())
+            .unwrap_or(&[]);
+        for name in fallbacks {
+            if let Some(winc_editor::Encoding::Legacy(codec)) =
+                winc_editor::Encoding::from_key(name)
+                && !codecs.contains(&codec)
+            {
+                codecs.push(codec);
+            }
+        }
+        winc_editor::encoding::set_fallback_encodings(codecs);
+    }
+
     /// 离开提交成功的输入框，回到设置列表。
     fn settings_close_field(&mut self) {
         self.settings.editing = None;
@@ -103,6 +185,12 @@ pub(crate) fn exclude_text(patterns: &Option<Vec<String>>) -> Option<String> {
         None => DEFAULT_EXCLUDE.join(", "),
     };
     (!text.is_empty()).then_some(text)
+}
+
+/// 返回设置中显示的候选回退编码列表，例如「gb18030, Big5」；未配置时返回 `None`。
+pub(crate) fn fallback_encodings_text(encodings: &Option<Vec<String>>) -> Option<String> {
+    let list = encodings.as_deref()?;
+    (!list.is_empty()).then(|| list.join(", "))
 }
 
 /// 解析设置中输入的排除的条目：各项以逗号或顿号分隔（写法中可以有空格），去掉空项和重复项，

@@ -18,9 +18,15 @@ impl App {
     /// 面板 `dock` 选中的辅助标签：面板收着时也算；选中的是终端时为 `None`。
     fn active_aux_tab_in(&self, dock: Dock) -> Option<AuxTab> {
         let d = &self.search_dialog;
+        let open_editors = AuxTab::OpenEditors;
         let outline = AuxTab::Outline;
         let result = AuxTab::Result(d.pinned);
-        if self.panels.outline.in_panel
+        if self.panels.open_editors.in_panel
+            && self.open_editors_docked()
+            && self.aux_tab_dock(open_editors) == dock
+        {
+            Some(open_editors)
+        } else if self.panels.outline.in_panel
             && self.outline_docked()
             && self.aux_tab_dock(outline) == dock
         {
@@ -40,7 +46,7 @@ impl App {
         let tabs: Vec<(AuxKind, bool)> = (self.result_tabs().into_iter())
             .filter_map(|tab| Some((self.saved_result_kind(tab)?, self.result_tab_right(tab))))
             .collect();
-        if tabs.is_empty() && !self.outline_docked() {
+        if tabs.is_empty() && !self.outline_docked() && !self.open_editors_docked() {
             return None;
         }
         let panel = |right: bool| {
@@ -48,6 +54,7 @@ impl App {
             let state = self.terminal.dock(dock);
             let shown = self.active_aux_tab_in(dock).and_then(|tab| match tab {
                 AuxTab::Outline => Some(AuxKind::Outline),
+                AuxTab::OpenEditors => Some(AuxKind::OpenEditors),
                 AuxTab::Debug | AuxTab::Problems => None,
                 AuxTab::Result(tab) => self.saved_result_kind(tab),
                 AuxTab::Page(_) => None,
@@ -91,11 +98,15 @@ impl App {
         self.restore_result_tabs(session);
         if session.is_some() {
             self.panels.outline.in_panel = false;
+            self.panels.open_editors.in_panel = false;
         }
         let panels = session.map(|s| [(false, s.bottom), (true, s.right)]);
         // 结果标签同一时刻只显示一个：记下显示着的结果标签时，另一侧不拿结果标签来补。
-        let result_shown = (panels.iter().flatten())
-            .any(|(_, panel)| panel.shown.is_some_and(|kind| kind != AuxKind::Outline));
+        let result_shown = (panels.iter().flatten()).any(|(_, panel)| {
+            panel
+                .shown
+                .is_some_and(|kind| !matches!(kind, AuxKind::Outline | AuxKind::OpenEditors))
+        });
         for (right, panel) in panels.into_iter().flatten() {
             let dock = self.side_dock(right);
             let tabs = self.aux_tabs_in(dock);
@@ -103,11 +114,12 @@ impl App {
                 continue;
             }
             let spare = (tabs.iter().rev().copied())
-                .find(|&tab| tab == AuxTab::Outline || !result_shown)
+                .find(|&tab| matches!(tab, AuxTab::Outline | AuxTab::OpenEditors) || !result_shown)
                 .filter(|_| !self.terminal.dock_has_tabs(dock));
             let saved = tabs.iter().copied().find(|&tab| {
                 let kind = match tab {
                     AuxTab::Outline => Some(AuxKind::Outline),
+                    AuxTab::OpenEditors => Some(AuxKind::OpenEditors),
                     AuxTab::Debug | AuxTab::Problems => None,
                     AuxTab::Result(tab) => self.saved_result_kind(tab),
                     AuxTab::Page(_) => None,
@@ -120,6 +132,7 @@ impl App {
             }
             match shown {
                 Some(AuxTab::Outline) => self.panels.outline.in_panel = true,
+                Some(AuxTab::OpenEditors) => self.panels.open_editors.in_panel = true,
                 Some(AuxTab::Debug) => self.debug.panel.in_panel = true,
                 Some(AuxTab::Problems) => self.lsp.panel.in_panel = true,
                 Some(AuxTab::Result(tab)) => self.show_restored_result(tab),

@@ -112,6 +112,45 @@ impl WebRepo {
         };
         format!("{}/{at}/{}", self.base, encode(branch))
     }
+
+    /// 指定提交 `oid` 下仓库相对路径 `path`（POSIX 斜杠分隔）的网页链接，可选 1-based 行范围
+    /// `(start, end)`。
+    pub fn file(&self, oid: &str, path: &str, lines: Option<(usize, usize)>) -> String {
+        let path = path.trim_start_matches('/');
+        let at = match self.forge {
+            Forge::GitHub => "blob",
+            Forge::GitLab => "-/blob",
+            Forge::Bitbucket => "src",
+            Forge::Gitea => "src/commit",
+        };
+        let mut url = format!("{}/{at}/{}/{}", self.base, encode(oid), encode(path));
+        if let Some((start, end)) = lines.filter(|&(s, e)| s > 0 && e >= s) {
+            match self.forge {
+                Forge::GitHub | Forge::Gitea => {
+                    if end > start {
+                        url.push_str(&format!("#L{start}-L{end}"));
+                    } else {
+                        url.push_str(&format!("#L{start}"));
+                    }
+                }
+                Forge::GitLab => {
+                    if end > start {
+                        url.push_str(&format!("#L{start}-{end}"));
+                    } else {
+                        url.push_str(&format!("#L{start}"));
+                    }
+                }
+                Forge::Bitbucket => {
+                    if end > start {
+                        url.push_str(&format!("#lines-{start}:{end}"));
+                    } else {
+                        url.push_str(&format!("#lines-{start}"));
+                    }
+                }
+            }
+        }
+        url
+    }
 }
 
 /// 把分支名、提交号写进网址的路径：保留 `/`，其余不是字母、数字和 `-._~` 的字节按百分号编码。
@@ -126,4 +165,40 @@ fn encode(text: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_links_cover_all_forges_and_line_ranges() {
+        let gh = WebRepo::of("git@github.com:DEEIX-AI/Winc.git", |_| None).unwrap();
+        assert_eq!(
+            gh.file("abc123", "src/my file.rs", Some((10, 10))),
+            "https://github.com/DEEIX-AI/Winc/blob/abc123/src/my%20file.rs#L10"
+        );
+        assert_eq!(
+            gh.file("abc123", "src/main.rs", Some((10, 20))),
+            "https://github.com/DEEIX-AI/Winc/blob/abc123/src/main.rs#L10-L20"
+        );
+
+        let gl = WebRepo::of("https://gitlab.com/team/app.git", |_| None).unwrap();
+        assert_eq!(
+            gl.file("deadbeef", "a/b.rs", Some((3, 7))),
+            "https://gitlab.com/team/app/-/blob/deadbeef/a/b.rs#L3-7"
+        );
+
+        let bb = WebRepo::of("https://bitbucket.org/team/app.git", |_| None).unwrap();
+        assert_eq!(
+            bb.file("deadbeef", "a/b.rs", Some((3, 7))),
+            "https://bitbucket.org/team/app/src/deadbeef/a/b.rs#lines-3:7"
+        );
+
+        let gt = WebRepo::of("https://codeberg.org/team/app.git", |_| None).unwrap();
+        assert_eq!(
+            gt.file("deadbeef", "a/b.rs", Some((3, 7))),
+            "https://codeberg.org/team/app/src/commit/deadbeef/a/b.rs#L3-L7"
+        );
+    }
 }

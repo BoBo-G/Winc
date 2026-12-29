@@ -1403,10 +1403,17 @@
           }
         },
         "fileIcons": {
-          "description": "Icons for files in the file tree, Git changes, editor tabs, quick open and search results, chosen by file name or extension. An icon only replaces the built-in icon of the names it lists. When several enabled plugins list the same name, the first plugin in the installed list wins. Each SVG file can be up to 16 KiB. The icons of one plugin can use up to 8 MiB of memory, and icons beyond that are not shown.",
+          "description": "Icons for files in the file tree, Git changes, editor tabs, quick open and search results, chosen by file name or extension. An icon only replaces the built-in icon of the names it lists. When several enabled plugins list the same name, the first plugin in the installed list wins. Each SVG file can be up to 16 KiB. The icons of one plugin can use up to 16 MiB of memory, and icons beyond that are not shown.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/fileIcon"
+          }
+        },
+        "directoryIcons": {
+          "description": "Icons for folders in the file tree and the folder lists that show them, chosen by complete folder name. An icon replaces the built-in folder icon whether the folder is open or closed. When several enabled plugins list the same name, the first plugin in the installed list wins. Each SVG file can be up to 16 KiB. The icons of one plugin, including file icons, can use up to 16 MiB of memory, and icons beyond that are not shown.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/directoryIcon"
           }
         },
         "grammarFragments": {
@@ -2131,6 +2138,32 @@
         "path": {
           "description": "Fluent file (.ftl), or a folder that contains .ftl files, relative to the plugin folder.",
           "$ref": "#/$defs/relativePath"
+        }
+      }
+    },
+    "directoryIcon": {
+      "description": "An icon and the folder names it is shown for.",
+      "type": "object",
+      "required": [
+        "icon",
+        "directoryNames"
+      ],
+      "properties": {
+        "icon": {
+          "description": "SVG file relative to the plugin folder, at most 16 KiB. The longest side is drawn at 13 pixels and the colors of the file are kept, so give shapes an explicit fill, otherwise they are black. References to other files are not followed and only embedded images are drawn. A file that is missing or invalid is reported as a problem and its folders keep the built-in folder icon.",
+          "type": "string",
+          "pattern": "\\.[sS][vV][gG]$"
+        },
+        "directoryNames": {
+          "description": "Complete folder names, such as node_modules or .github. Matching respects case. At most 128 items, and a name may appear in only one entry of the plugin.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 128,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       }
     },

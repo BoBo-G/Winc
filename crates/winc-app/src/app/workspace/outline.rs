@@ -300,13 +300,14 @@ impl App {
         if self.outline_docked() {
             return;
         }
+        let open_editors = self.open_editors_min_height();
         let l = &mut self.layout;
         l.outline = Rect::default();
         let off = self.config.outline == Some(false);
         if off || self.panels.sidebar.view != SidebarView::Files || l.tree.h <= 0.0 {
             return;
         }
-        let room = (l.tree.h - OUTLINE_HEADER - OUTLINE_MIN).max(0.0);
+        let room = (l.tree.h - OUTLINE_HEADER - OUTLINE_MIN - open_editors).max(0.0);
         let o = &self.panels.outline;
         let target = if o.open {
             o.height.clamp(OUTLINE_MIN.min(room), room)

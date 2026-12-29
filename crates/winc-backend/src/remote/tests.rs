@@ -355,8 +355,16 @@ fn full_open_prefix_does_not_hide_readable_tail() {
     let (mut requests, output) = io::pipe().unwrap();
     let (input, mut replies) = io::pipe().unwrap();
     let responder = thread::spawn(move || {
-        let hello = wire::read_frame(&mut requests).unwrap().unwrap();
-        assert_eq!(hello.kind, kind::HELLO);
+        // 写入大段前缀时，连接的定时探测可能先于下一条文件请求到达。
+        let mut request = |expected, replies: &mut io::PipeWriter| loop {
+            let frame = wire::read_frame(&mut requests).unwrap().unwrap();
+            if frame.kind != kind::PING {
+                assert_eq!(frame.kind, expected);
+                break frame;
+            }
+            wire::write_frame(replies, kind::OK, frame.id, &[]).unwrap();
+        };
+        let hello = request(kind::HELLO, &mut replies);
         wire::write_frame(
             &mut replies,
             kind::OK,
@@ -364,8 +372,7 @@ fn full_open_prefix_does_not_hide_readable_tail() {
             &wire::VERSION.to_le_bytes(),
         )
         .unwrap();
-        let open = wire::read_frame(&mut requests).unwrap().unwrap();
-        assert_eq!(open.kind, kind::OPEN);
+        let open = request(kind::OPEN, &mut replies);
         let mut params = Reader::new(&open.payload);
         assert_eq!(params.bytes().unwrap(), b"/fixture.txt");
         let prefix = vec![b'a'; params.u32().unwrap() as usize];
@@ -375,11 +382,9 @@ fn full_open_prefix_does_not_hide_readable_tail() {
             .bytes(&prefix)
             .finish();
         wire::write_frame(&mut replies, kind::OK, open.id, &response).unwrap();
-        if let Some(read) = wire::read_frame(&mut requests).unwrap() {
-            assert_eq!(read.kind, kind::READ);
-            let response = Writer::default().bytes(b"tail").u8(1).finish();
-            wire::write_frame(&mut replies, kind::OK, read.id, &response).unwrap();
-        }
+        let read = request(kind::READ, &mut replies);
+        let response = Writer::default().bytes(b"tail").u8(1).finish();
+        wire::write_frame(&mut replies, kind::OK, read.id, &response).unwrap();
         prefix.len()
     });
     register(target.clone(), Connection::over(input, output).unwrap());

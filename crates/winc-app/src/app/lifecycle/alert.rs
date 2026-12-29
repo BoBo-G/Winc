@@ -516,6 +516,11 @@ impl App {
                 alert.scroll = next;
                 self.request_redraw();
             }
+        } else if self.input.repeating_key
+            || !mods.is_empty() && matches!(key, Key::Named(NamedKey::Enter | NamedKey::Space))
+        {
+            // 长按和组合键不能顺带确认，焦点移动和正文滚动仍可连按。
+            return true;
         } else if let Some(i) = alert.button_for(key, command, mnemonic) {
             self.press_alert(i);
         } else if *key == Key::Named(NamedKey::Space) && alert.focus == AlertPart::Checkbox {

@@ -263,9 +263,15 @@ fn draw_search_tab(
     }
     let p = &*app.palette;
     let shown = app.shown_aux_tab_in(dock);
-    // 几个结果标签合起来最多占标签栏的四成，终端标签总有地方。
-    let most =
-        ((area.w * 0.4 - TAB_GAP * (tabs.len() - 1) as f32) / tabs.len() as f32).max(TAB_SQUEEZED);
+    // 仅在横向标签栏且当前组有终端标签共享同一栏时限制为四成，免得挤占终端标签；
+    // 纯辅助栏面板或竖向模式（终端标签已单独排在左侧）允许辅助标签使用整段可用宽度。
+    let shares_with_terminals = !app.terminal.tabs.is_empty() && !app.terminal_vertical_mode();
+    let budget = if shares_with_terminals {
+        area.w * 0.4
+    } else {
+        area.w
+    };
+    let most = ((budget - TAB_GAP * (tabs.len() - 1) as f32) / tabs.len() as f32).max(TAB_SQUEEZED);
     let mut hits = Vec::new();
     let mut x = area.x;
     for tab in tabs {
@@ -309,6 +315,7 @@ fn draw_search_tab(
 pub(super) fn aux_label(app: &App, tab: AuxTab) -> &str {
     match tab {
         AuxTab::Outline => winc_i18n::t!("workspace-outline-title"),
+        AuxTab::OpenEditors => winc_i18n::t!("workspace-open-editors"),
         AuxTab::Debug => winc_i18n::t!("debug-title"),
         AuxTab::Problems => winc_i18n::t!("lsp-problems-title"),
         AuxTab::Result(None) => winc_i18n::t!("workspace-search-dock-tab"),

@@ -167,8 +167,9 @@ impl App {
         } else {
             OUTLINE_HEADER
         };
+        let open_editors = self.open_editors_min_height();
         let headers = OUTLINE_HEADER * declared.len() as f32;
-        let room = (tree.h - OUTLINE_MIN - outline - headers).max(0.0);
+        let room = (tree.h - OUTLINE_MIN - outline - open_editors - headers).max(0.0);
         let sections = &mut self.panels.sections;
         let saved = &self.state.section_heights;
         let wanted: Vec<f32> = (declared.iter())

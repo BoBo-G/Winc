@@ -45,6 +45,7 @@ pub(crate) use diff::{DIFF_TEXT_PAD, DiffParts, DiffTarget, HunkKind, diff_parts
 pub use editor::PromptKind;
 pub use editor::conflict::{ConflictAction, OverwriteChoice};
 pub use editor::editing::BraceKey;
+pub use editor::find::SearchHistorySource;
 pub use editor::folding::FoldMotion;
 pub(crate) use editor::folding::fold_column;
 pub use editor::format::{FormatState, ToolAnswer};
@@ -93,7 +94,9 @@ pub(crate) use plugins::rulers;
 pub(crate) use scroll::ScrollTarget;
 pub(crate) use settings::about::UpdateAction;
 pub(crate) use settings::shortcuts::KeyEdit;
-pub(crate) use settings::{CommunityInlineReadme, exclude_text, rulers_text};
+pub(crate) use settings::{
+    CommunityInlineReadme, exclude_text, fallback_encodings_text, rulers_text,
+};
 pub use settings::{DialogCache, SettingsState};
 pub(crate) use status::install_extension_languages;
 pub(crate) use status::language_picker::LanguageRow;
@@ -154,7 +157,7 @@ use crate::view;
 use winc_layout::{
     Layout, PanelButton, RowAction, Scrollbar, SearchButton, Setting, SettingControl,
     SettingsLayout, SettingsPage, SettingsPart, SidebarView, THEME_CHOICES, TreeTool,
-    editor_content_height, scroll_to_show,
+    scroll_content_height, scroll_to_show,
 };
 use winc_theme::*;
 
@@ -199,9 +202,12 @@ pub enum UserEvent {
     /// 菜单栏的「设置…」（或 ⌘,）被触发；设置已打开时关闭设置。
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     OpenSettings,
-    /// macOS 内容视图在按键以外收到的文本提交。
+    /// macOS 输入法未通过键盘事件派发的文本。
     #[cfg(target_os = "macos")]
     NativeText(String),
+    /// `AppKit` 直接触屏接触点，位置为内容视图内的物理像素。
+    #[cfg(target_os = "macos")]
+    DirectTouch(winit::event::Touch),
     /// macOS 上在指针处查询释义（三指轻点）。
     #[cfg(target_os = "macos")]
     LookUp,
@@ -469,8 +475,8 @@ pub enum UserEvent {
     GitCommitStageAll(bool, bool),
     /// 没有冲突标记的冲突文件的确认框：按工作区里的版本提交这些文件，或取消（`None`）。
     GitCommitUnmarked(Option<Vec<PathBuf>>),
-    /// 提示框中确认发布、推送或同步当前分支；为 `true` 时勾选了「不再询问」。
-    GitPushConfirmed(crate::app::git::commit::PushIntent, bool),
+    /// 确认同步当前分支，参数表示是否勾选「不再询问」。
+    GitSyncConfirmed(bool),
     /// 推送的确认框里选了「查看提交」：打开 Git 日志。
     GitShowLog,
     /// Git 输出有了新的内容：开着的输出标签继续显示。
@@ -613,8 +619,10 @@ pub enum UserEvent {
     FilesCompared,
     /// 后台已找出与当前文件相关的下一个文件。
     RelatedFound,
-    /// 确认框上确认了全部替换；参数为弹出确认框时结果列表中的匹配总数。
-    ReplaceAllConfirmed(usize),
+    /// 确认框上确认了全部替换；参数为弹出确认框时的结果版本号和替换文字。
+    ReplaceAllConfirmed(u64, String),
+    /// 确认清空书签列表时，核对发起列出的文档和弹出确认框时的书签摘要。
+    ClearListedBookmarks(DocumentId, u64),
 }
 
 /// 正在进行的鼠标拖动。
@@ -657,6 +665,8 @@ enum Drag {
         origin: usize,
         units: (usize, usize),
         columns: bool,
+        /// 触控板可能延迟抬起。切入列选择前等待指针确实离开按修饰键时的位置。
+        pending: Option<(f32, f32)>,
     },
     /// 拖选整行：三击或点击行号栏后，按整行扩大选区；`line` 是按下的那一行。
     SelectLine {
@@ -666,11 +676,11 @@ enum Drag {
     Columns {
         anchor: (usize, usize),
     },
-    /// `⇧⌥` 单击已框出列，或 IDEA 方案中 `⌥` 单击已添加光标，若继续拖动则转为从按下处 `anchor`
-    /// 开始框选一列。
-    ColumnClick {
+    /// 等待区分多光标单击和拖选。按下时保留原选区，避免快捷键作用到尚未确认的光标。
+    AltClick {
         origin: (f32, f32),
-        anchor: (usize, usize),
+        pos: usize,
+        shift: bool,
     },
     /// `⌥` 拖动：添加一个选区，按 `unit` 扩展，`origin` 是按下时选中的范围（字符偏移）。
     AddSelect {
@@ -761,6 +771,11 @@ enum Drag {
     },
     /// 拖动大纲标题行的上沿：按下时的纵坐标、符号列表当时的高度（逻辑像素）。
     OutlineDivider {
+        start: f32,
+        size: f32,
+    },
+    /// 拖动「已打开」标题行的上沿：按下时的纵坐标、列表当时的高度（逻辑像素）。
+    OpenEditorsDivider {
         start: f32,
         size: f32,
     },
@@ -863,7 +878,7 @@ enum Drag {
     DiffColumns {
         anchor: (usize, usize),
     },
-    /// 同 [`Drag::ColumnClick`]，在差异右侧按下，继续拖动时转为 [`Drag::DiffColumns`]。
+    /// 在差异右侧按下，继续拖动时转为 [`Drag::DiffColumns`]。
     DiffColumnClick {
         origin: (f32, f32),
         anchor: (usize, usize),
@@ -878,6 +893,18 @@ enum Drag {
 }
 
 impl Drag {
+    /// 等待后续位移确认的多光标或列选择，键盘操作优先于尚未结束的点击。
+    fn pending_selection(self) -> bool {
+        matches!(
+            self,
+            Self::AltClick { .. }
+                | Self::SelectSwitch {
+                    pending: Some(_),
+                    ..
+                }
+        )
+    }
+
     /// 是否为编辑区中的文本拖动：拖选、按行或列选择、添加选区、拖动文字。
     fn on_text(self) -> bool {
         matches!(
@@ -886,7 +913,7 @@ impl Drag {
                 | Drag::SelectSwitch { .. }
                 | Drag::SelectLine { .. }
                 | Drag::Columns { .. }
-                | Drag::ColumnClick { .. }
+                | Drag::AltClick { .. }
                 | Drag::AddSelect { .. }
                 | Drag::MoveText { .. }
         )
@@ -1383,6 +1410,7 @@ impl App {
     /// 在每帧绘制之前推进搜索：继续搜索一个时间片（上一帧之后按键时查过的这一帧不再续查）；
     /// 等待中的跳转已有结果时执行跳转，并按搜索结果过滤行。
     pub(in crate::app) fn advance_search(&mut self) {
+        self.sync_document_find();
         self.bars.search.begin_frame();
         self.preview.table_search.begin_frame();
         self.search_frame();

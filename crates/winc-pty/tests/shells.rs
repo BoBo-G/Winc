@@ -133,7 +133,7 @@ impl Shell {
             match m {
                 FromHelper::Blocks { blocks: b, .. } => blocks.clone_from(b),
                 FromHelper::Event {
-                    event: event @ Event::Open { .. },
+                    event: event @ (Event::Open { .. } | Event::OpenUrl(_)),
                     ..
                 } => {
                     self.opens.push(event.clone());
@@ -321,7 +321,11 @@ fn only_ssh_shells_offer_winc_and_send_ordered_open_requests() {
 
         let deployed = t.home().join(REMOTE_DIR);
         for (name, content) in remote() {
-            t.write(&format!("home/{REMOTE_DIR}/{name}"), &content);
+            if name == "winc-browser.sh" {
+                write_script(&deployed.join(name), &content);
+            } else {
+                t.write(&format!("home/{REMOTE_DIR}/{name}"), &content);
+            }
         }
         let ssh = t.0.join("ssh");
         // 只替换 SSH 的传输：辅助进程仍生成 nonce，真实的启动命令和 shell 仍在伪终端中执行。
@@ -379,6 +383,18 @@ fn only_ssh_shells_offer_winc_and_send_ordered_open_requests() {
         assert_eq!(usage.exit, Some(0));
         assert_eq!(ssh.output(&usage), "Usage: winc <path[:line[:col]]|-> ...");
         assert!(ssh.opens.is_empty());
+        // 助手不依赖外部程序。超限的网址应报告失败，同一次调用中的其他网址仍须原样送达。
+        if shell == "bash" {
+            let prefix = "https://example.org/中文;;a%20b?x=";
+            let url = format!("{prefix}{}%", "x".repeat(2048 - prefix.len() - 1));
+            t.write("work/url", &url);
+            let command = concat!(
+                r#"url=$(<url); [[ $BROWSER == "$HOME/.winc-server/shell/winc-browser.sh" ]] "#,
+                r#"&& PATH= "$BROWSER" -- "${url}x" "$url""#
+            );
+            assert_eq!(ssh.run(command).exit, Some(1));
+            assert_eq!(std::mem::take(&mut ssh.opens), [Event::OpenUrl(url)]);
+        }
         let open = |path: PathBuf, directory, line, col| Event::Open {
             path: path.as_os_str().as_bytes().to_vec(),
             directory,

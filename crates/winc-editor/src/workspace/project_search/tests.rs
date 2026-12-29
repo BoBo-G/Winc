@@ -410,6 +410,21 @@ fn folders_on_a_remote_host_are_searched_on_the_host() {
             .all(|file| file.path.starts_with(&root))
     );
 
+    // 本机和远端指向相同内容，限定远端目录后，本机路径不能经重搜混回结果。
+    let mut scoped = ProjectSearch::default();
+    scoped.set_extra_folders(vec![root.clone()]);
+    scoped.mask_root = Some(root.clone());
+    let q = Query {
+        include: ProjectSearch::folder_mask(&root.join("src")),
+        ..query("needle")
+    };
+    scoped.start(&local, &q, Vec::new(), || {});
+    scoped.wait();
+    scoped.refresh_file(&local.join("src/main.rs"), None);
+    assert!(!scoped.refresh_files([(root.join("dist/out.js"), None)]));
+    assert_eq!(files(&scoped), ["src/main.rs"]);
+    assert_eq!(scoped.results[0].path, root.join("src/main.rs"));
+
     // 区分大小写、包含与排除、没有共同文字的正则、不区分大小写的非 ASCII 文字。
     let exact = Query {
         case_sensitive: true,

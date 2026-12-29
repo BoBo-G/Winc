@@ -96,6 +96,7 @@ fn host_unreachable(failure: &Failure) -> bool {
     matches!(
         failure,
         Failure::Certificate
+            | Failure::Tls
             | Failure::Network
             | Failure::Timeout
             | Failure::Server

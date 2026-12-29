@@ -97,6 +97,8 @@ terminal-image-saved-elsewhere = 剪贴板中的图片已存为：{ $path }
 ## 运行配置。
 
 terminal-shell-select = 选择 Shell
+terminal-run-menu = 运行
+terminal-run-init = 初始化运行配置
 terminal-run-select = 选择运行配置
 terminal-run-again = 重新运行
 terminal-run-confirm = 要运行「{ $name }」吗？

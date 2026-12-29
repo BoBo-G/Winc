@@ -254,7 +254,10 @@ impl App {
         let Some(key) = hub.borrow().find(wake).map(|(key, _)| key.clone()) else {
             return;
         };
-        let applied = edit.is_some_and(|edit| self.commit_workspace(edit));
+        // 后台读取期间可能有另一个窗口发起保存。不能只应用编辑而丢掉其后的命令。
+        let available = !matches!(after, AfterEdit::Action(Some(_), _))
+            || hub.borrow().accepts_command(&key, false);
+        let applied = available && edit.is_some_and(|edit| self.commit_workspace(edit));
         if let AfterEdit::Reply(ticket) = after {
             let outcome = if applied {
                 Ok(())

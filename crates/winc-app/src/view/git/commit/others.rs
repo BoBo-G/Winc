@@ -82,13 +82,11 @@ pub(super) fn draw_other_rows(
                         list,
                     );
                     let icon_x = arrow + check_gap(app) + ICON;
-                    icons::folder(
-                        frame,
-                        (icon_x, (cy - 6.0).round()),
-                        open,
-                        app.palette.folder,
-                        list,
-                    );
+                    let name = dir
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(label);
+                    draw_directory_icon(frame, app, (icon_x, cy), name, open, list);
                     let text_x = icon_x + icons::FOLDER_WIDTH + LABEL_GAP;
                     let strip = hovered.then(|| actions_home(band, actions.len(), 0.0));
                     let end = strip.map_or(band.right() - 6.0, |s| s.first.x - 4.0);

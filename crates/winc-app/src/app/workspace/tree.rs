@@ -311,6 +311,24 @@ impl App {
         self.request_redraw();
     }
 
+    /// 让文件树按当前视图状态显示或隐藏以 `.` 开头的隐藏文件与目录。
+    pub(in crate::app) fn apply_hidden_files(&mut self) {
+        let hide = self.state.hide_hidden_files;
+        if let Some(ws) = &mut self.editor.workspace {
+            ws.set_hide_hidden(hide);
+        }
+        self.panels.tree.motion = None;
+        self.clamp_tree_scroll();
+        self.request_redraw();
+    }
+
+    /// 切换文件树是否显示以 `.` 开头的隐藏文件与目录（仅视图层，不修改 `files.exclude`）。
+    pub(in crate::app) fn toggle_hidden_files(&mut self) {
+        let next = !self.state.hide_hidden_files;
+        self.update_state(move |state| state.hide_hidden_files = next);
+        self.apply_hidden_files();
+    }
+
     /// 文件树按设置（`tree.showDetails`）读出各文件的大小和修改时间；开始显示时在后台重读已缓存
     /// 的目录补齐。
     pub(in crate::app) fn apply_tree_details(&mut self) {

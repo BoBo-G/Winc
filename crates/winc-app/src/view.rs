@@ -113,6 +113,9 @@ fn draw_pane(app: &mut App, frame: &mut Frame<'_>, front: bool) {
         editor::draw_split(app, frame);
         preview::markdown::draw_diagram_view(app, frame);
         git::merge::draw_side_panes(app, frame);
+        if !front && app.layout.search.h > 0.0 {
+            draw_search(app, frame);
+        }
     }
 }
 
@@ -843,7 +846,7 @@ fn draw_file_icon(
 ) -> f32 {
     let center = (x + icons::FILE_WIDTH / 2.0, cy);
     let plugin = app.plugin_file_icon(file_name);
-    if plugin.is_some_and(|index| app.draw_plugin_file_icon(frame, index, center, clip)) {
+    if plugin.is_some_and(|index| app.draw_plugin_icon(frame, index, center, clip)) {
         return x + icons::FILE_WIDTH;
     }
     let (glyph, color) = app.palette.file_icon(file_name);
@@ -851,6 +854,32 @@ fn draw_file_icon(
     // 比同一行的侧栏开关、修改圆点、加号低约半个像素。
     icons::file(frame, (x, cy - 7.5), glyph, color, clip);
     x + icons::FILE_WIDTH
+}
+
+/// 绘制目录图标，垂直中心在 `cy`；`x` 是 15 像素宽的目录图标位的左边。
+///
+/// 插件为该目录名提供了图标时绘制插件图标，未提供或尚未栅格化时绘制内置的目录图标，`open` 为真
+/// 时是打开的目录。插件图标不区分打开与收起，两种状态绘制同一个图标。
+fn draw_directory_icon(
+    frame: &mut Frame<'_>,
+    app: &App,
+    (x, cy): (f32, f32),
+    name: &str,
+    open: bool,
+    clip: Rect,
+) {
+    let center = (x + icons::FOLDER_WIDTH / 2.0, cy);
+    let plugin = app.plugin_directory_icon(name);
+    if plugin.is_some_and(|index| app.draw_plugin_icon(frame, index, center, clip)) {
+        return;
+    }
+    icons::folder(
+        frame,
+        (x, (cy - 6.0).round()),
+        open,
+        app.palette.folder,
+        clip,
+    );
 }
 
 fn center(rect: Rect) -> (f32, f32) {

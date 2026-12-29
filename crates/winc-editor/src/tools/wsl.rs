@@ -18,6 +18,15 @@ pub struct Location {
     pub path: String,
 }
 
+impl Location {
+    /// 转换为连接目标、发行版内路径和对应的虚拟路径。此处不启动发行版。
+    pub fn remote_folder(self) -> Option<(winc_backend::Target, String, PathBuf)> {
+        let target = winc_backend::Target::wsl(&self.distro)?;
+        let root = winc_backend::virtual_path(&target, self.path.as_bytes());
+        Some((target, self.path, root))
+    }
+}
+
 /// 返回 `path` 对应的发行版位置；不是发行版中的路径时返回 `None`。
 ///
 /// 接受 `\\?\UNC\` 前缀和两种斜杠，主机名不区分大小写。

@@ -539,6 +539,10 @@ impl App {
         let Some(anchor) = self.lsp.hover.anchor else {
             return;
         };
+        // 选取诊断正文时保持卡片和文字位置不变，下次悬停再查询未显示的说明。
+        if anchor.word.is_some() && self.lsp_tip_selecting(TipCard::Diagnostic) {
+            return;
+        }
         if let Some(word) = anchor.word
             && !self.on_word(self.hover_point(), word)
             && !self.lsp_tip_holds(TipCard::Hover)
@@ -689,7 +693,7 @@ impl App {
     ///
     /// 与 [`Self::lsp_hover_card`] 不同，指针移出所查的名字后仍然返回：指针移入诊断卡片时说明
     /// 保持显示，离开卡片时由悬停计时收起。
-    pub(crate) fn lsp_pointer_hover(&self) -> Option<&[HoverLine]> {
+    pub(crate) fn lsp_pointer_hover(&self, card: &card::DiagnosticCard) -> Option<&[HoverLine]> {
         let anchor = self
             .lsp
             .hover
@@ -697,10 +701,20 @@ impl App {
             .filter(|anchor| anchor.word.is_some())?;
         let (doc, revision, query, _) = self.lsp.hover.cached?;
         let active = self.editor.active()?;
-        ((doc, revision, query) == (anchor.doc, anchor.revision, anchor.at)
-            && (active.id, active.revision) == (doc, revision)
-            && !self.lsp.hover.lines.is_empty())
-        .then_some(&self.lsp.hover.lines[..])
+        if (doc, revision, query) != (anchor.doc, anchor.revision, anchor.at)
+            || (active.id, active.revision) != (doc, revision)
+            || (card.doc, card.revision) != (doc, revision)
+        {
+            return None;
+        }
+        // 只略去说明末尾重复的诊断正文和分隔线，保留代码、链接及其原行号。
+        let lines = &self.lsp.hover.lines;
+        let last = lines.iter().rposition(|line| {
+            !matches!(line.kind, HoverKind::Text | HoverKind::Rule)
+                || !line.links.is_empty()
+                || !(line.text.is_empty() || card.entries.iter().any(|e| e.message == line.text))
+        })?;
+        Some(&lines[..=last])
     }
 }
 

@@ -15,6 +15,9 @@ const FIELD_LINE: f32 = 20.0;
 impl FindBar {
     /// 返回查找条两行的高度（逻辑像素）：查找一行，替换一行。不展开替换时第二项为 0。
     pub(crate) fn row_heights(&self) -> (f32, f32) {
+        if !self.open {
+            return (0.0, 0.0);
+        }
         let height =
             |lines: usize| BAR_HEIGHT + (lines.clamp(1, FIELD_MAX_LINES) - 1) as f32 * FIELD_LINE;
         let replace = match self.replace_open {

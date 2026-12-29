@@ -301,6 +301,9 @@ impl App {
         let Some(path) = &doc.path else {
             return;
         };
+        if self.ignores_recent_remote(path) {
+            return;
+        }
         // 与 VS Code 一致：已打开目录（含附加目录）内浏览的文件只留在当前窗口的快速打开历史
         // （`self.history.files`），不写入全局最近文件列表，避免挤占欢迎页上的最近目录。
         let in_workspace = self

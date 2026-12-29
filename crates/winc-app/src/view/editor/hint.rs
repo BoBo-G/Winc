@@ -93,7 +93,7 @@ pub(in crate::view) fn draw_pointer_card(app: &mut App, frame: &mut Frame<'_>, i
     .flatten();
     let drawn = app.lsp_pointer_card(index).and_then(|card| {
         let fix = app.lsp_quick_fix_ready(&card);
-        let hover = app.lsp_pointer_hover();
+        let hover = app.lsp_pointer_hover(&card);
         let shown = (TipCard::Diagnostic, app.tooltip_opacity());
         draw_diagnostic_card(app, frame, (&card, hover, fix), shown, diff_anchor)
     });

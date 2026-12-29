@@ -8,20 +8,8 @@ use std::path::{Path, PathBuf};
 
 use crate::json::Json;
 
-/// 最近打开的目录的最大数量（个），全部列在「打开最近的项目」中。
-pub const MAX_RECENT: usize = 150;
-
-/// 最近打开的文件的最大数量（个），列在「打开最近的项目」的目录之后。
-pub const MAX_RECENT_FILES: usize = 50;
-
-/// 项目名菜单列出的最近目录数（个），与徽章颜色数相同：菜单中的目录颜色互不相同。
-pub const RECENT_IN_MENU: usize = BADGE_COLORS;
-
 /// 保存现场的目录数和退出时记下的其他窗口数的上限（个）。
 pub const MAX_SESSIONS: usize = 10;
-
-/// 项目徽章的颜色数量（种）。
-pub const BADGE_COLORS: usize = 10;
 
 /// 记住的提交信息的条数上限，与输入框的输入历史相同。
 pub const MAX_COMMIT_MESSAGES: usize = 50;
@@ -171,6 +159,12 @@ pub struct State {
     pub search_history: Vec<String>,
     /// 搜索结果面板上次拖拽停靠的一侧：`Some(true)` 为右侧，`Some(false)` 为底部，未拖动过时为 `None`。
     pub search_panel_right: Option<bool>,
+    /// 搜索是否区分大小写（上次用户选择，默认 `false`，跨重启保留）。
+    pub search_case_sensitive: bool,
+    /// 搜索是否全字匹配（上次用户选择，默认 `false`，跨重启保留）。
+    pub search_whole_word: bool,
+    /// 搜索是否使用正则表达式（上次用户选择，默认 `false`，跨重启保留）。
+    pub search_regex: bool,
     /// 提交前检查这次新增的内容里有没有 TODO、FIXME，有时先确认。所有窗口和仓库共用。
     pub commit_check_todo: bool,
     /// 提交前用格式化工具整理要提交的文件。所有窗口和仓库共用。
@@ -186,6 +180,9 @@ pub struct State {
     pub favorite_branches: BTreeMap<PathBuf, Vec<(bool, String)>>,
     /// 各仓库的自定义本地变更列表与勾选式提交下的勾选状态；键为仓库根目录，仅保存在本机。
     pub changelists: BTreeMap<PathBuf, RepoChangelists>,
+    /// 文件树是否隐藏以 `.` 开头的隐藏文件与目录；默认显示（`false`），仅作用于文件树视图，
+    /// 不改变 `files.exclude`。所有窗口共用，下次启动沿用。
+    pub hide_hidden_files: bool,
     /// PDF 预览是否隐藏页面缩略图栏；默认显示。所有窗口共用，下次启动沿用。
     pub pdf_thumbnails_hidden: bool,
     /// 深色主题下 PDF 预览是否保持页面原色（白底原图，避免照片反色失真）；默认按深色主题重着色。
@@ -678,9 +675,17 @@ impl State {
             .map(str::to_owned)
             .collect();
         state.search_panel_right = root.get("searchPanelRight").and_then(Json::as_bool);
+        state.search_case_sensitive =
+            root.get("searchCaseSensitive").and_then(Json::as_bool) == Some(true);
+        state.search_whole_word = root.get("searchWholeWord").and_then(Json::as_bool) == Some(true);
+        state.search_regex = root.get("searchRegex").and_then(Json::as_bool) == Some(true);
         state.commit_check_todo = root.get("commitCheckTodo").and_then(Json::as_bool) == Some(true);
         state.commit_reformat = root.get("commitReformat").and_then(Json::as_bool) == Some(true);
         state.commit_fix = root.get("commitFix").and_then(Json::as_bool) == Some(true);
+        state.hide_hidden_files = root
+            .get("hideHiddenFiles")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
         state.pdf_thumbnails_hidden = root
             .get("pdfThumbnailsHidden")
             .and_then(Json::as_bool)
@@ -925,6 +930,15 @@ impl State {
         if let Some(right) = self.search_panel_right {
             fields.push(("searchPanelRight", Json::Bool(right)));
         }
+        if self.search_case_sensitive {
+            fields.push(("searchCaseSensitive", Json::Bool(true)));
+        }
+        if self.search_whole_word {
+            fields.push(("searchWholeWord", Json::Bool(true)));
+        }
+        if self.search_regex {
+            fields.push(("searchRegex", Json::Bool(true)));
+        }
         if self.commit_check_todo {
             fields.push(("commitCheckTodo", Json::Bool(true)));
         }
@@ -933,6 +947,9 @@ impl State {
         }
         if self.commit_fix {
             fields.push(("commitFix", Json::Bool(true)));
+        }
+        if self.hide_hidden_files {
+            fields.push(("hideHiddenFiles", Json::Bool(true)));
         }
         if self.pdf_thumbnails_hidden {
             fields.push(("pdfThumbnailsHidden", Json::Bool(true)));
@@ -1127,41 +1144,6 @@ impl State {
         (state, result)
     }
 
-    /// 记录打开了一个目录：移到最前面，超出 [`MAX_RECENT`] 的从末尾移除。
-    ///
-    /// 首次进入最近列表的目录会被分配一个徽章颜色。
-    pub fn remember(&mut self, folder: &Path) {
-        // 置顶的目录留在原处，其余的排在置顶的目录之后。
-        if !self.recent_pinned(folder) {
-            self.recent.retain(|p| p != folder);
-            self.recent
-                .insert(self.pinned_count(), folder.to_path_buf());
-        }
-        self.recent.truncate(MAX_RECENT);
-        self.prune_recent_details();
-        self.assign_badges();
-    }
-
-    /// 从最近列表中移除文件 `file`（文件已不存在，或用户选择移除）。
-    pub fn forget_file(&mut self, file: &Path) {
-        self.recent_files.retain(|p| p != file);
-        self.prune_recent_details();
-    }
-
-    /// 从最近列表中移除已经不存在的目录 `folder`。
-    ///
-    /// 同时丢弃该目录的现场；该目录是上次退出时的目录时，清空 `last`。其徽章颜色被释放，
-    /// 供之后的目录使用。
-    pub fn forget(&mut self, folder: &Path) {
-        self.recent.retain(|p| p != folder);
-        self.sessions.retain(|s| s.folder != folder);
-        if self.last.as_deref() == Some(folder) {
-            self.last = None;
-        }
-        self.prune_recent_details();
-        self.assign_badges();
-    }
-
     /// 返回用户为连接目标 `target` 指定的密钥文件；没有指定时返回 `None`。
     pub fn remote_key(&self, target: &str) -> Option<&str> {
         (self.remote_keys.iter())
@@ -1253,77 +1235,6 @@ impl State {
             .insert(0, (root.to_path_buf(), fingerprint));
         self.trusted_repos.truncate(MAX_TOOL_CHOICES);
     }
-
-    /// 返回目录 `folder` 的徽章颜色（值在 `0..BADGE_COLORS` 之内）；不在最近列表的前
-    /// [`BADGE_COLORS`] 个中时按名字计算一个。
-    pub fn badge_color(&self, folder: &Path) -> usize {
-        self.badges
-            .iter()
-            .find(|(p, _)| p == folder)
-            .map_or_else(|| preferred_color(folder), |&(_, color)| color)
-    }
-
-    /// 使最近列表前 [`BADGE_COLORS`] 个目录各有一个互不相同的颜色。
-    ///
-    /// 已有的颜色保持不变，新来的目录从按名字算出的颜色起向后取第一个未占用的颜色。
-    fn assign_badges(&mut self) {
-        // 先保留已有的颜色，再给新来的目录分配：新来的目录排在列表最前面，先分配会占用其他
-        // 目录已有的颜色。
-        let mut taken = [false; BADGE_COLORS];
-        let mut colors: Vec<Option<usize>> = self
-            .recent
-            .iter()
-            .take(BADGE_COLORS)
-            .map(|folder| {
-                let color = self
-                    .badges
-                    .iter()
-                    .find(|(p, _)| p == folder)
-                    .map(|&(_, color)| color)
-                    .filter(|&color| color < BADGE_COLORS && !taken[color])?;
-                taken[color] = true;
-                Some(color)
-            })
-            .collect();
-
-        for (folder, color) in self.recent.iter().zip(&mut colors) {
-            if color.is_none() {
-                let start = preferred_color(folder);
-                let free = (0..BADGE_COLORS)
-                    .map(|i| (start + i) % BADGE_COLORS)
-                    .find(|&c| !taken[c])
-                    .unwrap_or(start);
-                taken[free] = true;
-                *color = Some(free);
-            }
-        }
-
-        self.badges.retain(|(path, color)| {
-            *color < BADGE_COLORS
-                && !self.recent.contains(path)
-                && self.sessions.iter().any(|session| session.folder == *path)
-        });
-        self.badges.extend(
-            self.recent
-                .iter()
-                .cloned()
-                .zip(colors.into_iter().flatten()),
-        );
-    }
-}
-
-/// 返回按目录名计算的颜色：32 位 FNV-1a 哈希对 `BADGE_COLORS` 取余。
-///
-/// 选用 FNV-1a 是因为其结果在各平台、各版本间一致，标准库的哈希不保证这一点。
-fn preferred_color(folder: &Path) -> usize {
-    let name = folder.file_name().unwrap_or(folder.as_os_str());
-    let hash = name
-        .as_encoded_bytes()
-        .iter()
-        .fold(0x811c_9dc5_u32, |h, &b| {
-            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
-        });
-    hash as usize % BADGE_COLORS
 }
 
 /// 返回状态文件的路径；无法确定用户目录时返回 `None`。
@@ -1564,6 +1475,7 @@ use places::{read_file_places, write_file_places};
 pub use plugin_inputs::MAX_PLUGIN_INPUT_PROJECTS;
 pub use plugin_updates::PluginUpdate;
 pub use plugins::{ApprovalKey, PluginSource, RegistrySource, RegistryStatus};
+pub use recent::{BADGE_COLORS, MAX_RECENT, MAX_RECENT_FILES, RECENT_IN_MENU};
 pub use repositories::SessionRepositories;
 use repositories::repositories_json;
 pub use sections::SessionSection;

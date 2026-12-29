@@ -625,7 +625,7 @@ pub(in crate::app) fn token_kind(name: &str) -> Option<TokenKind> {
         "parameter" | "templateParameter" | "macroParameter" => K::Parameter,
         "variable" => K::Variable,
         "property" | "event" | "field" => K::Property,
-        "enumMember" => K::Constant,
+        "enumMember" => K::Variant,
         "function" | "method" | "member" => K::Function,
         "macro" => K::Macro,
         "keyword" | "modifier" | "selfParameter" | "clsParameter" => K::Keyword,

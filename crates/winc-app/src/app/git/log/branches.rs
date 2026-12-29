@@ -4,7 +4,7 @@
 
 use super::*;
 pub(crate) use crate::app::git::branch::picker::BranchRow;
-use crate::app::git::branch::picker::{BranchList, branch_rows, without_recent};
+use crate::app::git::branch::picker::{BranchList, branch_rows, toggle_folder, without_recent};
 
 /// 分支面板行缓存：（`GitState::refs_version`，查询词，共享的排好各行）。
 pub(super) type BranchRowsCache = Option<(u64, Vec<char>, Rc<[BranchRow]>)>;
@@ -125,7 +125,11 @@ impl App {
             favorites: self.favorite_branches_for_current(),
             query: &query,
             text,
-            toggled: &git.branch_folders,
+            toggled: if query.is_empty() {
+                &git.branch_folders
+            } else {
+                &git.log.filtered_branch_folders
+            },
             tags: &git.tags,
         };
         let rows: Rc<[BranchRow]> = without_recent(branch_rows(&list)).into();
@@ -193,6 +197,8 @@ impl App {
 
     /// 分支、标签搜索输入框里的文字变了：分支面板回到顶部显示新的结果，不改提交列表的筛选。
     pub(in crate::app) fn log_branch_search_changed(&mut self) {
+        self.git.log.filtered_branch_folders.clear();
+        self.git.log.branch_rows.get_mut().take();
         self.git.log.branches_scroll = 0.0;
         self.request_redraw();
     }
@@ -252,13 +258,14 @@ impl App {
     /// 点击分支面板的第 `i` 行：分支、标签只看它的提交，已经在看它时改回全部，按住 `⌘` 点时加上或
     /// 去掉它；组、目录收起或展开（和分支选择器共用）。
     pub(super) fn press_log_branch_row(&mut self, i: usize) {
-        let Some(row) = self.log_branch_rows().get(i).cloned() else {
+        let before = self.log_branch_rows();
+        let Some(row) = before.get(i) else {
             return;
         };
-        let name = self.log_reference(&row);
         if let Some((key, _)) = row.fold_key() {
-            self.toggle_log_branch_fold(i, key);
-        } else if let Some(name) = name {
+            self.toggle_log_folders([key]);
+            self.animate_branch_fold(i, before);
+        } else if let Some(name) = self.log_reference(row) {
             match self.command_held() && !self.log_line_history() {
                 // 按住 `⌘` 点：在已选的分支里加上或去掉它，同时看几个分支。
                 true => self.change_log_query(|q| {
@@ -278,15 +285,18 @@ impl App {
         self.request_redraw();
     }
 
-    /// 收起或展开分支面板第 `parent` 行的组、目录（记法见 [`BranchList::toggled`]），子行从这一行
-    /// 下方逐渐露出（或收回），下面的行随之移动；动态效果关闭时直接到位。
-    fn toggle_log_branch_fold(&mut self, parent: usize, key: (bool, String)) {
-        let before = self.log_branch_rows();
-        if !self.git.branch_folders.remove(&key) {
-            self.git.branch_folders.insert(key);
+    /// 搜索时只更新本次筛选的折叠状态；常规列表与分支选择器共用折叠状态。
+    fn toggle_log_folders(&mut self, keys: impl IntoIterator<Item = (bool, String)>) {
+        let folders = if self.git.log.branch_filter.text().trim().is_empty() {
+            self.git.refs_version += 1;
+            &mut self.git.branch_folders
+        } else {
+            self.git.log.branch_rows.get_mut().take();
+            &mut self.git.log.filtered_branch_folders
+        };
+        for key in keys {
+            toggle_folder(folders, key);
         }
-        self.git.refs_version += 1;
-        self.animate_branch_fold(parent, before);
     }
 
     /// 展开（`open = true`）或折叠（`open = false`）分支面板里的全部分组与目录，复用树折叠动画。
@@ -305,12 +315,7 @@ impl App {
             if keys.is_empty() {
                 break;
             }
-            for key in keys {
-                if !self.git.branch_folders.remove(&key) {
-                    self.git.branch_folders.insert(key);
-                }
-            }
-            self.git.refs_version += 1;
+            self.toggle_log_folders(keys);
             changed = true;
         }
         if changed {

@@ -9,6 +9,13 @@ use std::sync::PoisonError;
 use winc_editor::git::Change;
 
 use super::GitState;
+use super::location_picker::PlaceState;
+
+/// 仓库根目录的摘要和该仓库内的忽略路径。干净的仓库也保留分支和上游差异。
+struct RepositoryMarks {
+    state: PlaceState,
+    ignored: HashSet<PathBuf>,
+}
 
 /// 当前仓库以外各仓库的文件树状态与忽略路径，由 [`GitState::summaries`] 换算。
 ///
@@ -16,10 +23,10 @@ use super::GitState;
 /// 不累积过期条目。
 #[derive(Default)]
 pub(super) struct OtherMarks {
-    /// 换算时的（各仓库状态的版本，当前仓库）；两者之一变了就重新换算。
-    built_for: RefCell<Option<(u64, Option<PathBuf>)>>,
+    /// 各仓库状态的版本、当前仓库、界面文字的版本（游离提交的说明随语言变化）。
+    built_for: RefCell<Option<(u64, Option<PathBuf>, winc_i18n::Revision)>>,
     marks: RefCell<HashMap<PathBuf, Change>>,
-    ignored: RefCell<HashMap<PathBuf, HashSet<PathBuf>>>,
+    repositories: RefCell<HashMap<PathBuf, RepositoryMarks>>,
 }
 
 impl OtherMarks {
@@ -27,11 +34,24 @@ impl OtherMarks {
     pub(super) fn clear(&self) {
         *self.built_for.borrow_mut() = None;
         self.marks.borrow_mut().clear();
-        self.ignored.borrow_mut().clear();
+        self.repositories.borrow_mut().clear();
     }
 }
 
 impl GitState {
+    /// 文件树中仓库根目录的摘要。当前仓库用最新状态，其他仓库与文件标记共用一次缓存读取。
+    pub(crate) fn tree_repository(&self, path: &Path) -> Option<PlaceState> {
+        if self.root.as_deref()? == path {
+            return self.status.as_ref().map(PlaceState::of);
+        }
+        self.ensure_other_marks();
+        self.other_marks
+            .repositories
+            .borrow()
+            .get(path)
+            .map(|repo| repo.state.clone())
+    }
+
     /// 返回文件树中 `path` 显示的状态：当前仓库的，没有时取其他仓库最近一次读到的。
     ///
     /// 当前仓库的文件夹本身（打开的目录里有多个仓库时它也是树中的一行）取其中最显眼的状态，
@@ -74,29 +94,31 @@ impl GitState {
                 .any(|p| self.ignored_paths.contains(p));
         }
         self.ensure_other_marks();
-        let ignored = self.other_marks.ignored.borrow();
-        let Some(set) = ignored.get(owner) else {
+        let repositories = self.other_marks.repositories.borrow();
+        let Some(repo) = repositories.get(owner).filter(|r| !r.ignored.is_empty()) else {
             return false;
         };
         path.ancestors()
             .take_while(|p| *p != owner)
-            .any(|p| set.contains(p))
+            .any(|p| repo.ignored.contains(p))
     }
 
-    /// 确保 `other_marks` 缓存与当前 `(summaries_version, self.root)` 同步。
+    /// 确保 `other_marks` 缓存与仓库状态和界面语言同步。
     fn ensure_other_marks(&self) {
         if self.root.is_none() {
             return;
         }
         let version = self.summaries_version();
+        let language = winc_i18n::revision();
         let cache = &self.other_marks;
-        let fresh = (cache.built_for.borrow().as_ref())
-            .is_some_and(|(built, root)| *built == version && *root == self.root);
+        let fresh = (cache.built_for.borrow().as_ref()).is_some_and(|(built, root, locale)| {
+            *built == version && *root == self.root && *locale == language
+        });
         if !fresh {
-            let (marks, ignored) = self.build_other_marks();
+            let (marks, repositories) = self.build_other_marks();
             *cache.marks.borrow_mut() = marks;
-            *cache.ignored.borrow_mut() = ignored;
-            *cache.built_for.borrow_mut() = Some((version, self.root.clone()));
+            *cache.repositories.borrow_mut() = repositories;
+            *cache.built_for.borrow_mut() = Some((version, self.root.clone(), language));
         }
     }
 
@@ -118,14 +140,14 @@ impl GitState {
             .collect()
     }
 
-    /// 一次加锁换算出其他各仓库的文件树状态（含仓库文件夹本身）与各自的忽略路径集合。
-    fn build_other_marks(&self) -> (HashMap<PathBuf, Change>, HashMap<PathBuf, HashSet<PathBuf>>) {
+    /// 一次加锁换算出其他各仓库的文件树标记、仓库摘要与忽略路径集合。
+    fn build_other_marks(&self) -> (HashMap<PathBuf, Change>, HashMap<PathBuf, RepositoryMarks>) {
         let summaries = self
             .summaries
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut merged: HashMap<PathBuf, Change> = HashMap::new();
-        let mut ignored: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
+        let mut repositories = HashMap::new();
         let others = summaries
             .iter()
             .filter(|(root, _)| Some(*root) != self.root.as_ref());
@@ -139,10 +161,12 @@ impl GitState {
                 let slot = merged.entry(path).or_insert(change);
                 *slot = (*slot).max(change);
             }
-            if !status.ignored.is_empty() {
-                ignored.insert(root.clone(), status.ignored.iter().cloned().collect());
-            }
+            let repo = RepositoryMarks {
+                state: PlaceState::of(status),
+                ignored: status.ignored.iter().cloned().collect(),
+            };
+            repositories.insert(root.clone(), repo);
         }
-        (merged, ignored)
+        (merged, repositories)
     }
 }

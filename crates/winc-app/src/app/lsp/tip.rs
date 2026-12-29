@@ -401,12 +401,16 @@ impl App {
     /// 选择）。有选区时指针离开卡片后仍可复制；在别处按下鼠标或按键时选区清除。
     pub(in crate::app) fn lsp_tip_holds(&self, card: TipCard) -> bool {
         let (x, y) = self.mouse();
-        let tips = &self.lsp.tips;
-        let selected = tips.select.is_some_and(|select| {
-            select.card == card && (select.anchor != select.head || tips.drag.is_some())
-        });
-        selected
+        self.lsp_tip_selecting(card)
             || (self.hits.lsp_tips.iter()).any(|hit| hit.card == card && hit.zone.contains(x, y))
+    }
+
+    /// 卡片中已有选区或正在拖动选择。
+    pub(super) fn lsp_tip_selecting(&self, card: TipCard) -> bool {
+        let tips = &self.lsp.tips;
+        tips.select.is_some_and(|select| {
+            select.card == card && (select.anchor != select.head || tips.drag.is_some())
+        })
     }
 
     /// 返回卡片 `card` 在内容为 `stamp` 时的滚动距离（逻辑像素），尚未滚动时为 0。

@@ -14,7 +14,7 @@ use crate::view::popover::{
 use crate::view::popup_menu::{ROW, ROW_INSET, SEPARATOR_INSET, band_ink};
 use crate::view::tooltip::{
     TIP_LINE, draw_tip_rows, draw_tip_selection, hover_above, language_anchor, language_rect,
-    tip_font, tip_layout, tip_span,
+    language_room, tip_font, tip_layout, tip_span,
 };
 use winc_keymap::Action;
 use winc_theme::{BUTTON_GAP, BUTTON_SMALL};
@@ -98,7 +98,6 @@ pub(super) fn draw_diagnostic_card(
         .as_ref()
         .map_or(0.0, |layout| RULE_GAP + layout.height);
     let content = height + hover_h;
-    let view_h = content.min(max_h);
     // 没有「快速修复」时，末行文字的中线与首行一样距卡片边缘 `LINE_CENTER`。
     let last = match (&layout, entries.lines.last()) {
         (Some(_), _) => TIP_LINE,
@@ -106,9 +105,23 @@ pub(super) fn draw_diagnostic_card(
         (None, _) => LINE_HEIGHT,
     };
     let bottom_pad = if fix { footer } else { pad_y(last) };
+    // 说明和快速修复可能分批到达。已显示的卡片优先在原侧滚动，空间不足一行时再换边。
+    let mut above = hover_above(app);
+    let mut view_h = content.min(max_h);
+    if tip == TipCard::Diagnostic
+        && let Some(zone) = app.lsp_pointer_zone()
+    {
+        let (top, bottom) = language_room(app, anchor);
+        let previous = zone.y < anchor.y;
+        let room = (if previous { top } else { bottom }) - top_pad - bottom_pad;
+        if room >= LINE_HEIGHT {
+            above = previous;
+            view_h = view_h.min(room);
+        }
+    }
     let w = (width + 2.0 * PAD_X).min(max_w).ceil();
     let h = top_pad + view_h + bottom_pad;
-    let rect = language_rect(app, anchor, hover_above(app), (w, h));
+    let rect = language_rect(app, anchor, above, (w, h));
     let view = Rect::new(rect.x, rect.y + top_pad, rect.w, view_h);
     let fix_rect = Rect::new(rect.x, rect.bottom() - FOOTER_PAD - ROW, rect.w, ROW);
     let text_x = rect.x + PAD_X + mark;

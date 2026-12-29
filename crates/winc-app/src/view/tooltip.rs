@@ -55,9 +55,13 @@ pub(super) fn draw_tooltip(app: &mut App, frame: &mut Frame<'_>) {
         }
         return;
     } else if let Hover::LspDiagnostic(index) = app.pointer.hover
-        && rested
         && !app.command_popup_active()
     {
+        // 说明可能先于诊断的悬停延时返回。等同一张卡片就绪，避免先画一张不同位置的说明。
+        if !rested {
+            app.lsp_note_pointer_card(None);
+            return;
+        }
         // 诊断的下划线或问题圆点：与跳转到诊断时相同的诊断卡片，不遮挡诊断所在的一行；
         // 名字的说明合并在同一张卡片中。
         editor::hint::draw_pointer_card(app, frame, index);
@@ -183,7 +187,7 @@ pub(super) fn keep_long_names_in_place(app: &mut App, frame: &mut Frame<'_>) {
         let row = workspace::sidebar::overflow_row(app, index);
         if workspace::sidebar::tree_name_cut(app, frame, entry, row) {
             let mut text = (app.relative_path(&entry.path)).unwrap_or_else(|| entry.name.clone());
-            if let Some(details) = app.tree_details_of(index) {
+            if let Some(details) = workspace::sidebar::tree_details(app, index) {
                 text = format!("{text}\n{details}");
             }
             tip = Some((row, text));
@@ -207,13 +211,15 @@ pub(super) fn keep_long_names_in_place(app: &mut App, frame: &mut Frame<'_>) {
     app.hits.name_tip = tip;
 }
 
-/// 返回鼠标所在的文件树中文件的详情（设置 `tree.showDetails` 打开时）：对着这一行，文字是大小和
-/// 修改时间。
+/// 返回鼠标所在的文件树行及其文件详情或仓库摘要。
 fn tree_tip(app: &App) -> Option<(Rect, String)> {
     let Hover::TreeRow(index) = app.pointer.hover else {
         return None;
     };
-    Some((app.hits.tree_hovered?, app.tree_details_of(index)?))
+    Some((
+        app.hits.tree_hovered?,
+        workspace::sidebar::tree_details(app, index)?,
+    ))
 }
 
 /// 返回鼠标所在按钮（查找条、文件树、侧栏、预览切换、格式工具栏等）的提示：对着的范围和文字；
@@ -806,6 +812,15 @@ fn tip_rect(
 
 /// 返回编辑区内语言提示所附的字符区域。
 pub(in crate::view) fn language_anchor(app: &App, at: usize) -> Option<Rect> {
+    if app.command_popup_active() && app.markdown_live() {
+        let caret = super::preview::markdown::caret_rect(app, at)?;
+        return app
+            .preview
+            .markdown
+            .area
+            .contains(caret.x, caret.y + caret.h / 2.0)
+            .then_some(caret);
+    }
     let (x, y) = app.anchor_point(at)?;
     if !app.layout.text.contains(x, y + app.fonts.line_height / 2.0) {
         return None;
@@ -1052,6 +1067,15 @@ pub(in crate::view) fn hover_above(app: &App) -> bool {
     app.config.hover_above == Some(true)
 }
 
+/// 所在行上、下两侧扣除卡片边框后可容纳的高度。
+pub(in crate::view) fn language_room(app: &App, anchor: Rect) -> (f32, f32) {
+    let bounds = app.layout.text;
+    (
+        edge_above(anchor.y) - EDGE - bounds.y,
+        bounds.bottom() - edge_below(anchor.bottom()) - EDGE,
+    )
+}
+
 /// 返回附在字符区域 `anchor`（一行高）旁、宽高为 `size` 的说明卡片。
 ///
 /// 卡片的细边框外沿落在该行的上边界或下边界，不切过相邻一行字形的中部；文字与该字符左对齐。
@@ -1063,14 +1087,12 @@ pub(in crate::view) fn language_rect(
     above: bool,
     (w, h): (f32, f32),
 ) -> Rect {
-    let bounds = app.layout.text;
+    let (top, bottom) = language_room(app, anchor);
     let (up, down) = (edge_above(anchor.y) - h, edge_below(anchor.bottom()));
-    let fits_up = up - EDGE >= bounds.y;
-    let fits_down = down + h + EDGE <= bounds.bottom();
-    let y = match (above, fits_up, fits_down) {
+    let y = match (above, h <= top, h <= bottom) {
         (true, true, _) | (false, true, false) => up,
         (_, _, true) => down,
-        _ if anchor.y - bounds.y > bounds.bottom() - anchor.bottom() => up,
+        _ if top > bottom => up,
         _ => down,
     };
     Rect::new(language_x(app, anchor, w), y.round(), w, h)

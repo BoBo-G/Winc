@@ -187,6 +187,11 @@ impl RunConfigs {
         chosen.or_else(|| self.list.first())
     }
 
+    /// 是否存在来自 `.winc/run.json` 的显式运行配置（非自动识别）。
+    pub fn has_explicit(&self) -> bool {
+        self.list.iter().any(|entry| !entry.detected)
+    }
+
     /// 返回配置 `entry` 显示的名字：配置来自不止一个目录时前面加上目录名，以「 · 」隔开（与菜单
     /// 副标题中的分隔相同）。
     pub fn label(&self, entry: &RunEntry) -> String {
@@ -301,7 +306,7 @@ fn quote(arg: &str, kind: ShellKind) -> String {
         return arg.to_owned();
     }
     match kind {
-        ShellKind::Posix | ShellKind::Wsl => format!("'{}'", arg.replace('\'', r"'\''")),
+        ShellKind::Posix | ShellKind::Wsl => winc_pty::scripts::single_quoted(arg),
         ShellKind::Fish => format!("'{}'", fish_single(arg)),
         ShellKind::Nu => format!("\"{}\"", nu_double(arg)),
         ShellKind::PowerShell
@@ -414,6 +419,23 @@ fn launch_kind(launch: &Launch, windows: bool) -> ShellKind {
         Some(program) => shell_kind(program),
         None if windows => ShellKind::PowerShell,
         None => ShellKind::Posix,
+    }
+}
+
+impl Launch {
+    /// 菜单中选择的 WSL 和从 UNC 目录启动的默认终端都显式指定发行版。
+    /// 只识别启动参数开头的发行版选项，避免把其他命令里的 `-d` 当作目标。
+    pub(super) fn local_wsl(&self, windows: bool) -> Option<&str> {
+        let [flag, name, ..] = self.args.as_slice() else {
+            return None;
+        };
+        if windows
+            && matches!(flag.as_slice(), b"-d" | b"--distribution")
+            && launch_kind(self, windows) == ShellKind::Wsl
+        {
+            return std::str::from_utf8(name).ok().filter(|s| !s.is_empty());
+        }
+        None
     }
 }
 
@@ -1175,6 +1197,18 @@ impl App {
             RunButton::Start => self.run_current_config(),
             RunButton::Stop => self.stop_current_config(),
         }
+    }
+
+    /// 是否在终端标签栏右侧显示运行配置控件：仅当项目显式配置了非空 `.winc/run.json` 或任一运行配置
+    /// 正在运行时显示，否则收进右上角「⋯」菜单以保持标签栏简洁。
+    pub(crate) fn show_terminal_run_controls(&self) -> bool {
+        self.editor.root().is_some()
+            && (self.run.has_explicit()
+                || self
+                    .run
+                    .list
+                    .iter()
+                    .any(|e| self.running_config(e).is_some()))
     }
 
     /// 选中第 `index` 个配置。

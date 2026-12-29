@@ -59,7 +59,7 @@ pub(crate) enum PopupRow {
     /// 分组标题，不能选中。
     Header(String),
     /// 一条命令：文字、左边的图标、快捷键的显示文字、是否可用、是否打勾、是否为可以打勾的选项
-    /// 或开关、是否危险样式、编号（同系统菜单的 tag）、文字是否为字体名（见 [`FontSamples`]）。
+    /// 或开关、是否危险样式、编号（同系统菜单的 tag）、预览使用的字体主名（见 [`FontSamples`]）。
     Item {
         label: MenuLabel,
         icon: Option<MenuIcon>,
@@ -69,7 +69,7 @@ pub(crate) enum PopupRow {
         checkable: bool,
         danger: bool,
         tag: isize,
-        font: bool,
+        font: Option<&'static str>,
     },
     /// 顶部横排图标网格。
     Grid(Vec<PopupCell>),
@@ -332,7 +332,7 @@ fn filtered(all: &[PopupRow], typed: &str) -> Vec<PopupRow> {
             checkable: false,
             danger: false,
             tag: 0,
-            font: false,
+            font: None,
         });
     }
     rows.extend(matched.into_iter().map(|(_, row)| row.clone()));
@@ -514,7 +514,7 @@ fn entry_rows(entries: Vec<FolderEntry>) -> Vec<PopupRow> {
                 checkable: false,
                 danger: false,
                 tag: 0,
-                font: false,
+                font: None,
             },
         })
         .collect()
@@ -595,10 +595,12 @@ impl App {
                         checkable: check.is_some(),
                         danger,
                         tag: *numbered,
-                        font: matches!(
-                            command,
-                            MenuCommand::Font(_) | MenuCommand::FallbackFont(_)
-                        ),
+                        font: match command {
+                            MenuCommand::Font(_) | MenuCommand::FallbackFont(_) => {
+                                Some(command.label())
+                            }
+                            _ => None,
+                        },
                     });
                 }
                 MenuEntry::Grid(commands) => {

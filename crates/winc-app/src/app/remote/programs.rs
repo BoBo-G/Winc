@@ -320,7 +320,7 @@ fn describe_failure(failure: &crate::web::Failure) -> String {
         Failure::NotFound => t!("workspace-remote-error-not-found").to_owned(),
         Failure::RateLimited => t!("workspace-remote-error-rate-limited").to_owned(),
         Failure::Invalid => t!("workspace-remote-error-checksum").to_owned(),
-        Failure::Server | Failure::Other(_) => failure.message(),
+        Failure::Server | Failure::Tls | Failure::Other(_) => failure.message(),
     }
 }
 

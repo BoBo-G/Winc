@@ -3,7 +3,7 @@
 use winc_i18n::t;
 
 use super::*;
-use crate::app::Focus;
+use crate::app::{Focus, SearchHistorySource};
 use crate::icons::Direction;
 use winc_layout::SearchButton;
 
@@ -24,17 +24,17 @@ pub(in crate::view) fn draw_match(
     frame.rect_clipped(rect, radius, fill, clip);
 }
 
-/// 绘制查找条或全局搜索面板的搜索历史下拉按钮。
+/// 绘制各查询框共用的搜索历史下拉按钮。
 pub(super) fn draw_history_button(
     app: &App,
     frame: &mut Frame<'_>,
     rect: Rect,
     clip: Rect,
     hovered: bool,
-    global: bool,
+    source: SearchHistorySource,
 ) {
     let p = &*app.palette;
-    let active = app.search_history_open(global);
+    let active = app.overlays.menu_button == Some(MenuButton::SearchHistory(source));
     draw_button(frame, p, rect, clip, hovered, active);
     let color = if active {
         p.accent
@@ -237,7 +237,7 @@ fn draw_search_bar(
         parts.history,
         bar,
         hovered(SearchButton::History),
-        false,
+        SearchHistorySource::FindBar,
     );
 
     // 匹配计数靠查找区域右端，在第一行的高度上居中。

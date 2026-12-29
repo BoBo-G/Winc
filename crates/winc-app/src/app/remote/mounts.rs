@@ -41,11 +41,16 @@ pub(crate) fn local_folder(folders: &BTreeMap<String, String>, path: &Path) -> O
         };
         best = Some((folder.len(), mapped));
     }
-    match (best, at.target.distro()) {
-        (Some((_, path)), _) => Some(path),
-        (None, Some(distro)) if cfg!(windows) => join_local(&format!(r"\\wsl$\{distro}"), &at.path),
-        _ => None,
+    best.map(|(_, path)| path).or_else(|| wsl_share(&at))
+}
+
+/// 在 Windows 上直接访问 WSL 发行版中的原文件。只接受能原样表示的路径，不探测共享目录。
+pub(in crate::app) fn wsl_share(at: &Location) -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
     }
+    let distro = at.target.distro()?;
+    join_local(&format!(r"\\wsl$\{distro}"), &at.path)
 }
 
 /// 拆开 `remote.localFolders` 的键 `目标:/路径`（读配置时已规范过）；目标无效时返回 `None`。
@@ -82,7 +87,7 @@ fn join_local(local: &str, rest: &[u8]) -> Option<PathBuf> {
 /// 远端的名字 `name` 在 Windows 上是否原样表示同一个文件。
 ///
 /// `\\`、`:` 会被当成分隔符或盘符，`<>"|?*` 不能出现在名字里，末尾的 `.` 和空格会被系统去掉，
-/// `CON`、`NUL`、`COM1` 这类名字（带不带扩展名）指向设备：这些名字换算后会指向别的文件。
+/// `CON`、`NUL`、`COM1` 这类名字（带不带扩展名）指向设备。控制字符也不能用于文件名。
 fn windows_name(name: &str) -> bool {
     const DEVICES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
     let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
@@ -90,7 +95,7 @@ fn windows_name(name: &str) -> bool {
         stem.strip_prefix(prefix)
             .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
     };
-    !name.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
+    !name.contains(|c| c < ' ' || matches!(c, '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'))
         && !name.ends_with(['.', ' '])
         && !DEVICES.contains(&stem.as_str())
         && !numbered("COM")
@@ -172,7 +177,7 @@ mod tests {
     #[test]
     fn names_windows_would_change_are_refused() {
         for bad in [
-            "a.", "a ", "a:b", "a\\b", "x?.txt", "CON", "nul.txt", "COM1", "lpt9.log",
+            "a.", "a ", "a\nb", "a:b", "a\\b", "x?.txt", "CON", "nul.txt", "COM1", "lpt9.log",
         ] {
             assert!(!windows_name(bad), "{bad}");
         }

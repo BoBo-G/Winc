@@ -309,6 +309,7 @@ pub(in crate::view) fn draw_glyph_run(
     let start = range.start;
     let mut token = tokens.partition_point(|t| t.end <= start);
     let mut joined = start;
+    let mut shaped_until = start;
     let mut gap = text::GapCursor::new(gaps, start);
     for col in range {
         let c = chars[col];
@@ -363,7 +364,7 @@ pub(in crate::view) fn draw_glyph_run(
         .min(fade_end)
         .min(next_gap(gaps, col));
         let run_end = ligatures
-            .then(|| ligature_at(chars, col, (limit, bracket_end)))
+            .then(|| ligature_at(chars, col, (limit, bracket_end), &mut shaped_until))
             .flatten();
         if let Some(end) = run_end {
             let run: String = chars[col..end].iter().collect();
@@ -453,8 +454,16 @@ pub(in crate::view) fn ligature_at(
     chars: &[char],
     col: usize,
     (limit, symbol_limit): (usize, usize),
+    shaped_until: &mut usize,
 ) -> Option<usize> {
-    ligature_tag(chars, col, limit).or_else(|| ligature_run(chars, col, limit.min(symbol_limit)))
+    // 整段未形成连字也不能再单独尝试它的后缀，否则会丢失字体用来禁止连字的前文。
+    if col < *shaped_until {
+        return None;
+    }
+    let end = ligature_tag(chars, col, limit)
+        .or_else(|| ligature_run(chars, col, limit.min(symbol_limit)))?;
+    *shaped_until = end;
+    Some(end)
 }
 
 /// 返回从 `col` 起、在 `limit` 之前的一段相邻符号的末尾（不含）；不足两个字符时返回 `None`。

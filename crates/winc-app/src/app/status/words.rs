@@ -1,9 +1,11 @@
-//! 状态栏上 Markdown 文档的字数：整篇的字数，有选区时另有选中部分的字数。
+//! 状态栏上纯文本和 Markdown 文档的字数：整篇的字数，有选区时另有选中部分的字数。
 //!
 //! 在后台数（`winc_preview::markdown::words`），按文档、版本和选区缓存：打字时不在界面线程上
 //! 读整篇，结果出来之前显示上一次的数。选区取自源文本，或在预览中取自预览的文字。
 
 use std::sync::mpsc;
+
+use winc_preview::markdown::words;
 
 use super::*;
 
@@ -45,18 +47,19 @@ impl Default for Words {
 }
 
 impl App {
-    /// 当前文档要数字数时的依据：Markdown 文本文档，不是按需读取的大文件。
+    /// 只统计已读入内存的纯文本和 Markdown 文档，跳过输出标签和按需读取的大文件。
     fn words_key(&self) -> Option<Key> {
         let doc = self.editor.active()?;
-        if doc.preview_kind() != Some(winc_editor::PreviewKind::Markdown)
-            || !doc.holds_file_text()
-            || doc.is_large()
-        {
+        if doc.title.is_some() || !doc.holds_file_text() || doc.is_large() {
             return None;
         }
         let md = &self.preview.markdown;
         // 可直接编辑的预览中，选区记在文档上。
-        let in_preview = self.markdown_focused() && md.doc == Some(doc.id);
+        let in_preview = match doc.highlighter.language().id {
+            "text" => false,
+            "markdown" => self.markdown_focused() && md.doc == Some(doc.id),
+            _ => return None,
+        };
         let span = match (in_preview, md.selection) {
             (true, Some((a, b))) if a != b => Span::Preview {
                 serial: md.parse_serial,
@@ -79,9 +82,13 @@ impl App {
         if words.done.is_some_and(|(k, ..)| k == key) || words.running.is_some() {
             return;
         }
-        let Some(rope) = self.editor.active().and_then(|d| d.text().rope()).cloned() else {
+        let Some(doc) = self.editor.active() else {
             return;
         };
+        let Some(rope) = doc.text().rope().cloned() else {
+            return;
+        };
+        let plain = doc.highlighter.language().id == "text";
         // 预览中选中的文字只在开始数的这一刻取，数的过程在后台。
         let picked = match key.2 {
             Span::Preview { .. } => self.markdown_selected_text(),
@@ -94,17 +101,17 @@ impl App {
         self.status.words.running = Some(key);
         let sender = self.status.words.results.0.clone();
         self.spawn_then(UserEvent::Counted, move || {
+            let count = if plain {
+                words::count_plain
+            } else {
+                words::count
+            };
             let len = rope.len_chars();
-            let total =
-                known.unwrap_or_else(|| winc_preview::markdown::words::count(rope.chunks()));
+            let total = known.unwrap_or_else(|| count(rope.chunks()));
             let selected = match key.2 {
-                Span::Preview { .. } => picked
-                    .as_deref()
-                    .map_or(0, |text| winc_preview::markdown::words::count([text])),
+                Span::Preview { .. } => picked.as_deref().map_or(0, |text| words::count([text])),
                 Span::Source(from, to) => match (from.min(len), to.min(len)) {
-                    (a, b) if a < b => {
-                        winc_preview::markdown::words::count(rope.slice(a..b).chunks())
-                    }
+                    (a, b) if a < b => count(rope.slice(a..b).chunks()),
                     _ => 0,
                 },
             };
@@ -124,7 +131,7 @@ impl App {
         self.request_redraw();
     }
 
-    /// 状态栏上的字数：当前 Markdown 文档数过时为 `Some`，内容是（整篇，选中部分）。
+    /// 状态栏上的字数：当前文档数过时为 `Some`，内容是（整篇，选中部分）。
     ///
     /// 新的结果出来之前显示这个文档上一次的结果。
     pub(crate) fn word_count(&self) -> Option<(usize, usize)> {

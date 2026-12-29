@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn loopback_urls_map_to_the_forwarded_local_port() {
-    let cases: [(&str, (&str, u16), &str); 6] = [
+    let cases = [
         (
             "http://localhost:5173/",
             ("localhost", 5173),
@@ -27,6 +27,11 @@ fn loopback_urls_map_to_the_forwarded_local_port() {
             ("localhost", 80),
             "http://localhost:6000/",
         ),
+        (
+            "https://user:p%40ss@LocalHost.:5173/a?q=@",
+            ("localhost", 5173),
+            "https://user:p%40ss@localhost:6000/a?q=@",
+        ),
     ];
     for (url, remote, local) in cases {
         let found = Loopback::parse(url).unwrap();
@@ -36,6 +41,10 @@ fn loopback_urls_map_to_the_forwarded_local_port() {
     for other in [
         "https://example.com:5173/",
         "http://localhost.example:80/",
+        "http://localhost@external.example:5173/",
+        r"http://external.example\@localhost:5173/",
+        "http://user@[localhost]:5173/",
+        "http://user@localhost:+5173/",
         "ftp://localhost:21/",
         "http://localhost:0/",
         "http://localhost:99999/",

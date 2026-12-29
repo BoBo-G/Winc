@@ -10,7 +10,7 @@ use winc_i18n::t;
 
 use crate::app::diff::DIFF_HSCROLL;
 use crate::app::git::merge::{MergePanes, MergeTarget, PANE_HEADER, PANE_PAD, PanesKind};
-use crate::view::diff::draw_ribbon;
+use crate::view::diff::{draw_ribbon, draw_word_mark};
 use crate::view::editor::{blame_ages, draw_blame_cell};
 use crate::view::*;
 use winc_layout::hscrollbar_thumb;
@@ -578,8 +578,7 @@ fn draw_side_pane(
                     if let Some(span) = winc_editor::diff_view::mark_span(&chars, mark) {
                         let x0 = axis.x(row_x.x_of(span.start));
                         let x1 = axis.x(row_x.x_of(span.end));
-                        let rect = Rect::new(x0, band.y + 2.0, (x1 - x0).max(2.0), lh - 4.0);
-                        frame.rect_clipped(rect, 3.0, shade.word, text);
+                        draw_word_mark(frame, (x0, x1), (band.y, lh), shade.word, text);
                     }
                 }
             }

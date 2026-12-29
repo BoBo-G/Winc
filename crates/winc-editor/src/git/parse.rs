@@ -583,6 +583,7 @@ pub(super) fn parse_grep_names(output: &[u8], root: &Path) -> HashSet<PathBuf> {
 /// 路径相对于 `root`，返回的是绝对路径。
 pub(super) fn parse_status(output: &[u8], root: &Path) -> Option<Status> {
     let mut status = Status::default();
+    let mut deleted = HashSet::new();
     let mut fields = output.split(|b| *b == 0).filter(|f| !f.is_empty());
     let path = path_in(root);
 
@@ -596,6 +597,9 @@ pub(super) fn parse_status(output: &[u8], root: &Path) -> Option<Status> {
                 let xy = parts.nth(1)?;
                 let sub = parts.next()?;
                 let rest = parts.nth(5)?;
+                if xy.starts_with(b"D") && status.entries.len() < STATUS_LIMIT {
+                    deleted.insert(rest);
+                }
                 push_entry(&mut status, entry(path(rest), None, xy, sub)?);
             }
             b'2' => {
@@ -631,6 +635,10 @@ pub(super) fn parse_status(output: &[u8], root: &Path) -> Option<Status> {
             }
             b'?' => {
                 let rest = text.get(2..)?;
+                // 暂存删除与同名未跟踪文件仍可分别操作，统计文件数时只计一次。
+                if status.entries.len() < STATUS_LIMIT && deleted.contains(rest) {
+                    status.recreated += 1;
+                }
                 // 未跟踪的目录以 `/` 结尾。
                 let dir = rest.strip_suffix(b"/");
                 let untracked = Entry {

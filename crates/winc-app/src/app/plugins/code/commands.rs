@@ -168,6 +168,7 @@ const ALLOWED: &[Action] = &[
     Action::ToggleSidebar,
     Action::FocusSidebar,
     Action::ShowFiles,
+    Action::ShowOpenEditors,
     Action::ShowOutline,
     Action::ToggleProblems,
     Action::TogglePreview,

@@ -67,6 +67,14 @@ editor-bookmark-added = Bookmark added
 editor-bookmark-removed = Bookmark removed
 editor-bookmark-none = No bookmarks in this file
 editor-bookmark-none-workspace = No bookmarks in this workspace
+editor-bookmark-filter = Filter bookmarks by path or text
+editor-bookmark-no-match = No matching bookmarks
+editor-bookmark-clear-all = Clear All
+editor-bookmark-clear-confirm = Clear all bookmarks?
+editor-bookmark-clear-detail = { $count ->
+        [one] This removes the only bookmark in the list, even if hidden by the filter.
+       *[other] This removes all { $count } bookmarks in the list, including those hidden by the filter.
+    }
 editor-bookmark-cleared = Cleared { $count ->
         [one] { $count } bookmark
        *[other] { $count } bookmarks
@@ -81,6 +89,10 @@ editor-symbol-heading = Heading
 editor-symbol-section = Section
 editor-definition-no-name = No name to look up at the cursor
 editor-no-link = No link at the cursor
+editor-references-waiting = Finding references… · Esc Cancel
+editor-references-timeout = Finding references timed out
+editor-references-disconnected = Language server disconnected
+editor-references-failed = Could not find references
 editor-usages-not-found = No other usages of “{ $name }” found
 editor-header-source-not-found = No matching header or source file found
 editor-related-file-not-found = No related file in this folder
@@ -193,6 +205,8 @@ editor-remote-path-unavailable = Could not expand $PATH on the remote host
 editor-moved-while-saving = The file was moved while it was being saved
 editor-large-cannot-compare = The file is too large to compare
 editor-compare-no-text = This tab has no text to compare
+editor-compare-no-other-tab = No other text tab is available to compare
+editor-compare-invalid-tabs = Select two text tabs to compare
 editor-compare-clipboard-empty = The clipboard has no text
 editor-compare-changed = The files changed after they were compared. The comparison was refreshed.
 editor-compare-copy-edited = The file was edited after the copy. Undo it in the file’s tab.

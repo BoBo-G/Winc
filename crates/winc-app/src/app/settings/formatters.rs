@@ -738,6 +738,8 @@ impl App {
             | Setting::TextWidth
             | Setting::SplitPreviewPosition
             | Setting::OutlinePosition
+            | Setting::OpenEditorsPosition
+            | Setting::FilesEncoding
             | Setting::DefaultLanguage
             | Setting::TerminalPosition
             | Setting::TerminalTabPosition
@@ -779,6 +781,8 @@ impl App {
                     Setting::TextWidth => MenuTarget::TextWidth,
                     Setting::SplitPreviewPosition => MenuTarget::SplitPreviewPosition,
                     Setting::OutlinePosition => MenuTarget::OutlinePosition,
+                    Setting::OpenEditorsPosition => MenuTarget::OpenEditorsPosition,
+                    Setting::FilesEncoding => MenuTarget::FilesEncoding,
                     Setting::DefaultLanguage => MenuTarget::DefaultLanguage,
                     Setting::TerminalPosition => MenuTarget::TerminalPosition,
                     Setting::TerminalTabPosition => MenuTarget::TerminalTabPosition,

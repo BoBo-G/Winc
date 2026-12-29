@@ -3,6 +3,43 @@
 use super::*;
 
 impl App {
+    /// 点击视口顶部的折叠行时向上展开，锚定紧随其后的正文。其他折叠行向下展开。
+    pub(super) fn expand_diff_gap(&mut self, gap: usize) {
+        self.finish_diff_fold(true);
+        let visible = f64::from(self.scroll_track().h / self.fonts.line_height);
+        let combined = self.combined_inside_id().is_some();
+        let Some(doc) = self.editor.active_mut() else {
+            return;
+        };
+        let Some(view) = doc.diff.as_deref_mut() else {
+            return;
+        };
+        let pos = doc.scroll_line;
+        let top = view.side_scroll(RIGHT, pos.max(0.0), visible);
+        let row = top.floor() as usize;
+        // 合并视图中，尚未滚过段头时段内位置也是零，此时应保留上方其他文件。
+        let anchor = if (!combined || pos > 0.0)
+            && row + 1 < view.rows[RIGHT].len()
+            && let Some(SideRow::Fold { gap: at, lines }) = view.rows[RIGHT].get(row)
+            && *at == gap
+        {
+            Some(lines.end)
+        } else {
+            None
+        };
+        view.expand(gap);
+        if let Some(line) = anchor {
+            let first = view.row_of_new(line) as f64;
+            let scroll = view.pos_of_top(RIGHT, first - 1.0 + top.fract(), visible);
+            let id = doc.id;
+            set_scroll_line(doc, scroll);
+            self.shift_scroll_glide(id, scroll - pos);
+        } else {
+            self.start_diff_fold(gap, true);
+        }
+        self.clamp_scroll();
+    }
+
     /// 开始第 `gap` 段未改动内容展开（`expanding` 为真）或折叠的过渡，返回是否已开始。
     ///
     /// 调用时差异中该段须为展开状态。以下情况不做过渡：动态效果已关闭；该段无法折叠为一个

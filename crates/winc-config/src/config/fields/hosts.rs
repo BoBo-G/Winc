@@ -2,6 +2,7 @@
 //! 变量、服务程序的安装目录、目录监视和连上后转发的端口。
 
 use super::*;
+use crate::plugin::glob_matches;
 
 pub(in crate::config) const FIELDS: &[&str] = &[
     "lspCommands",
@@ -219,4 +220,43 @@ pub(super) fn hosts_json(hosts: &BTreeMap<String, RemoteHost>) -> Option<Json> {
         .iter()
         .map(|(name, host)| (name.as_str(), entry(host)));
     (!hosts.is_empty()).then(|| Json::object(pairs))
+}
+
+/// 连接目标 `target` 是否命中 `patterns` 中的任一条忽略规则（`remote.ignoreRecentHosts`）。
+///
+/// 规则支持 `*`（匹配任意长度）和 `?`（匹配单个字符），按 ASCII 不区分大小写比较：
+/// - 含 `@` 或面向容器、WSL 目标时，匹配完整目标（`target.as_str()`）与去掉端口后的主机
+///   （`target.host()`），使 `*@cloud-dev.example` 同时覆盖带端口的 `user@cloud-dev.example:2222`；
+/// - 不含 `@` 的规则对 SSH 目标还匹配主机名部分（去掉 `user@`），使 `cloud-dev.example`、
+///   `*.ephemeral.example` 也能匹配带用户名的连接目标；
+/// - 远端 Docker 容器（`docker=<容器>@<ssh目标>`）除自身外，同时检查所属的 SSH 宿主机。
+pub(crate) fn matches_ignored_host(patterns: &[String], target: &winc_backend::Target) -> bool {
+    patterns.iter().any(|pattern| {
+        let pattern = pattern.trim();
+        if pattern.is_empty() {
+            return false;
+        }
+        matches_target(pattern, target)
+            || target
+                .container()
+                .and_then(|(_, host)| host)
+                .is_some_and(|host| matches_target(pattern, &host))
+    })
+}
+
+fn matches_target(pattern: &str, target: &winc_backend::Target) -> bool {
+    let full = target.as_str();
+    let host = target.host();
+    if glob_matches(pattern, full, true) || glob_matches(pattern, &host, true) {
+        return true;
+    }
+    if !target.is_ssh() || pattern.contains('@') {
+        return false;
+    }
+    let bare = host.rsplit_once('@').map_or(host.as_ref(), |(_, h)| h);
+    if glob_matches(pattern, bare, true) {
+        return true;
+    }
+    let bare_full = full.rsplit_once('@').map_or(full, |(_, h)| h);
+    bare_full != bare && glob_matches(pattern, bare_full, true)
 }

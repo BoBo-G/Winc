@@ -13,6 +13,34 @@ function Get-Sha256([IO.Stream]$stream) {
     try { -join ($sha.ComputeHash($stream) | ForEach-Object { $_.ToString('x2') }) }
     finally { $sha.Dispose() }
 }
+# Sharing violations can occur on open and byte-range locks on read. Retry both
+# under one deadline, always hashing from the beginning on a fresh handle.
+function Open-VerifiedUpdatePackage([string]$path, [string]$expectedHash, [int]$timeoutSeconds = 10) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $stream = $null
+        try {
+            $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            if (-not $expectedHash -or (Get-Sha256 $stream) -ne $expectedHash) {
+                throw 'the update package changed after it was verified'
+            }
+            return $stream
+        } catch {
+            if ($stream) { $stream.Dispose() }
+            $cause = $_.Exception.GetBaseException()
+            if ($cause -isnot [IO.IOException] -or ($cause.HResult -band 0xffff) -notin @(32, 33)) { throw }
+            if ($timer.Elapsed.TotalSeconds -ge $timeoutSeconds) {
+                throw "update package is still locked after $timeoutSeconds seconds: $($cause.Message)"
+            }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
+# Release the verified handle before removing the package on either outcome.
+function Remove-UpdatePackage([IO.Stream]$stream, [string]$path) {
+    if ($stream) { $stream.Dispose() }
+    if ($path) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
+}
 function Wait-Unlocked([string]$directory, [string[]]$paths, [int]$timeoutSeconds = 10) {
     $deadline = [DateTime]::UtcNow.AddSeconds($timeoutSeconds)
     $prefix = [IO.Path]::GetFullPath($directory).TrimEnd([char]92) + [char]92
@@ -57,14 +85,11 @@ try {
         (Join-Path $directory 'OpenConsole.exe'),
         (Join-Path $directory 'conpty.dll')
     )
-    Wait-Unlocked $directory $watched 10
+    Wait-Unlocked $directory $watched
     # The package was verified when it was downloaded and has sat in the temporary directory
     # since. Open it without write or delete sharing, check it is still those bytes, and keep
     # it open until the installer has finished: nothing can replace it after this check.
-    $held = [IO.File]::Open($Setup, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-    if (-not $Expected -or (Get-Sha256 $held) -ne $Expected) {
-        throw 'the update package changed after it was verified'
-    }
+    $held = Open-VerifiedUpdatePackage $Setup $Expected
     $before = (Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash
     if ($Installer -eq 'msi') {
         $parameters = @{
@@ -93,22 +118,20 @@ try {
             throw 'the installer left the application unchanged'
         }
     }
-    $held.Dispose()
+    Remove-UpdatePackage $held $Setup
     $held = $null
-    if ($Log -and (Test-Path -LiteralPath $Log)) { Remove-Item -LiteralPath $Log -Force -ErrorAction SilentlyContinue }
-    if ($Setup -and (Test-Path -LiteralPath $Setup)) { Remove-Item -LiteralPath $Setup -Force -ErrorAction SilentlyContinue }
+    if ($Log) { Remove-Item -LiteralPath $Log -Force -ErrorAction SilentlyContinue }
     if ($Relaunch -eq '1') { Start-Process -FilePath $Executable -WorkingDirectory $directory }
     exit 0
 } catch {
-    if ($held) { $held.Dispose(); $held = $null }
-    if ($Setup -and (Test-Path -LiteralPath $Setup)) { Remove-Item -LiteralPath $Setup -Force -ErrorAction SilentlyContinue }
+    Remove-UpdatePackage $held $Setup
     # Writing the log must not replace the error being reported: `$Setup` is empty when the
     # caller passed no environment variables, and `Split-Path -Parent $null` would throw here.
     if ($Log) {
         try {
             $summary = if ($_.Exception -and $_.Exception.Message) { $_.Exception.Message.Trim() } else { ($_ | Out-String).Trim() }
             $detail = $_ | Out-String
-            "$summary`r`n$detail" | Set-Content -Path $Log -Encoding UTF8 -ErrorAction Stop
+            "$summary`r`n$detail" | Set-Content -LiteralPath $Log -Encoding UTF8 -ErrorAction Stop
         }
         catch { Write-Error "could not write $Log" -ErrorAction Continue }
     }

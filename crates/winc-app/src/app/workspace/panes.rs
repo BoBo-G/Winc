@@ -304,11 +304,9 @@ impl App {
             (rects.editor.w - gutter).max(0.0),
             rects.editor.h,
         );
-        if l.search.h > 0.0 {
-            l.search.w = l.search.w.min(rects.editor.w - 48.0).max(0.0);
-            l.search.x = rects.editor.right() - SCROLLBAR_HIT - 8.0 - l.search.w;
-            l.search.y = rects.editor.y + 8.0;
-        }
+        let rows = self.bars.find.row_heights();
+        l.search = winc_layout::Layout::search_rect(rects.editor, rows);
+        l.search_find_h = rows.0;
     }
 
     /// 把窗格 `pane` 换到前台：编辑器的标签和视图状态，以及标签栏的状态一起换。
@@ -331,6 +329,7 @@ impl App {
             None => ParkedPane::new(pane),
         };
         self.exchange_pane_ui(&mut parked);
+        self.sync_document_find();
         self.select_document_pane();
         parked.id = old;
         parked.controls = controls;
@@ -485,6 +484,7 @@ impl App {
         }
         self.use_pane_rects(rects);
         self.place_editor_parts();
+        self.offset_diff_find_bar();
         self.sync_wrap();
         let result = f(self);
         self.switch_pane(back);

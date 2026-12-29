@@ -196,17 +196,19 @@ struct History {
     entries: Vec<String>,
     /// 正在查看的条目下标（从 0 起）；没有翻阅历史时为 `None`。
     cursor: Option<usize>,
+    /// 清空历史后保留输入内容，直到再次编辑前不把它记回历史。
+    cleared: bool,
 }
 
 impl History {
     /// 记录一条历史：先移除相同条目，再追加为最新一条，并结束翻阅历史的状态。
     ///
-    /// 空文字不记录。
-    fn record(&mut self, text: &str) {
+    /// 返回是否已记录。空文字和刚清除的内容不记录。
+    fn record(&mut self, text: &str) -> bool {
         self.cursor = None;
 
-        if text.is_empty() {
-            return;
+        if text.is_empty() || self.cleared {
+            return false;
         }
 
         self.entries.retain(|e| e != text);
@@ -216,6 +218,7 @@ impl History {
         }
 
         self.entries.push(text.to_owned());
+        true
     }
 
     /// 当前文字不在历史中时先记录，以便翻阅时能找到该条目。
@@ -1076,15 +1079,39 @@ impl TextField {
         let mut entries: Vec<String> = entries.into_iter().filter(|e| !e.is_empty()).collect();
         let over = entries.len().saturating_sub(HISTORY_LIMIT);
         entries.drain(..over);
-        self.history = History {
-            entries,
-            cursor: None,
-        };
+        self.history.entries = entries;
+        self.history.cursor = None;
     }
 
-    /// 把当前文字记入输入历史；查找、替换和关闭查找条时调用。
-    pub fn remember(&mut self) {
-        self.history.record(&self.text);
+    /// 清除历史并保留当前文字，关闭输入框时不再自动收录它。
+    pub(crate) fn clear_history(&mut self) {
+        self.history.entries.clear();
+        self.history.cursor = None;
+        self.history.cleared = true;
+    }
+
+    /// 在输入框之间转移同一条查询时，保留清空历史的状态。
+    pub(crate) fn inherit_history_clear(&mut self, source: &Self) {
+        if self.text() == source.text() {
+            self.history.cleared = source.history.cleared;
+        }
+    }
+
+    /// 文档各自保留查找内容，窗口只保留一份查找历史。其他文档可能已更新或清空历史，
+    /// 仅当当前位置仍对应同一条内容时继续翻阅。
+    pub(crate) fn take_history_from(&mut self, other: &mut Self) {
+        self.history.entries = std::mem::take(&mut other.history.entries);
+        self.history.cursor = self.history.cursor.filter(|&i| {
+            self.history
+                .entries
+                .get(i)
+                .is_some_and(|entry| entry == self.text())
+        });
+    }
+
+    /// 把当前文字记入输入历史，返回是否也应写入持久化历史。
+    pub fn remember(&mut self) -> bool {
+        self.history.record(&self.text)
     }
 
     /// 是否正在翻阅输入历史（上一次修改文字来自 [`TextField::recall`]）。
@@ -1151,6 +1178,7 @@ impl TextField {
         };
         let old = std::mem::replace(&mut self.text, text);
         Snapshot::push(to, old, self.caret, self.anchor);
+        self.history.cleared = false;
         self.invalidate_geometry();
         self.caret = caret;
         self.anchor = anchor;
@@ -1195,6 +1223,7 @@ impl TextField {
             Buffer::Shared(value, _) => Arc::make_mut(value),
         };
         buffer.replace_range(from..to, text);
+        self.history.cleared = false;
         self.invalidate_geometry();
         self.caret = from + text.len();
         self.anchor = self.caret;
@@ -1259,6 +1288,15 @@ impl TextField {
                     .map_or(0, |(start, _)| start)
             }
         }
+    }
+}
+
+/// 在单行内显示多行查询，保留换行位置。光标和选区的字节偏移仍以原文为准。
+pub(crate) fn single_line(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(['\n', '\r']) {
+        normalize_newlines(text).replace('\n', "↵").into()
+    } else {
+        text.into()
     }
 }
 

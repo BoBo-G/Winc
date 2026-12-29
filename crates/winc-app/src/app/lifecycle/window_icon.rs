@@ -4,7 +4,7 @@
 
 use std::sync::OnceLock;
 
-/// 应用图标 `winc.ico`：各尺寸的 PNG 依次存放，前面是图像目录。
+/// 应用图标 `winc.ico`：小尺寸为位图，256 像素为 PNG，前面是图像目录。
 const ICO: &[u8] = include_bytes!("../../../assets/winc.ico");
 
 /// 返回窗口图标；图标文件损坏时返回 `None`，窗口不设图标。

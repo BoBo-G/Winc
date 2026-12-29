@@ -293,8 +293,11 @@ fn revisions_view(
     submodule: bool,
     indent_heuristic: bool,
 ) -> DiffView {
-    let name = winc_editor::display_name(&file.path);
-    let language = winc_syntax::detect(if submodule { "" } else { &name });
+    let language = if submodule {
+        winc_syntax::detect("")
+    } else {
+        winc_editor::file_language(&file.path)
+    };
     let mut old_side = DiffSide::new(
         revision_title(old, old_text.is_some()),
         old_text.as_deref().unwrap_or(""),
@@ -345,7 +348,7 @@ pub(super) fn local_diff(
     }
     let old = old?;
     let (new, encoding) = optional_worktree_text(path, &name, link)?.unzip();
-    let language = winc_syntax::detect(&name);
+    let language = winc_editor::file_language(path);
     let old_title = revision_title(Some(rev), old.is_some());
     let (new_title, editable) = match &new {
         Some(_) => (

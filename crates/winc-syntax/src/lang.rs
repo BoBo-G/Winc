@@ -3,7 +3,8 @@
 //! 各语言的元数据由 `languages/` 中的定义生成到 `generated.rs` 与 `generated/`。
 //! 本模块提供查找与识别。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::sync::{PoisonError, RwLock};
 
 use crate::LanguageRegistry;
@@ -11,7 +12,7 @@ use crate::LanguageRegistry;
 mod generated;
 mod names;
 mod plugins;
-pub use names::FileNames;
+pub use names::{FileNames, glob_matches};
 pub use plugins::LanguageDefinition;
 
 /// 一种语言的元数据，全部是静态数据。
@@ -139,6 +140,7 @@ const RELATED: &[&[&str]] = &[
     &["shell", "dockerfile", "makefile"],
     &["elixir", "erlang"],
     &["csharp", "fsharp"],
+    &["json", "jsonc"],
 ];
 
 impl Language {
@@ -281,6 +283,7 @@ impl Language {
                     | "llvm"
                     | "wat"
                     | "json"
+                    | "jsonc"
                     | "xml"
                     | "svg"
                     | "ini"
@@ -411,8 +414,8 @@ pub fn fence(info: &str) -> Option<&'static Language> {
         })
 }
 
-/// 用户为扩展名指定的语言：扩展名（小写）→ 语言。
-static EXTENSION_LANGUAGES: RwLock<BTreeMap<String, UserLanguage>> = RwLock::new(BTreeMap::new());
+/// 用户指定的文件类型。
+static USER_LANGUAGES: RwLock<FileNames<UserLanguage>> = RwLock::new(FileNames::empty());
 
 /// 用户指定的一种语言。
 enum UserLanguage {
@@ -422,19 +425,18 @@ enum UserLanguage {
     Other(String),
 }
 
-/// 设置用户为扩展名指定的语言，替换之前的设置；`pairs` 中每项为（扩展名，语言 id）。
+/// 设置用户指定的文件类型，替换之前的设置。`pairs` 中每项为（扩展名、文件名或模式，语言 id）。
 ///
-/// 设置对整个进程生效，优先于内置规则对同一扩展名的识别。扩展名不区分大小写，语言可写 id 或
-/// 名字（不区分大小写）。内置语言中没有的语言只在提供它的插件启用的窗口中生效。
+/// 设置对整个进程生效，优先于窗口和内置规则。语言可写 id 或名字（不区分大小写）。内置语言中
+/// 没有的语言只在提供它的插件启用的窗口中生效。
 pub fn set_extension_languages<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) {
-    let table = (pairs.into_iter())
-        .map(|(extension, id)| {
-            let language =
-                find(id).map_or_else(|| UserLanguage::Other(id.to_owned()), UserLanguage::Builtin);
-            (extension.to_ascii_lowercase(), language)
-        })
-        .collect();
-    *EXTENSION_LANGUAGES
+    let mut table = FileNames::empty();
+    for (key, id) in pairs {
+        let language =
+            find(id).map_or_else(|| UserLanguage::Other(id.to_owned()), UserLanguage::Builtin);
+        table.insert_user(key, language);
+    }
+    *USER_LANGUAGES
         .write()
         .unwrap_or_else(PoisonError::into_inner) = table;
 }
@@ -501,6 +503,16 @@ impl FileAssociations {
         }
         self.files
             .collect_globs(|lang| origin.is_related(lang), &mut globs);
+        USER_LANGUAGES
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .collect_globs(
+                |lang| {
+                    self.resolve_user(lang)
+                        .is_some_and(|language| origin.is_related(language))
+                },
+                &mut globs,
+            );
         globs.into_iter().collect()
     }
 
@@ -559,25 +571,32 @@ impl FileAssociations {
         self.files.insert(name, exact, language)
     }
 
-    /// 依次按用户扩展名、额外的完整文件名、额外的多段扩展名（最长的匹配优先）、额外的扩展名和
-    /// 内置规则识别语言，都认不出时按首行的 `#!` 行和模式行识别。
-    pub fn detect(&self, file_name: &str, first_line: &str) -> &'static Language {
-        self.user_language(file_name)
+    /// 按用户设置、窗口设置、内置规则的顺序识别路径或文件名。都认不出时再看首行。
+    pub fn detect(&self, path: &str, first_line: &str) -> &'static Language {
+        let (parent, file_name) = path
+            .rsplit_once(std::path::is_separator)
+            .unwrap_or(("", path));
+        self.user_language(path, file_name)
             .or_else(|| self.files.get(file_name).copied())
-            .or_else(|| builtin(file_name))
+            .or_else(|| builtin(parent, file_name))
             .or_else(|| first_line_language(first_line))
             .unwrap_or(&PLAIN)
     }
 
-    /// 返回用户为文件名 `file_name` 的扩展名指定的语言，窗口中没有该语言时返回 `None`。
-    fn user_language(&self, file_name: &str) -> Option<&'static Language> {
-        let table = EXTENSION_LANGUAGES
-            .read()
-            .unwrap_or_else(PoisonError::into_inner);
-        if table.is_empty() {
+    /// 返回用户指定的语言，窗口中没有该语言时返回 `None`。
+    fn user_language(&self, path: &str, file_name: &str) -> Option<&'static Language> {
+        // 空文件名用于新建纯文本文档，不参与通配符匹配。
+        if file_name.is_empty() {
             return None;
         }
-        match table.get(&extension(file_name)?)? {
+        let table = USER_LANGUAGES
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.resolve_user(table.get_path(path, file_name)?)
+    }
+
+    fn resolve_user(&self, language: &UserLanguage) -> Option<&'static Language> {
+        match language {
             UserLanguage::Builtin(language) => Some(language),
             UserLanguage::Other(id) => self.find(id),
         }
@@ -597,18 +616,30 @@ fn matches_compound(file_name: &str, ext: &str) -> bool {
 ///
 /// 以点开头、此外没有点的名字（如 `.env`）没有扩展名。
 pub fn unrecognized_extension(file_name: &str) -> Option<String> {
-    builtin(file_name).is_none().then(|| extension(file_name))?
+    if builtin("", file_name).is_some() {
+        return None;
+    }
+    extension(file_name).map(Cow::into_owned)
 }
 
 /// 文件名 `file_name` 的扩展名（小写）；没有扩展名时返回 `None`。
 ///
 /// 以点开头、此外没有点的名字（如 `.env`）没有扩展名。
-fn extension(file_name: &str) -> Option<String> {
+fn extension(file_name: &str) -> Option<Cow<'_, str>> {
     let (stem, extension) = file_name.rsplit_once('.')?;
-    (!stem.is_empty() && !extension.is_empty()).then(|| extension.to_ascii_lowercase())
+    (!stem.is_empty() && !extension.is_empty()).then(|| lowercase_extension(extension))
 }
 
-/// 按文件名识别语言：先按用户为扩展名指定的语言（见 [`set_extension_languages`]），再按内置规则
+/// 仅在扩展名含大写字母时分配字符串。
+fn lowercase_extension(extension: &str) -> Cow<'_, str> {
+    if extension.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(extension.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(extension)
+    }
+}
+
+/// 按路径或文件名识别语言：先按用户指定的语言（见 [`set_extension_languages`]），再按内置规则
 /// 依次匹配完整文件名、扩展名（不区分大小写）和文件名开头。
 ///
 /// 都认不出时返回纯文本的规则。
@@ -617,7 +648,20 @@ pub fn detect(file_name: &str) -> &'static Language {
 }
 
 /// 按内置规则识别文件名 `file_name`；认不出时返回 `None`。
-fn builtin(file_name: &str) -> Option<&'static Language> {
+fn builtin(parent: &str, file_name: &str) -> Option<&'static Language> {
+    // 只在对应工具的目录中把这些通用文件名识别为 JSONC。
+    let parent = std::path::Path::new(parent);
+    let jsonc = match file_name {
+        "settings.json" | "launch.json" | "tasks.json" | "extensions.json" => {
+            parent.ends_with(".vscode")
+        }
+        "config.json" | "run.json" => parent.ends_with(".winc"),
+        _ => false,
+    };
+    if jsonc {
+        return Some(&generated::JSONC);
+    }
+
     if let Some(language) = languages()
         .iter()
         .find(|l| l.file_names.contains(&file_name))
@@ -626,6 +670,9 @@ fn builtin(file_name: &str) -> Option<&'static Language> {
     }
 
     if let Some((stem, extension)) = file_name.rsplit_once('.') {
+        if extension == "json" && (stem.starts_with("tsconfig.") || stem.starts_with("jsconfig.")) {
+            return Some(&generated::JSONC);
+        }
         // 多段扩展名（如 `component.html`）优先于单段扩展名（`html`），更长的匹配优先；
         // 仅在文件名含至少两个 `.` 时扫描，避免对普通文件增加遍历开销。
         if stem.contains('.')
@@ -645,10 +692,10 @@ fn builtin(file_name: &str) -> Option<&'static Language> {
             return Some(language);
         }
 
-        let extension = extension.to_ascii_lowercase();
+        let extension = lowercase_extension(extension);
         if let Some(language) = languages()
             .iter()
-            .find(|l| l.extensions.contains(&extension.as_str()))
+            .find(|l| l.extensions.contains(&extension.as_ref()))
         {
             return Some(language);
         }
@@ -657,9 +704,8 @@ fn builtin(file_name: &str) -> Option<&'static Language> {
             !extension.is_empty() && extension.bytes().all(|b| b.is_ascii_digit() || b == b'-');
         if rotated
             && stem
-                .to_ascii_lowercase()
                 .rsplit_once('.')
-                .is_some_and(|(_, ext)| ext == "log")
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("log"))
         {
             return Some(&generated::LOG);
         }
@@ -671,7 +717,7 @@ fn builtin(file_name: &str) -> Option<&'static Language> {
         .find(|l| l.name_prefixes.iter().any(|p| file_name.starts_with(p)))
 }
 
-/// 按文件名识别语言，认不出时再按首行 `first_line` 的 `#!` 行识别解释器（见
+/// 按路径或文件名识别语言，认不出时再按首行 `first_line` 的 `#!` 行识别解释器（见
 /// [`Language::interpreters`]），仍认不出时按首行的 `-*- ... -*-` 模式行识别。
 pub fn detect_with_first_line(file_name: &str, first_line: &str) -> &'static Language {
     FileAssociations::empty().detect(file_name, first_line)

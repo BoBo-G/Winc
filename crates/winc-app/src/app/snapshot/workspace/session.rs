@@ -4,6 +4,30 @@
 use super::*;
 use winc_config::Tab;
 
+/// 新窗口尚无工作区或连接时，克隆位置决定目标发行版；更换位置也要更新目标。
+#[cfg(windows)]
+#[test]
+fn clone_destination_follows_the_selected_wsl_share() {
+    let mut app = blank_app(false);
+    app.open_clone_dialog();
+    app.edit_field(|field| field.insert("https://example.org/50%25.git"));
+    for (share, distro) in [
+        (r"\\wsl$\First\home\user", "First"),
+        (r"\\wsl.localhost\Second\home\user", "Second"),
+    ] {
+        app.on_picked(Pick::WorktreeFolder, Some(share.into()));
+        let plan = app.form_plan(app.overlays.form_dialog.as_ref().unwrap());
+        assert!(plan.enabled, "{:?}", plan.problem);
+        let at = winc_backend::locate(&plan.dir.unwrap()).unwrap();
+        assert_eq!(at.target.distro(), Some(distro));
+        assert_eq!(at.path, b"/home/user/50%25");
+    }
+    let local = sample_folder("clone-local-parent");
+    app.on_picked(Pick::WorktreeFolder, Some(local.clone()));
+    let plan = app.form_plan(app.overlays.form_dialog.as_ref().unwrap());
+    assert_eq!(plan.dir, Some(local.join("50%25")));
+}
+
 #[test]
 fn restoring_a_session_whose_active_tab_is_outside_the_front_pane() {
     let dir = sample_folder("session-panes-missing");

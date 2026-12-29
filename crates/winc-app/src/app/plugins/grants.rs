@@ -12,7 +12,7 @@ pub struct PermissionPrompt {
 }
 
 impl App {
-    pub(super) fn approval_at(&self, path: &Path) -> Option<PluginApproval> {
+    fn approval_at(&self, path: &Path) -> Option<PluginApproval> {
         self.plugin_in(path)?.approval()
     }
 
@@ -165,25 +165,69 @@ impl App {
         }
     }
 
-    /// 提示文件不再被占用的插件等待允许的权限。
+    /// 等到手动或后台更新写入的新清单读出后，再提示插件等待允许的权限。
     pub(super) fn notify_deferred_permissions(&mut self) {
-        let mut deferred = Vec::new();
-        if let Some(plugins) = self.plugins.as_mut() {
-            plugins.deferred_permission_prompts.retain(|(folder, id)| {
-                if self.link.shared.is_plugin_fs_locked(id) {
-                    true
-                } else {
-                    deferred.push(folder.clone());
-                    false
-                }
-            });
-        }
-        for folder in deferred {
-            self.notify_pending_permissions(&folder);
+        let Some(plugins) = self.plugins.as_mut() else {
+            return;
+        };
+        let shared = &self.link.shared;
+        let ready: Vec<_> = plugins
+            .deferred_permission_prompts
+            .extract_if(.., |_, id| {
+                !shared.is_plugin_fs_locked(id) && !shared.official.awaiting_reload(id)
+            })
+            .collect();
+        for (folder, id) in ready {
+            if self.installed_approval_loaded(&folder, &id) {
+                self.notify_pending_permissions(&folder);
+            }
         }
     }
 
-    /// 目录 `folder` 中的插件开启着且有等待允许的权限时，用一条提示列出全部这些权限。
+    fn installed_approval_loaded(&self, folder: &Path, id: &str) -> bool {
+        self.plugin_in(folder).is_some_and(|plugin| {
+            !plugin.development
+                && plugin.manifest.as_ref().is_ok_and(|m| {
+                    m.id == id
+                        && self
+                            .state
+                            .plugin_grants(id, &m.version, &m.permissions)
+                            .is_some()
+                })
+        })
+    }
+
+    /// 只提示当前安装实例的新增权限。后台更新返回后才会登记清单读取序号，须等下次读取。
+    pub(super) fn prompt_installed_permissions(
+        &mut self,
+        folder: PathBuf,
+        id: &str,
+        automatic: bool,
+    ) {
+        if !self.state.has_pending_plugin_permissions(id) {
+            return;
+        }
+        if !automatic
+            && !self.link.shared.is_plugin_fs_locked(id)
+            && self.installed_approval_loaded(&folder, id)
+        {
+            self.notify_pending_permissions(&folder);
+        } else if let Some(plugins) = self.plugins.as_mut() {
+            plugins
+                .deferred_permission_prompts
+                .insert(folder, id.to_owned());
+        }
+    }
+
+    /// 插件 `plugin` 是否在使用获准的权限：开启着，或只提供语言服务器和调试适配器。
+    fn uses_permissions(&self, plugin: &InstalledPlugin) -> bool {
+        let project = (self.plugins.as_ref()).and_then(|plugins| plugins.project.as_ref());
+        let status = status(plugin, &self.state, &self.config.plugins_active, project);
+        self.plugins_enabled() && status == PluginStatus::On
+            || official::tools_only(plugin, status, &self.config, &self.state)
+    }
+
+    /// 目录 `folder` 中的插件在使用权限且有等待允许的权限时，用一条提示列出全部这些权限。
     pub(super) fn notify_pending_permissions(&mut self, folder: &Path) {
         if let Some(plugins) = self.plugins.as_mut() {
             plugins
@@ -191,12 +235,6 @@ impl App {
                 .retain(|_, prompt| prompt.strong_count() != 0);
             plugins.permission_prompts.remove(folder);
         }
-        if !self.plugins_enabled() {
-            return;
-        }
-        let Some(plugins) = self.plugins.as_ref() else {
-            return;
-        };
         let Some(plugin) = self.plugin_in(folder) else {
             return;
         };
@@ -211,21 +249,10 @@ impl App {
         .map(<[Permission]>::to_vec) else {
             return;
         };
-        let active = &self.config.plugins_active;
-        if status(plugin, &self.state, active, plugins.project.as_ref()) != PluginStatus::On {
+        if !self.uses_permissions(plugin) {
             return;
         }
-        let name = plugin.name().to_owned();
-        self.notify_plugin_permissions(&name, approval, pending);
-    }
-
-    /// 用一条提示列出插件等待允许的权限，点「允许」即可授予全部这些权限。
-    pub(super) fn notify_plugin_permissions(
-        &mut self,
-        name: &str,
-        approval: PluginApproval,
-        pending: Vec<Permission>,
-    ) {
+        let name = plugin.name();
         let labels: Vec<String> = pending.iter().map(Permission::label).collect();
         let message = t!(
             "settings-plugin-new-permissions",
@@ -240,9 +267,6 @@ impl App {
         if let Some(plugins) = self.plugins.as_mut() {
             plugins
                 .permission_prompts
-                .retain(|_, prompt| prompt.strong_count() != 0);
-            plugins
-                .permission_prompts
                 .insert(folder, Arc::downgrade(&request));
         }
         let action = NoticeAction::GrantPluginPermissions(request);
@@ -252,9 +276,6 @@ impl App {
     /// 只接受当前一轮的提示，且只批准在写状态时仍等待允许的权限。
     pub(in crate::app) fn grant_plugin_permissions(&mut self, prompt: Arc<PermissionPrompt>) {
         let approval = &prompt.approval;
-        if !self.plugins_enabled() {
-            return;
-        }
         let Some(plugins) = self.plugins.as_ref() else {
             return;
         };
@@ -265,17 +286,12 @@ impl App {
         {
             return;
         }
-        let enabled = plugins.catalog.as_ref().and_then(|catalog| {
-            let index = catalog
-                .plugins
-                .iter()
-                .position(|plugin| plugin.folder == approval.folder)?;
-            Some(plugins.on.get(index) == Some(&PluginStatus::On))
-        });
+        let used =
+            (self.plugin_in(&approval.folder)).is_some_and(|plugin| self.uses_permissions(plugin));
         if let Some(plugins) = self.plugins.as_mut() {
             plugins.permission_prompts.remove(&approval.folder);
         }
-        if enabled != Some(true) {
+        if !used {
             return;
         }
         if self.approval_at(&approval.folder).as_ref() != Some(approval) {

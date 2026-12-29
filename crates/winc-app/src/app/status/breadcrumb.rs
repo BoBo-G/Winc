@@ -1,6 +1,8 @@
-//! 状态栏的路径：每一段都可以点击，点击后列出该目录的内容，子目录可逐级展开。
+//! 状态栏的路径：点击目录可逐级浏览，点击文件名可查看大纲。
 
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use cpui_render::{Color, Snapshot};
@@ -84,13 +86,19 @@ fn folder_icon(name: &str, is_dir: bool) -> Option<Snapshot> {
 }
 
 /// 状态栏路径中的一段。
-pub struct Crumb {
+pub struct Crumb<'a> {
     /// 这一段显示的名称。
-    pub name: String,
+    pub name: Cow<'a, str>,
     /// 这一段对应的目录或文件。
     ///
-    /// 未命名的文件为 `None`，不可点击。
-    pub path: Option<PathBuf>,
+    /// 只有标题的标签和未命名文件为 `None`，不参与路径点击。
+    pub path: Option<&'a Path>,
+}
+
+impl AsRef<str> for Crumb<'_> {
+    fn as_ref(&self) -> &str {
+        &self.name
+    }
 }
 
 /// 目录菜单中的一项。
@@ -268,51 +276,81 @@ impl App {
                 let file = self.plugin_page_file(doc.id)?;
                 // 插件没有设置标题时，标签标题是文件名。
                 let titled = doc.name() != winc_editor::display_name(file);
-                let inside = self.editor.workspace.as_ref().is_some_and(|ws| {
-                    let mut folders = std::iter::once(&ws.root).chain(ws.extra_folders());
-                    folders.any(|folder| file.starts_with(folder))
-                });
-                (!titled || inside).then_some(file)
+                (!titled || self.editor.folder_of(file).is_some()).then_some(file)
             })
     }
 
     /// 返回当前文件在状态栏上显示的路径段；没有活动文档时返回空列表。
     ///
-    /// 文件在已打开的目录内时，从目录名开始逐级列出；不在目录内时为单独一段（主目录显示为 `~`）；
+    /// 工作区内从所属文件夹开始，工作区外的本机路径从主目录（`~`）或文件系统根开始。
     /// 未命名的文件只有名字一段。
-    pub(crate) fn crumbs(&self) -> Vec<Crumb> {
+    pub(crate) fn crumbs(&self) -> Vec<Crumb<'_>> {
         let Some(doc) = self.editor.active() else {
             return Vec::new();
         };
-
-        match (self.crumb_path(), &self.editor.workspace) {
-            (Some(path), Some(ws)) if path.starts_with(&ws.root) => {
-                let mut at = ws.root.clone();
-                // 远程目录在状态栏左侧已有独立的主机胶囊，面包屑首段只写目录名，避免重复显示主机标记。
-                let root_name = crate::app::git::worktree::remote_folder_name(&ws.root)
-                    .unwrap_or_else(|| ws.name.clone());
-                let mut crumbs = vec![Crumb {
-                    name: root_name,
-                    path: Some(at.clone()),
-                }];
-                for part in path.strip_prefix(&ws.root).into_iter().flat_map(Path::iter) {
-                    at.push(part);
-                    crumbs.push(Crumb {
-                        name: part.to_string_lossy().into_owned(),
-                        path: Some(at.clone()),
-                    });
-                }
-                crumbs
-            }
-            (Some(path), _) => vec![Crumb {
-                name: winc_editor::display_path(path, None),
-                path: Some(path.to_path_buf()),
-            }],
-            (None, _) => vec![Crumb {
-                name: doc.name().into_owned(),
+        let Some(path) = self.crumb_path() else {
+            return vec![Crumb {
+                name: doc.name(),
                 path: None,
-            }],
+            }];
+        };
+
+        // 远端虚拟路径可能落在本机的根目录下，不得把虚拟前缀当成本机目录展示。
+        let remote = winc_backend::is_remote(path);
+        let folder = self
+            .editor
+            .folder_of(path)
+            .filter(|root| !remote || winc_backend::is_remote(root));
+        if folder.is_none() && (remote || !path.is_absolute()) {
+            return vec![Crumb {
+                name: Cow::Owned(winc_editor::display_path(path, None)),
+                path: Some(path),
+            }];
         }
+        let home = if folder.is_none() {
+            crate::app::workspace::picker::home_dir()
+        } else {
+            None
+        };
+        let start = folder.or(home.as_deref());
+
+        // 直接借用原路径的各级前缀。显示名可能经过替换，不能用它拼接菜单要打开的路径。
+        let mut crumbs = Vec::new();
+        for at in path.ancestors() {
+            let first = Some(at) == start;
+            let name = if first && folder.is_none() {
+                Cow::Borrowed("~")
+            } else if remote && (first || cfg!(windows)) {
+                // 首段省去左侧已有的主机标记；Windows 上的虚拟路径各段还需还原转义。
+                winc_editor::file_name(at).unwrap_or(Cow::Borrowed("/"))
+            } else if first
+                && let Some(ws) = &self.editor.workspace
+                && at == ws.root.as_path()
+            {
+                Cow::Borrowed(ws.name.as_str())
+            } else {
+                at.file_name().unwrap_or(at.as_os_str()).to_string_lossy()
+            };
+            crumbs.push(Crumb {
+                name,
+                path: Some(at),
+            });
+            if first {
+                break;
+            }
+        }
+        crumbs.reverse();
+        crumbs
+    }
+
+    /// 换标签、另存为、加入工作区都可能改变段序号对应的目标。只核对末段路径和段数，
+    /// 无需为每个命中区域保存一份路径。
+    pub(crate) fn crumb_key(&self, crumbs: &[Crumb<'_>]) -> Option<u64> {
+        let mut key = std::hash::DefaultHasher::new();
+        self.editor.active()?.id.hash(&mut key);
+        crumbs.last()?.path?.as_os_str().hash(&mut key);
+        crumbs.len().hash(&mut key);
+        Some(key.finish())
     }
 
     /// 返回配置文件（JSON、YAML、TOML）中光标所在的键路径，显示在状态栏路径之后。
@@ -323,7 +361,7 @@ impl App {
     pub(crate) fn key_path(&mut self) -> Option<String> {
         let doc = self.editor.active()?;
         let language = doc.highlighter.language().id;
-        if !matches!(language, "json" | "yaml" | "toml") {
+        if !matches!(language, "json" | "jsonc" | "yaml" | "toml") {
             return None;
         }
         let rope = doc.text().rope()?;
@@ -337,7 +375,7 @@ impl App {
             return path.clone();
         }
         let pos = doc.selection.head;
-        let segments = if language == "json" {
+        let segments = if matches!(language, "json" | "jsonc") {
             let scan = match &mut self.key_path.scan {
                 Some((id, scan)) if *id == doc.id => scan,
                 slot => &mut slot.insert((doc.id, keypath::KeyPathScan::default())).1,
@@ -402,12 +440,15 @@ impl App {
         let Some(&(rect, _)) = self.hits.crumbs.iter().find(|&&(_, i)| i == index) else {
             return;
         };
-        let Some(crumb) = self.crumbs().into_iter().nth(index) else {
+        let crumbs = self.crumbs();
+        if self.hits.crumb_key.is_none() || self.hits.crumb_key != self.crumb_key(&crumbs) {
+            return;
+        }
+        let Some(crumb) = crumbs.get(index) else {
             return;
         };
-        let current = self.crumb_path().map(Path::to_path_buf);
-        // 点击当前文件项（含未命名文件）时展示当前文件的大纲菜单；点击上级目录项时列出目录内容。
-        if crumb.path.is_none() || crumb.path == current {
+        // 点击文件名时打开大纲，点击目录时列出目录内容。
+        if index + 1 == crumbs.len() {
             self.ensure_outline_ready();
             self.open_button_menu(
                 MenuButton::Crumb(index),
@@ -418,10 +459,11 @@ impl App {
             self.align_popup(rect.x, Some((bar.y, bar.bottom())));
             return;
         }
-        let (Some(current), Some(path)) = (current, crumb.path) else {
+        let (Some(dir), Some(current)) = (crumb.path, crumbs.last().and_then(|file| file.path))
+        else {
             return;
         };
-        let dir = path.as_path();
+        let current = current.to_path_buf();
 
         // 远端的目录在后台读取，系统菜单打开期间无法换上内容：在窗口中画出菜单。
         let own = winc_backend::is_remote(dir) || self.window.handle.is_none();
@@ -437,7 +479,7 @@ impl App {
                 branches: Vec::new(),
                 stashes: Vec::new(),
                 tags: Vec::new(),
-                recent: Vec::new(),
+                paths: Vec::new(),
                 popup: Some(popup),
             });
             self.overlays.menu_button = Some(MenuButton::Crumb(index));
@@ -455,9 +497,9 @@ impl App {
         // （[`App::show_crumb_menu`]），期间这一段显示为按下状态。
         #[cfg(target_os = "macos")]
         {
-            self.overlays.menu_button = Some(MenuButton::Crumb(index));
             let at = (f64::from(rect.x - MENU_TITLE_INSET), f64::from(rect.y));
             let (dir, listed) = (dir.to_path_buf(), Arc::clone(&self.status.folders));
+            self.overlays.menu_button = Some(MenuButton::Crumb(index));
             self.status.crumb = Some(PendingMenu {
                 index,
                 dir: dir.clone(),

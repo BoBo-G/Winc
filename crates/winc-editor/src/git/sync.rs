@@ -7,6 +7,15 @@
 
 use super::*;
 
+/// Gerrit 的评审目标前缀。
+pub const REVIEW_PREFIX: &str = "refs/for/";
+
+/// Gerrit 在目标分支后以 `%` 分隔评审选项。只有推送评审时才保留这些选项。
+pub fn review_branch(target: &str) -> Option<&str> {
+    let name = target.strip_prefix(REVIEW_PREFIX)?;
+    Some(name.split_once('%').map_or(name, |(branch, _)| branch))
+}
+
 /// 同一轮刷新内读取的远程和当前分支设置。
 #[derive(Debug, Default)]
 pub struct SyncSettings {
@@ -49,7 +58,7 @@ pub struct TransferPreview {
     pub subjects: Vec<String>,
     /// 包含超出显示上限的提交。
     pub total: usize,
-    /// 预览失败时为 `None`。有效预览中，空串只允许创建新引用，否则须匹配远程跟踪分支的提交号。
+    /// 预览失败或评审引用为 `None`。空串只允许创建新引用，否则须匹配远程跟踪分支的提交号。
     pub expected: Option<String>,
 }
 
@@ -239,7 +248,7 @@ impl Git {
     }
 
     /// 把 `head`（`HEAD` 或一个提交号）推送到远程 `remote` 的分支 `branch`；`tags` 为真时一并
-    /// 推送全部标签，`track` 为真时把它设为上游。
+    /// 推送全部标签。`track` 为真时只把普通分支设为上游，评审等其他引用不设上游。
     /// 强制推送时 `expected` 是预览时目标的提交号，空串表示目标必须尚不存在。
     ///
     /// `branch` 以 `refs/` 开头时是完整的引用名，按原样推送：代码评审服务以推到
@@ -269,7 +278,7 @@ impl Git {
         if tags {
             args.push("--tags");
         }
-        if track {
+        if track && target.starts_with("refs/heads/") {
             args.push("--set-upstream");
         }
         let lease = expected.map(|oid| format!("--force-with-lease={target}:{oid}"));
@@ -412,22 +421,24 @@ impl Git {
             return Err(winc_i18n::t!("git-rebase-not-on-branch").to_owned());
         }
         let (range, expected) = match target {
-            Outgoing::Upstream => (vec![format!("@{{upstream}}..{head}")], String::new()),
+            Outgoing::Upstream => (vec![format!("@{{upstream}}..{head}")], Some(String::new())),
             Outgoing::Publish => (
                 [head, "--not", "--remotes"].map(String::from).into(),
-                String::new(),
+                Some(String::new()),
             ),
             Outgoing::To { remote, branch } => {
                 if remote.starts_with('-') || branch.starts_with('-') {
                     return Err(winc_i18n::t!("git-push-no-remote").to_owned());
                 }
-                let expected = self.tracking_tip(root, remote, branch)?;
+                // 评审按目标分支计算提交范围，该分支的提交号不能用作评审引用的强推租约。
+                let review = review_branch(branch);
+                let expected = self.tracking_tip(root, remote, review.unwrap_or(branch))?;
                 let range = if expected.is_empty() {
                     vec![head.into(), "--not".into(), format!("--remotes={remote}")]
                 } else {
                     vec![format!("{expected}..{head}")]
                 };
-                (range, expected)
+                (range, review.is_none().then_some(expected))
             }
         };
         self.subjects(root, &range, limit, expected)
@@ -484,7 +495,7 @@ impl Git {
         if tip.is_empty() {
             return Err(winc_i18n::t!("git-pull-form-branch-missing").to_owned());
         }
-        self.subjects(root, &[format!("HEAD..{tip}")], limit, tip)
+        self.subjects(root, &[format!("HEAD..{tip}")], limit, Some(tip))
     }
 
     /// 返回 `range` 中最新的至多 `limit` 个提交的标题（最新的在前）和提交总数。
@@ -493,7 +504,7 @@ impl Git {
         root: &Path,
         range: &[String],
         limit: usize,
-        expected: String,
+        expected: Option<String>,
     ) -> Result<TransferPreview, String> {
         let cancel = Cancel::default();
         let total = self.count(root, range, &cancel)?;
@@ -507,7 +518,7 @@ impl Git {
         Ok(TransferPreview {
             subjects: subjects.lines().map(str::to_owned).collect(),
             total,
-            expected: Some(expected),
+            expected,
         })
     }
 

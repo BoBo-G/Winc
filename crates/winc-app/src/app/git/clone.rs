@@ -59,6 +59,12 @@ pub(in crate::app) fn home_dir() -> Option<PathBuf> {
     std::env::var_os(name).map(PathBuf::from)
 }
 
+fn disconnected_wsl(path: &Path) -> Option<winc_backend::Location> {
+    winc_backend::locate(path).filter(|at| {
+        at.target.distro().is_some() && !winc_backend::remote::is_connected(&at.target)
+    })
+}
+
 impl App {
     /// 打开克隆仓库的对话框：地址、名称和位置三行，键盘焦点在地址上。
     pub(in crate::app) fn open_clone_dialog(&mut self) {
@@ -88,6 +94,13 @@ impl App {
             return (None, None);
         };
         let parent = (dialog.folder.clone()).or_else(|| self.default_clone_parent());
+        // 空窗口的系统选择器返回 UNC 路径。检查、克隆和打开都须使用同一发行版的虚拟路径。
+        // 发行版的名字不能用作连接目标时仍用原路径。
+        let parent = parent.map(|path| {
+            winc_editor::wsl::locate_here(&path)
+                .and_then(winc_editor::wsl::Location::remote_folder)
+                .map_or(path, |(_, _, root)| root)
+        });
         let typed = dialog.second.text().trim();
         let name = if typed.is_empty() {
             repository_dir_name(dialog.name.text())
@@ -96,7 +109,7 @@ impl App {
         };
         let dir = (parent.as_ref())
             .zip(name)
-            .map(|(parent, name)| parent.join(name));
+            .map(|(parent, name)| winc_backend::join(parent, &name));
         (parent, dir)
     }
 
@@ -148,6 +161,8 @@ impl App {
     /// 目标目录改变后在后台检查它能否用于克隆，结果由 [`App::take_clone_check`] 收下；目标没变、
     /// 还不能确定目标时不检查。
     pub(in crate::app) fn refresh_clone_check(&mut self) {
+        // 连接期间改了输入，旧请求不应按新内容自动提交。
+        self.cancel_clone_connection();
         let (_, Some(dir)) = self.clone_target() else {
             return;
         };
@@ -155,6 +170,12 @@ impl App {
         else {
             return;
         };
+        // 首次连接留到确认克隆时。未连接时读目录会把有效的位置误报为不存在。
+        if disconnected_wsl(&dir).is_some() {
+            form.pending = None;
+            form.checked = None;
+            return;
+        }
         // 改回已检查过的目录时直接用原来的结果，不再等其他目录的检查。
         if form.checked.as_ref().is_some_and(|(at, _)| *at == dir) {
             form.pending = None;
@@ -199,6 +220,22 @@ impl App {
         }
     }
 
+    /// 尚未连接时先准备发行版，成功后再提交，从而在查找 Git 前就能使用远端环境。
+    pub(super) fn connect_clone_parent(&mut self) -> bool {
+        let Some(at) = self.clone_target().0.as_deref().and_then(disconnected_wsl) else {
+            return false;
+        };
+        self.git
+            .clone_progress
+            .store(NO_PROGRESS, Ordering::Relaxed);
+        self.remote_open(
+            at.target,
+            String::from_utf8_lossy(&at.path).into_owned(),
+            crate::app::remote::After::Clone,
+        );
+        true
+    }
+
     /// 执行克隆，成功后打开新仓库：已打开目录时在新窗口中打开。
     ///
     /// 总进度写入 [`super::GitState::clone_progress`]，显示在主按钮上；关闭对话框即取消克隆
@@ -216,18 +253,17 @@ impl App {
         };
         // `git` 在 `parent` 中运行，目标只需目录名：`parent` 可能与当前仓库不在同一系统中，
         // 绝对路径的写法取决于 `git` 在哪一侧运行。
-        let Some(target) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        let Some(target) = winc_editor::file_name(&dir).map(|n| n.into_owned()) else {
             return;
         };
         let new_window = self.editor.root().is_some();
-        let name = winc_editor::display_name(&dir).into_owned();
         let cancel = Cancel::default();
         let report = self.clone_reporter();
         let started = self.git.branch.started;
         let running = cancel.clone();
         self.git_operate_in(
             parent,
-            t!("git-op-clone", name = name.as_str()),
+            t!("git-op-clone", name = target.as_str()),
             move |git, parent| {
                 git.clone_repository(parent, &url, &target, &running, report)
                     .map(|summary| (summary, Then::Open(dir, new_window)))

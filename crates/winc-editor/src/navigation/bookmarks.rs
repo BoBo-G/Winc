@@ -5,11 +5,11 @@
 //! 随该目录的会话状态保存，未打开文件的书签保存在 [`crate::Editor::bookmarks`]。
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use winc_core::Lines;
 
-use crate::document::Document;
+use crate::{Document, DocumentId, Editor};
 
 /// 一个文档的书签和断点：行号各自从小到大排列且不重复，编辑文本时随之移动。
 ///
@@ -40,6 +40,15 @@ impl Bookmarks {
     /// 在第 `line` 行（从 0 起）切换书签：没有则添加，已有则移除，返回切换后该行是否有书签。
     pub fn toggle(&mut self, line: usize) -> bool {
         toggle(&mut self.lines, line)
+    }
+
+    /// 只移除已有的书签，保留同一行的断点。
+    fn remove(&mut self, line: usize) -> bool {
+        let Ok(at) = self.lines.binary_search(&line) else {
+            return false;
+        };
+        self.lines.remove(at);
+        true
     }
 
     /// 返回断点所在的行号，从小到大排列。
@@ -165,6 +174,13 @@ impl Document {
         self.bookmarks.toggle_breakpoint(line);
     }
 
+    /// 书签由文档自身管理的文件路径。占位标签和尚未读取的标签沿用会话里的书签。
+    pub fn bookmark_path(&self) -> Option<&Path> {
+        self.path
+            .as_deref()
+            .filter(|_| self.unsupported.is_none() && !self.is_pending())
+    }
+
     /// 移除文档的所有书签。
     pub fn clear_bookmarks(&mut self) {
         self.bookmarks.clear();
@@ -202,3 +218,49 @@ impl Document {
 
 /// 各文件的书签和断点，键为文件的规范路径。
 pub type BookmarkMap = BTreeMap<PathBuf, Bookmarks>;
+
+impl Editor {
+    /// 移除工作区列表中 `path` 的指定行书签，返回是否已移除。空路径只指向列出时的
+    /// 未命名文档 `first`。与 [`Self::all_bookmarks`] 一样，优先使用已读入的文档。
+    pub fn remove_listed_bookmark(&mut self, first: DocumentId, path: &Path, line: usize) -> bool {
+        if path.as_os_str().is_empty() {
+            return self
+                .document_mut(first)
+                .filter(|doc| doc.path.is_none())
+                .is_some_and(|doc| doc.bookmarks.remove(line));
+        }
+        let doc = self
+            .documents
+            .iter_mut()
+            .rfind(|doc| doc.bookmark_path() == Some(path));
+        let open = doc.is_some();
+        if let Some(doc) = doc
+            && !doc.bookmarks.remove(line)
+        {
+            return false;
+        }
+        // 恢复期间已有标记的文档可能在会话表中仍有旧值。同步移除同一行，
+        // 避免最后一个书签移除后关闭文档时旧值重新出现。
+        let Some(marks) = self.bookmarks.get_mut(path) else {
+            return open;
+        };
+        let cached = marks.remove(line);
+        if marks.is_empty() {
+            self.bookmarks.remove(path);
+        }
+        open || cached
+    }
+
+    /// 清空工作区列表里的书签，保留断点。未命名文档中只有 `first` 参与列出。
+    pub fn clear_listed_bookmarks(&mut self, first: DocumentId) {
+        for doc in &mut self.documents {
+            if doc.bookmark_path().is_some() || (doc.path.is_none() && doc.id == first) {
+                doc.clear_bookmarks();
+            }
+        }
+        self.bookmarks.retain(|_, marks| {
+            marks.clear();
+            !marks.is_empty()
+        });
+    }
+}

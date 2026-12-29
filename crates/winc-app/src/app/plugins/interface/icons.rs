@@ -331,26 +331,31 @@ pub(in crate::app::plugins) fn load_icons(folder: &Path, plugin: &mut Plugin) ->
     icons
 }
 
-/// 读取各文件图标条目的 SVG 文件，顺序同清单中的条目。无法读取或超出单个插件内存预算的图标
-/// 记为插件的问题。
+/// 读取各文件与目录图标条目的 SVG 文件，顺序同清单中的条目；两者共用单个插件的内存预算。无法
+/// 读取或超出预算的图标记为插件的问题。
 pub(in crate::app::plugins) fn load_file_icons(
     folder: &Path,
     plugin: &mut Plugin,
-) -> Vec<Option<Icon>> {
-    const MAX_PLUGIN_FILE_ICON_BYTES: usize = 8 * 1024 * 1024;
+) -> (Vec<Option<Icon>>, Vec<Option<Icon>>) {
+    const MAX_PLUGIN_FILE_ICON_BYTES: usize = 16 * 1024 * 1024;
     let mut problems = Vec::new();
-    let paths = plugin
+    let files = plugin
         .file_icons
         .iter()
         .map(|entry| Some(entry.icon.as_path()));
-    let icons = load_svg_icons(
+    let directories = plugin
+        .directory_icons
+        .iter()
+        .map(|entry| Some(entry.icon.as_path()));
+    let mut icons = load_svg_icons(
         folder,
-        paths,
+        files.chain(directories),
         Some(MAX_PLUGIN_FILE_ICON_BYTES),
         &mut problems,
     );
     plugin.problems.extend(problems);
-    icons
+    let directory_icons = icons.split_off(plugin.file_icons.len());
+    (icons, directory_icons)
 }
 
 /// 读取各页面的 SVG 图标，顺序同清单中的页面。没有 SVG 图标的页面为 `None`，无法读取的图标

@@ -996,9 +996,7 @@ impl Document {
     /// 磁盘同步，也不备份。
     pub fn pending(id: DocumentId, path: PathBuf) -> Self {
         let mut document = Document::empty(id);
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            document.set_language(name);
-        }
+        document.set_language(&winc_backend::native_lossy(&path));
         document.path = Some(path);
         document.readonly = true;
         document.pending = true;
@@ -1100,11 +1098,9 @@ impl Document {
         self.set_file_path(path);
     }
 
-    /// 记录路径并按文件名和已有的首行内容识别语言。
+    /// 记录路径并按路径和已有的首行内容识别语言。
     pub(super) fn set_file_path(&mut self, path: PathBuf) {
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            self.set_language(name);
-        }
+        self.set_language(&winc_backend::native_lossy(&path));
         if self.path.as_ref() != Some(&path) {
             self.clear_plugin_diagnostics();
             self.move_subscriptions(Some(&path));

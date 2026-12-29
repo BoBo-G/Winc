@@ -1,4 +1,4 @@
-//! 定义应答在目标已打开、待加载及尚未打开时的导航测试。
+//! 定义和引用查询的导航测试。
 
 use winc_config::Config;
 use winc_editor::Editor;
@@ -48,6 +48,25 @@ fn span(line: usize, start: usize, end: usize) -> Range {
             character: end,
         },
     }
+}
+
+/// 文本查找应从 RPC 返回类型跳到消息声明，跳过同名方法。
+#[test]
+fn proto_rpc_return_type_jumps_to_the_message() {
+    let mut app = App::for_test(Editor::default(), Config::default());
+    app.new_file();
+    let source =
+        "package pkg;\nmessage Ping {}\nservice API { rpc Ping(.pkg.Ping) returns (.pkg.Ping); }";
+    let doc = app.editor.active_mut().unwrap();
+    doc.set_language("user.proto");
+    doc.execute(winc_editor::Command::Insert(source.into()), 20, 4);
+    doc.selection = winc_core::Selection::point(source.rfind("Ping").unwrap());
+
+    app.text_definition();
+
+    let selection = app.editor.active().unwrap().selection;
+    assert_eq!(selection.from(), source.find("Ping").unwrap());
+    assert_eq!(selection.to() - selection.from(), "Ping".len());
 }
 
 #[test]
@@ -180,6 +199,43 @@ fn header_source_candidates_cover_same_dir_and_include_src_pairs() {
     assert!(header_source_candidates(Path::new("/proj/src/main.rs")).is_empty());
 }
 
+/// 空应答和超时都不能把用户现有的项目搜索替换成同名文本的匹配结果。
+#[test]
+fn empty_or_timed_out_references_preserve_the_workspace_search() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.rs");
+    std::fs::write(&path, "fn main() {}\n").unwrap();
+    let mut app = App::for_test(Editor::default(), Config::default());
+    app.open_folder_now(dir.path());
+    app.open_path(&path);
+    app.jump_to(0, 4, 0);
+    app.panels.global.query.set_text("previous");
+    let focus = app.focus;
+
+    let mut answer = |result| {
+        app.lsp_navigation_result(
+            test_server(),
+            Goal::References,
+            "main".into(),
+            0,
+            PositionEncoding::Utf16,
+            result,
+        );
+        assert_eq!(app.panels.global.query.text(), "previous");
+        assert!(app.panels.global.saved_options.is_none());
+        assert_eq!(app.focus, focus);
+        app.jumps.name_hint.take().unwrap().text
+    };
+    assert_eq!(
+        answer(Ok(Response::References(Vec::new()))),
+        t!("editor-usages-not-found", name = "main")
+    );
+    assert_eq!(
+        answer(Err(RequestError::Timeout)),
+        t!("editor-references-timeout")
+    );
+}
+
 /// 回归 #1795：查找引用遵循 `files.exclude`，跳转定义仍保留被排除文件。
 #[test]
 fn references_respect_files_exclude_while_definitions_keep_excluded_targets() {
@@ -240,5 +296,45 @@ fn references_respect_files_exclude_while_definitions_keep_excluded_targets() {
     assert_eq!(
         app.editor.active().and_then(|d| d.path.as_deref()),
         Some(pb_go.as_path())
+    );
+}
+
+/// 同一文件的多处引用只读一次。部分文件读取失败时保留原位置，不串用其他文件的预览和列号。
+#[test]
+fn remote_previews_preserve_targets_across_interleaved_files() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let host = winc_backend::Target::new("preview").unwrap();
+    let place = |name: &str, line| Place {
+        path: winc_backend::virtual_path(&host, name.as_bytes()),
+        relative: name.to_owned(),
+        line,
+        col: None,
+        protocol_range: Some(ProtocolRange {
+            source: None,
+            encoding: PositionEncoding::Utf16,
+            range: span(line, 2, 5),
+        }),
+        preview: "run".into(),
+        marks: Vec::new(),
+    };
+    let items = vec![place("/a", 1), place("/b", 0), place("/a", 0)];
+    let reads = AtomicUsize::new(0);
+    let items = read_previews(items, |path| {
+        reads.fetch_add(1, Ordering::Relaxed);
+        path.ends_with("a")
+            .then(|| Rope::from_str("  run(1);\n😀run(2);"))
+    });
+    assert_eq!(reads.into_inner(), 2);
+    let rows: Vec<_> = items.iter().map(|p| (p.preview.as_str(), p.col)).collect();
+    assert_eq!(
+        rows,
+        [("😀run(2);", Some(1)), ("run", None), ("run(1);", Some(2))]
+    );
+    let missing = &items[1];
+    assert!(missing.path.ends_with("b"));
+    assert_eq!(
+        missing.protocol_range.as_ref().unwrap().range,
+        span(0, 2, 5)
     );
 }

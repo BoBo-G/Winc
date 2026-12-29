@@ -199,6 +199,10 @@ impl<'a> Writer<'a> {
                 self.u8(9);
                 self.graphics(gfx);
             }
+            Event::OpenUrl(url) => {
+                self.u8(10);
+                self.bytes(url.as_bytes());
+            }
         }
     }
 
@@ -651,6 +655,7 @@ impl<'a> Reader<'a> {
                 }
             }),
             9 => Event::Graphics(self.graphics()?),
+            10 => Event::OpenUrl(self.string()?),
             _ => return Err(DecodeError("未知的事件")),
         })
     }

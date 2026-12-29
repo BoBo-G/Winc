@@ -306,6 +306,20 @@ pub(super) const EDITOR: &[Field] = &[
         },
         write: |config| Some(Json::String(config.outline_position?.key().into())),
     },
+    bool_field!("openEditors", open_editors),
+    Field {
+        key: "openEditorsPosition",
+        hint: Hint::String,
+        read: |config, value, name, problems| {
+            let found = (OutlinePosition::ALL.into_iter())
+                .find(|position| value.as_str() == Some(position.key()));
+            match found {
+                Some(position) => config.open_editors_position = Some(position),
+                None => problems.push(t!("config-outline-position-invalid", name = name)),
+            }
+        },
+        write: |config| Some(Json::String(config.open_editors_position?.key().into())),
+    },
     Field {
         key: "renderWhitespace",
         hint: Hint::String,

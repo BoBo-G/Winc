@@ -360,12 +360,14 @@ impl SettingsPage {
                     vec![
                         S::TreeSortOrder,
                         S::TreeDetails,
+                        S::TreeGitStatus,
                         S::TreeStickyScroll,
                         S::TreeIndentGuides,
                         S::ExpandLongNames,
                         S::CompactFolders,
                         S::AutoReveal,
                         S::ConfirmDragAndDrop,
+                        S::ConfirmDelete,
                     ],
                 ),
                 group(
@@ -376,6 +378,14 @@ impl SettingsPage {
                         S::FilesExclude,
                         S::DropFolder,
                     ],
+                ),
+                group(
+                    t!("settings-group-encoding"),
+                    vec![S::FilesEncoding, S::FilesFallbackEncodings],
+                ),
+                group(
+                    t!("settings-group-open-editors"),
+                    vec![S::OpenEditors, S::OpenEditorsPosition],
                 ),
                 group(
                     t!("settings-group-outline"),
@@ -769,16 +779,22 @@ impl Setting {
             | S::DropFolder
             | S::TreeSortOrder
             | S::TreeDetails
+            | S::TreeGitStatus
             | S::TreeStickyScroll
             | S::TreeIndentGuides
             | S::ExpandLongNames
             | S::FilesExclude
+            | S::FilesEncoding
+            | S::FilesFallbackEncodings
             | S::CompactFolders
             | S::ConfirmDragAndDrop
+            | S::ConfirmDelete
             | S::CopyPathSeparator
             | S::CopyRelativePathSeparator
             | S::Outline
             | S::OutlinePosition
+            | S::OpenEditors
+            | S::OpenEditorsPosition
             | S::FindInFiles => SettingsPage::Files,
             S::AutoReveal => SettingsPage::Files,
             S::MarkdownFont

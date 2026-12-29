@@ -2,7 +2,7 @@
 //!
 //! 书签按文件保存：关闭标签、退出程序后再次打开该文件，书签仍然存在；
 //! 一个工作区目录的书签随该目录的现场保存。数据结构见 `winc_editor::bookmarks`。
-//! 列出书签时列出整个工作区的书签，包括未打开的文件，切换、跳转和清除只作用于当前文档。
+//! 列表里的操作覆盖整个工作区，包括未打开的文件；切换、跳转和清除命令只作用于当前文档。
 
 use std::hash::{Hash, Hasher};
 
@@ -37,7 +37,7 @@ impl App {
         }
         if let Some(on) = want {
             let line = doc.text().line_of(doc.selection.head);
-            if doc.bookmarks().lines().contains(&line) == on {
+            if doc.bookmarks().contains(line) == on {
                 return;
             }
         }
@@ -83,7 +83,103 @@ impl App {
             return;
         }
 
+        self.overlays.picker.bookmark_digest = self.bookmarks_digest();
         self.show_places(PlacesKind::Bookmarks, String::new(), items);
+        self.request_redraw();
+    }
+
+    /// 文件可能已被重新加载。书签或行内容变化时只刷新列表，避免按旧行号删除。
+    fn checked_bookmark_list(&mut self) -> Option<(DocumentId, usize)> {
+        let picker = &self.overlays.picker;
+        let first = picker.doc?;
+        let list = picker
+            .places()
+            .filter(|p| p.kind == PlacesKind::Bookmarks)?;
+        if picker.bookmark_digest == self.bookmarks_digest() {
+            return Some((first, list.items.len()));
+        }
+        self.refresh_bookmark_picker(Some(first));
+        None
+    }
+
+    /// 行尾的移除按钮指向筛选前的条目；标题栏的清空按钮作用于全部条目。
+    pub(in crate::app) fn remove_picker_bookmarks(&mut self, item: Option<usize>) {
+        let Some((first, count)) = self.checked_bookmark_list() else {
+            return;
+        };
+        let picker = &mut self.overlays.picker;
+        let Some(index) = item else {
+            let digest = picker.bookmark_digest;
+            self.show_confirm(
+                t!("editor-bookmark-clear-confirm"),
+                &t!("editor-bookmark-clear-detail", count = count),
+                t!("editor-bookmark-clear-all"),
+                move |ok| ok.then_some(UserEvent::ClearListedBookmarks(first, digest)),
+            );
+            return;
+        };
+        let Ok(row) = picker.hits.binary_search(&index) else {
+            return;
+        };
+        let Some(list) = picker.places_mut() else {
+            return;
+        };
+        let Some(place) = list.items.get(index) else {
+            return;
+        };
+        if !self
+            .editor
+            .remove_listed_bookmark(first, &place.path, place.line)
+        {
+            self.refresh_bookmark_picker(Some(first));
+            return;
+        }
+        list.items.remove(index);
+        if row < picker.selected {
+            picker.selected -= 1;
+        }
+        self.refresh_bookmark_picker(None);
+    }
+
+    /// 确认框返回时只清除同一份列表。未命名文档中只有打开浮窗的文档参与列出。
+    pub(in crate::app) fn clear_listed_bookmarks(&mut self, first: DocumentId, digest: u64) {
+        let picker = &self.overlays.picker;
+        if picker.doc != Some(first) || picker.bookmark_digest != digest {
+            return;
+        }
+        let Some((_, count)) = self.checked_bookmark_list() else {
+            return;
+        };
+        self.editor.clear_listed_bookmarks(first);
+        self.close_picker();
+        self.flash(t!("editor-bookmark-cleared", count = count));
+    }
+
+    /// 列表过期时按 `first` 重新列出，单项移除时沿用其余条目。保留筛选文字，
+    /// 旧按钮的下标在下一次绘制前失效。
+    fn refresh_bookmark_picker(&mut self, reload: Option<DocumentId>) {
+        if let Some(first) = reload {
+            let items = self.bookmark_places(Some(first));
+            if let Some(list) = self.overlays.picker.places_mut() {
+                list.set_items(items);
+            }
+        }
+        if self
+            .overlays
+            .picker
+            .places()
+            .is_none_or(|p| p.items.is_empty())
+        {
+            self.close_picker();
+            return;
+        }
+        self.overlays.picker.bookmark_digest = self.bookmarks_digest();
+        self.places_refresh();
+        let picker = &mut self.overlays.picker;
+        picker.selected = picker.selected.min(picker.hits.len().saturating_sub(1));
+        picker.preview.0 = Default::default();
+        self.relayout();
+        self.set_pane_scroll(ScrollTarget::Picker, self.overlays.picker.scroll);
         self.request_redraw();
     }
 
@@ -142,9 +238,7 @@ impl App {
             Some(workspace) => workspace.labelled_path(path),
             None => winc_editor::display_name(path).into_owned(),
         };
-        let doc = (self.editor.documents.iter()).find(|doc| {
-            doc.path.as_deref() == Some(path) && doc.unsupported.is_none() && !doc.is_pending()
-        });
+        let doc = (self.editor.documents.iter()).rfind(|doc| doc.bookmark_path() == Some(path));
         places.extend(lines.iter().map(|&line| {
             Place {
                 path: path.to_path_buf(),
@@ -201,3 +295,6 @@ impl App {
         self.jump_to(line, 0, 0);
     }
 }
+
+#[cfg(test)]
+mod tests;

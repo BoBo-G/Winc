@@ -1,5 +1,7 @@
 //! Markdown 预览中的点击、拖拽选区、右键目标与源码定位。
 
+use winc_core::Selection;
+
 use super::*;
 
 impl App {
@@ -22,10 +24,11 @@ impl App {
         }
         self.preview.markdown.focused = true;
         self.request_redraw();
-        let Some(at) = crate::app::preview::markdown::laid::offset_at(self, x, y) else {
+        let Some(hit) = laid::hit(self, x, y, false) else {
             self.preview.markdown.selection = None;
             return;
         };
+        let at = hit.offset;
         let count = self.click_count(x, y);
         let shift = self.pointer.modifiers.shift_key();
         let unit = self.markdown_unit(at, count);
@@ -41,7 +44,9 @@ impl App {
         if count == 1
             && !shift
             && shown_area(self).is_some_and(|a| a != self.layout.editor)
-            && let Some(source) = self.current_source_at(x, y)
+            && let Some(source) = self
+                .markdown_source_layout()
+                .and_then(|l| l.hit_source(&hit))
         {
             self.place_caret_at_source(source);
             // 预览不随左侧滚动：点中的字保持在鼠标下方。
@@ -59,16 +64,42 @@ impl App {
         Some(rope.char_to_byte(doc.selection.head.min(rope.len_chars())))
     }
 
-    /// 返回预览上 `(x, y)` 处的字在原文中的位置（字节偏移）；解析结果不是当前版本时为 `None`
-    /// （刚输入的文字尚未解析，位置可能已错开）。
-    fn current_source_at(&self, x: f32, y: f32) -> Option<usize> {
+    /// 只有排版、解析结果和当前文档的版本一致时，预览中的位置才能映射回原文。
+    fn markdown_source_layout(&self) -> Option<&laid::Laid> {
         let doc = self.editor.active()?;
-        // docx、LaTeX 的预览由转换得到，位置不对应文档中的文字。
-        let converted = doc.unsupported.is_some() || self.preview.markdown.lines.is_some();
-        if converted || self.preview.markdown.checked != Some(doc.revision) {
-            return None;
+        let md = &self.preview.markdown;
+        let layout = md.layout.as_ref()?;
+        (doc.preview_kind() == Some(PreviewKind::Markdown)
+            && doc.reading.is_none()
+            && md.lines.is_none()
+            && md.doc == Some(doc.id)
+            && md.checked == Some(doc.revision)
+            && layout.source == md.parse_serial)
+            .then_some(layout)
+    }
+
+    /// 复制引用所用的源码选区。只读预览中的选区独立于文档，未选中文字时取右键
+    /// 点中的原文字节位置或预览中的光标。
+    pub(in crate::app) fn markdown_reference_selection(
+        &self,
+        clicked: Option<usize>,
+    ) -> Option<Selection> {
+        let doc = self.editor.active()?;
+        let layout = self.markdown_source_layout()?;
+        if self.markdown_live() {
+            return Some(doc.selection);
         }
-        crate::app::preview::markdown::laid::source_at(self, x, y)
+        let rope = doc.text().rope()?;
+        let pos = |at| rope.try_byte_to_char(at).ok();
+        if let Some(range) = self.markdown_selected_range() {
+            // 取最后一个选中的字，避免将下一行的缩进、列表标记或代码围栏算入引用。
+            let start = pos(layout.source_at_offset(range.start)?)?;
+            let last = pos(layout.source_at_offset(range.end - 1)?)?;
+            return (start <= last)
+                .then(|| Selection::new(start, (last + 1).min(rope.len_chars())));
+        }
+        let at = clicked.or_else(|| layout.source_at_offset(self.preview.markdown.selection?.0))?;
+        Some(Selection::point(pos(at)?))
     }
 
     /// 将文字光标放到原文第 `source` 个字节处；光标所在行不可见时滚动到距顶部三分之一处。
@@ -83,7 +114,7 @@ impl App {
         doc.goal_cell = None;
         doc.record_cursors();
         doc.collapse_selections();
-        doc.selection = winc_core::Selection::point(pos);
+        doc.selection = Selection::point(pos);
         let line = doc.text().pos_to_line_col(pos).0;
         self.scroll_to_line(line, 1.0 / 3.0, true);
         self.request_redraw();
@@ -118,36 +149,33 @@ impl App {
             return false;
         }
         self.set_focus(crate::app::Focus::Editor);
-        if self.markdown_live() {
+        let live = self.markdown_live();
+        let hit = laid::hit(self, x, y, !live);
+        self.preview.markdown.menu_source = self
+            .markdown_source_layout()
+            .and_then(|layout| layout.hit_source(hit.as_ref()?));
+        if live {
             self.preview.markdown.menu_image = self.image_at(x, y);
-            self.preview.markdown.menu_source =
-                crate::app::preview::markdown::laid::source_at(self, x, y);
             if let Some(source) = self.preview.markdown.menu_source
                 && let Some(doc) = self.editor.active_mut()
                 && let Some(rope) = doc.text().rope()
             {
                 let pos = rope.byte_to_char(source.min(rope.len_bytes()));
-                let inside =
-                    (doc.selections().0.iter()).any(|s| (s.from()..=s.to()).contains(&pos));
-                if !inside {
-                    doc.selection = winc_core::Selection::point(pos);
-                    doc.goal_cell = None;
-                }
+                Self::place_context_caret(doc, pos);
             }
             self.request_redraw();
             return true;
         }
-        self.preview.markdown.focused = true;
-        self.preview.markdown.menu_source = self.current_source_at(x, y);
-        let at = crate::app::preview::markdown::laid::offset_at(self, x, y);
-        let inside = self
-            .preview
-            .markdown
+        let md = &mut self.preview.markdown;
+        md.focused = true;
+        let at = hit.map(|hit| hit.offset);
+        let inside = md
             .selection
             .zip(at)
-            .is_some_and(|((a, b), at)| (a.min(b)..=a.max(b)).contains(&at));
+            .is_some_and(|((a, b), at)| (a.min(b)..a.max(b)).contains(&at));
         if !inside {
-            self.preview.markdown.selection = None;
+            // 关闭菜单后通过命令面板复制引用时仍以点击位置为准。
+            md.selection = md.menu_source.and(at).map(|at| (at, at));
         }
         self.request_redraw();
         true
@@ -228,59 +256,67 @@ impl App {
         self.request_redraw();
     }
 
+    /// 预览中选中的字符范围，不含末端；菜单据此判断是否可复制，无需拼接选中的文字。
+    pub(in crate::app) fn markdown_selected_range(&self) -> Option<std::ops::Range<usize>> {
+        let (a, b) = self.preview.markdown.selection?;
+        let range = a.min(b)..a.max(b);
+        (!range.is_empty() && range.end <= self.preview.markdown.layout.as_ref()?.chars())
+            .then_some(range)
+    }
+
     /// 返回预览中选中的文字；没有选中时返回 `None`。
     pub(crate) fn markdown_selected_text(&self) -> Option<String> {
-        let (a, b) = self.preview.markdown.selection?;
-        let text = self
-            .preview
-            .markdown
-            .layout
-            .as_ref()?
-            .text(a.min(b), a.max(b));
-        (!text.is_empty()).then_some(text)
+        let range = self.markdown_selected_range()?;
+        let layout = self.preview.markdown.layout.as_ref()?;
+        Some(layout.text(range.start, range.end))
+    }
+
+    /// 若只读 Markdown 预览中的选区包含渲染后的表格，返回兼容 Word / `PowerPoint` 的富文本 HTML 表格。
+    pub(crate) fn markdown_selected_table_html(&self) -> Option<String> {
+        let range = self.markdown_selected_range()?;
+        let layout = self.preview.markdown.layout.as_ref()?;
+        let parsed = self.preview.markdown.parsed.as_ref()?;
+        if layout.blocks.len() != parsed.blocks.len() {
+            return None;
+        }
+        let first = layout.block_at_offset(range.start)?;
+        let last = layout.block_at_offset(range.end - 1)?;
+        if first == last
+            && let winc_preview::markdown::Block::Table(aligns, rows, head) = &parsed.blocks[first]
+        {
+            let block_start = layout.starts[first];
+            return winc_preview::markdown::to_html::table_selection_to_html(
+                aligns,
+                rows,
+                *head,
+                range.start - block_start,
+                range.end - block_start,
+            );
+        }
+        let visible: Vec<_> = (first..=last)
+            .filter(|&i| layout.blocks[i].block.chars > 0)
+            .map(|i| parsed.blocks[i].clone())
+            .collect();
+        winc_preview::markdown::to_html::blocks_to_rich_table_html(&visible)
     }
 
     /// 返回预览中选区覆盖的 Markdown 原文；没有选中、文档无源码（docx/EPUB/阅读标签）或解析
     /// 尚未匹配当前文档时返回 `None`。
-    pub(crate) fn markdown_selected_source(&self) -> Option<String> {
-        let (a, b) = self.preview.markdown.selection?;
-        let (from, to) = (a.min(b), a.max(b));
-        if from == to {
-            return None;
-        }
-        let doc = self.editor.active()?;
-        if doc.unsupported.is_some()
-            || doc.reading.is_some()
-            || self.preview.markdown.lines.is_some()
-            || self.preview.markdown.doc != Some(doc.id)
-            || self.preview.markdown.checked != Some(doc.revision)
-        {
-            return None;
-        }
-        let layout = self.preview.markdown.layout.as_ref()?;
-        let parsed = self.preview.markdown.parsed.as_ref()?;
-        if layout.blocks.len() != parsed.blocks.len() || parsed.blocks.is_empty() {
-            return None;
-        }
-        let first = layout
-            .starts
-            .partition_point(|&s| s <= from)
-            .saturating_sub(1)
-            .min(parsed.blocks.len() - 1);
-        let last = layout
-            .starts
-            .partition_point(|&s| s < to)
-            .saturating_sub(1)
-            .min(parsed.blocks.len() - 1);
-        let byte_start = parsed.ranges[first].start;
-        let byte_end = parsed.ranges[last].end;
-        let rope = doc.text().rope()?;
-        if byte_start >= byte_end {
-            return None;
-        }
-        let source = rope.get_byte_slice(byte_start..byte_end)?.to_string();
-        let trimmed = source.trim_end_matches(['\r', '\n']);
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    pub(in crate::app) fn markdown_selected_source(&self) -> Option<ropey::RopeSlice<'_>> {
+        let range = self.markdown_selected_range()?;
+        let layout = self.markdown_source_layout()?;
+        let first = layout.block_at_offset(range.start)?;
+        let last = layout.block_at_offset(range.end - 1)?;
+        let rope = self.editor.active()?.text().rope()?;
+        let source =
+            rope.get_byte_slice(layout.ranges.get(first)?.start..layout.ranges.get(last)?.end)?;
+        let len = source.len_chars();
+        let trailing = source
+            .chars_at(len)
+            .reversed()
+            .take_while(|c| matches!(c, '\r' | '\n'))
+            .count();
+        (trailing < len).then(|| source.slice(..len - trailing))
     }
 
     /// 选中预览中的文字（⌘A）：选区完全位于同一个代码块内且尚未全选该代码块时，先全选该代码块；
@@ -333,5 +369,33 @@ impl App {
             }
         }
         self.request_redraw();
+    }
+}
+
+impl laid::Laid {
+    /// 预览中第 `offset` 个字符所在的顶层块。
+    fn block_at_offset(&self, offset: usize) -> Option<usize> {
+        self.starts
+            .partition_point(|&start| start <= offset)
+            .checked_sub(1)
+    }
+
+    /// 由预览字符偏移查原文字节位置。段末的换行没有独立的排版项，取前一段末尾。
+    fn source_at_offset(&self, offset: usize) -> Option<usize> {
+        let block = self.block_at_offset(offset)?;
+        let base = self.ranges.get(block)?.start;
+        let mut boundary = None;
+        for (_, start, _, _, _, span, _, text) in self.spans(block..block + 1) {
+            let Some(at) = offset.checked_sub(start) else {
+                continue;
+            };
+            if at < span.advances.len() {
+                return Some(base + span.source_of(text, at)?);
+            }
+            if at == span.advances.len() {
+                boundary = span.source_of(text, at).map(|byte| base + byte);
+            }
+        }
+        boundary
     }
 }

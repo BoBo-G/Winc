@@ -145,19 +145,7 @@ impl MergePanes {
             return units;
         }
         let rule = winc_core::text::CellRule::new(tab_width, false);
-        let mut widest = 0;
-        let _ = self.sides[side].text.visit_lines(
-            0,
-            winc_core::text::MAX_LINE_BYTES,
-            |_, _, content| {
-                widest = widest.max(winc_core::text::text_units(
-                    content.chars().take(winc_core::text::MAX_LINE_CHARS),
-                    0,
-                    rule,
-                ));
-                std::ops::ControlFlow::<()>::Continue(())
-            },
-        );
+        let widest = self.sides[side].widest_units(rule);
         self.widest_units[side].set(Some((tab_width, widest)));
         widest
     }
@@ -461,7 +449,7 @@ impl App {
         if self.merge_panes_kind() == Some(PanesKind::Conflict) {
             self.unfold_merge_conflicts();
         }
-        let name = winc_editor::display_name(&review.path).into_owned();
+        let name = winc_backend::native_lossy(&review.path);
         // 差异标签的文字不着色（两栏各自着色）；三栏中间按文件的语言着色。
         let language = self.editor.redetect_document_language(id, &name);
         // 换了文件：上一份的逐行追溯不再适用。

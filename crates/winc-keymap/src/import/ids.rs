@@ -946,6 +946,11 @@ const IDS: &[(Action, &[&str], &[&str])] = &[
         &["editor.action.toggleRenderWhitespace"],
     ),
     (ShowOutline, &[], &["outline.focus"]),
+    (
+        ShowOpenEditors,
+        &[],
+        &["workbench.files.action.focusOpenEditorsView"],
+    ),
     (ShowPreviewSplit, &[], &["markdown.showPreviewToSide"]),
     // 终端与 Git
     (TerminalPaste, &["Terminal.Paste"], &[]),

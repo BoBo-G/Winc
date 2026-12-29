@@ -17,6 +17,9 @@ pub(super) fn draw_header(
     let header = parts.header;
     let p = &*app.palette;
     for (rect, target) in parts.tools {
+        if rect.w == 0.0 {
+            continue;
+        }
         let open = target == CommitTarget::More
             && app.overlays.menu_button == Some(crate::app::MenuButton::CommitMore);
         let hovered = app.pointer.hover == Hover::Commit(target);

@@ -8,10 +8,8 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use super::icons::{ICO_SIZES, encode_ico, encode_png};
 use crate::root;
-
-/// Windows 文档 `.ico` 中包含的图像边长（像素），与安装包及 macOS 文档图标的 40px 分界一致。
-const ICO_SIZES: [u32; 8] = [16, 20, 24, 32, 40, 48, 64, 256];
 
 /// 小图与大图的分界边长（像素）：不大于该尺寸时使用 `*-small.svg`。
 const SMALL_LIMIT: u32 = 40;
@@ -512,41 +510,6 @@ pub fn write(preview: Option<&Path>) -> Result<(), String> {
         SPECS.len(),
     );
     Ok(())
-}
-
-/// 将 RGBA 像素编码为 PNG 字节。
-fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    let mut encoder = png::Encoder::new(&mut bytes, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder
-        .write_header()
-        .and_then(|mut writer| writer.write_image_data(rgba))
-        .map_err(|e| e.to_string())?;
-    Ok(bytes)
-}
-
-/// 将若干 PNG 帧打包成 `.ico` 文件字节。
-fn encode_ico(images: &[(u32, Vec<u8>)]) -> Vec<u8> {
-    let count = images.len() as u16;
-    let mut ico = Vec::new();
-    ico.extend([0, 0, 1, 0]);
-    ico.extend(count.to_le_bytes());
-    let mut offset = 6 + 16 * images.len();
-    for (size, bytes) in images {
-        let dim = if *size >= 256 { 0 } else { *size as u8 };
-        ico.extend([dim, dim, 0, 0]);
-        ico.extend(1u16.to_le_bytes());
-        ico.extend(32u16.to_le_bytes());
-        ico.extend((bytes.len() as u32).to_le_bytes());
-        ico.extend((offset as u32).to_le_bytes());
-        offset += bytes.len();
-    }
-    for (_, bytes) in images {
-        ico.extend(bytes);
-    }
-    ico
 }
 
 /// 输出一张预览联系表（上半浅灰白底，下半深灰底），展示每套图标的 96px、32px 和 16px 效果。

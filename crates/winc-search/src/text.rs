@@ -8,7 +8,7 @@
 //! 编码，因此 UTF-16 的写出由本模块自行实现。
 
 use std::borrow::Cow;
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 mod large;
 pub use large::{DecodedFile, Decoding, FileEncoding, decode_file, file_encoding};
@@ -140,6 +140,21 @@ pub fn set_region(region: &str) {
     let _ = REGION.set(region.to_owned());
 }
 
+/// 猜测编码时优先尝试的回退编码列表（按顺序无损尝试），由用户或项目设置更新。
+static FALLBACKS: RwLock<Vec<&'static encoding_rs::Encoding>> = RwLock::new(Vec::new());
+
+/// 设置非 UTF-8 文件的候选回退编码列表（按顺序尝试无损解码，首个成功即采用；都失败后再走
+/// `chardetng` 自动检测）。打开文件、大文件与全局搜索共用此列表。
+pub fn set_fallback_encodings(codecs: Vec<&'static encoding_rs::Encoding>) {
+    let mut guard = FALLBACKS.write().unwrap_or_else(|e| e.into_inner());
+    *guard = codecs;
+}
+
+/// 返回当前配置的候选回退编码列表。
+pub fn fallback_encodings() -> Vec<&'static encoding_rs::Encoding> {
+    FALLBACKS.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// 返回已设置的地区；没有设置时返回 `None`。
 pub fn region() -> Option<&'static str> {
     REGION.get().map(String::as_str)
@@ -258,44 +273,78 @@ impl Decoded<'_> {
 
 /// 按打开文件时的规则把字节解码为文字。
 ///
-/// 依次判断 BOM（UTF-8、UTF-16）、是否为合法的 UTF-8、是否大体为 UTF-8、按内容猜测的编码。
-/// 猜出的编码必须能无损解码整个文件才采用，否则按替换字符解码（[`Encoding::Lossy`]）。
+/// 依次判断 BOM（UTF-8、UTF-16）、是否为合法的 UTF-8、是否大体为 UTF-8、配置的候选回退编码、
+/// 按内容猜测的编码。猜出的编码必须能无损解码整个文件才采用，否则按替换字符解码（[`Encoding::Lossy`]）。
 /// 合法的 UTF-8 不复制。
 pub fn decode(bytes: &[u8]) -> Decoded<'_> {
-    decode_in(bytes, REGION.get().map(String::as_str))
+    if let Some(decoded) = decode_unicode_fast(bytes) {
+        return decoded;
+    }
+    let fallbacks = fallback_encodings();
+    decode_legacy_with_fallbacks(bytes, REGION.get().map(String::as_str), &fallbacks)
 }
 
-/// 与 [`decode`] 相同，但猜测编码时参考 `region`（顶级域名写法，如 `cn`、`tw`）。
-fn decode_in<'a>(bytes: &'a [u8], region: Option<&str>) -> Decoded<'a> {
+/// 与 [`decode`] 相同，但显式传入地区提示 `region` 与候选回退编码列表 `fallbacks`。
+pub fn decode_with_fallbacks<'a>(
+    bytes: &'a [u8],
+    region: Option<&str>,
+    fallbacks: &[&'static encoding_rs::Encoding],
+) -> Decoded<'a> {
+    if let Some(decoded) = decode_unicode_fast(bytes) {
+        return decoded;
+    }
+    decode_legacy_with_fallbacks(bytes, region, fallbacks)
+}
+
+fn decode_unicode_fast(bytes: &[u8]) -> Option<Decoded<'_>> {
     if let Some(encoding) = unicode_encoding(bytes) {
         let (codec, bom) = codec_and_bom(encoding);
         let rest = bytes.strip_prefix(bom).unwrap_or(bytes);
         if encoding == Encoding::Utf8Bom {
-            return match std::str::from_utf8(rest) {
+            return Some(match std::str::from_utf8(rest) {
                 Ok(text) => Decoded {
                     text: Cow::Borrowed(text),
                     encoding,
                 },
                 Err(_) => lossy(rest),
-            };
+            });
         }
         let (text, damaged) = codec.decode_without_bom_handling(rest);
-        return Decoded {
+        return Some(Decoded {
             text,
             encoding: if damaged { Encoding::Lossy } else { encoding },
-        };
+        });
     }
     if let Ok(text) = std::str::from_utf8(bytes) {
-        return Decoded {
+        return Some(Decoded {
             text: Cow::Borrowed(text),
             encoding: Encoding::Utf8,
-        };
+        });
     }
 
     // 大体是 UTF-8、只有少数损坏的字节（拼接、截断造成）时仍按 UTF-8 显示（只读），
     // 避免被猜成其他编码而使整个文件显示为乱码。
     if mostly_utf8(bytes) {
-        return lossy(bytes);
+        return Some(lossy(bytes));
+    }
+    None
+}
+
+fn decode_legacy_with_fallbacks<'a>(
+    bytes: &'a [u8],
+    region: Option<&str>,
+    fallbacks: &[&'static encoding_rs::Encoding],
+) -> Decoded<'a> {
+    for &codec in fallbacks {
+        if codec == encoding_rs::UTF_8 {
+            continue;
+        }
+        if let Some(text) = codec.decode_without_bom_handling_and_without_replacement(bytes) {
+            return Decoded {
+                text: Cow::Owned(text.into_owned()),
+                encoding: Encoding::Legacy(codec),
+            };
+        }
     }
 
     let (sample, last) = detection_sample(bytes);

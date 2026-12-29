@@ -37,7 +37,7 @@ use super::editor::{
     draw_whitespace_mark, whitespace_boundary, whitespace_shown,
 };
 use super::*;
-use crate::app::diff::{DIFF_HSCROLL, DiffHScroll, DiffPane};
+use crate::app::diff::{DIFF_HSCROLL, DiffHScroll, DiffPane, diff_max_scroll};
 use crate::app::vim::CaretShape;
 use crate::app::{DIFF_TEXT_PAD, DiffParts, DiffTarget, Focus, HunkKind};
 use crate::icons::Direction;
@@ -52,6 +52,19 @@ const LINE_CHECK_SIZE: f32 = 11.0;
 const SKIPPED_LINE_ALPHA: f32 = 0.35;
 /// 工具栏按钮的边长（逻辑像素）。
 const BUTTON: f32 = 24.0;
+
+/// 逐词差异铺满整行高度，使相邻行的标记在行边界衔接。零宽标记仍显示两像素。
+pub(super) fn draw_word_mark(
+    frame: &mut Frame<'_>,
+    (x0, x1): (f32, f32),
+    (y, height): (f32, f32),
+    color: Color,
+    clip: Rect,
+) {
+    let rect = Rect::new(x0, y, (x1 - x0).max(2.0), height);
+    frame.rect_clipped(rect, 0.0, color, clip);
+}
+
 /// 返回一处改动使用的颜色：仅右侧有的新增为绿，仅左侧有的删除为灰，两侧都有的修改为蓝。
 pub(super) fn hunk_shade(p: &Palette, hunk: &winc_core::diff::LineHunk) -> DiffShade {
     kind_shade(p, HunkKind::of(hunk))
@@ -861,14 +874,13 @@ fn draw_body(
                 }
                 let x0 = at(from);
                 let x1 = at(to);
-                let rect = Rect::new(x0, y + 2.0, (x1 - x0).max(2.0), lh - 4.0);
                 // 裁切后仍以空白开头的区间只含空白。
                 let word = if !unified && chars[from].is_whitespace() {
                     shade.word.alpha(shade.word.a * 0.4)
                 } else {
                     shade.word
                 };
-                frame.rect_clipped(rect, 3.0, word, pane.text);
+                draw_word_mark(frame, (x0, x1), (y, lh), word, pane.text);
             }
         }
 
@@ -1404,7 +1416,9 @@ fn draw_overview(
         app.layout.editor.w,
         parts.body.h,
     );
-    let content = editor_content_height(total, track.h, app.fonts.line_height);
+    let lh = app.fonts.line_height;
+    let content =
+        winc_layout::scroll_content_height(diff_max_scroll(view, track.h, lh), track.h, lh);
     // 使用普通文件概览标尺的同一列和颜色，半透明的滑块绘制在上方。一侧为空（新文件、已删除的
     // 文件）时整个文件是一处改动，贯穿全长的色条不提供位置信息，因此不绘制。
     let ruler = Ruler::new(track, total);

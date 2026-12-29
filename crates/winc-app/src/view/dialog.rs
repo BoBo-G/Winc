@@ -118,6 +118,7 @@ fn draw_card(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
     );
     let remote_base = app.branch_remote_base(dialog).map(str::to_owned);
     let (running, focus, keyboard) = (dialog.running.is_some(), dialog.focus, dialog.keyboard);
+    let review = dialog.review_target();
     let empty = dialog.name.text().trim().is_empty();
     let transfer = matches!(dialog.kind, FormKind::Transfer(_));
     let pull = matches!(&dialog.kind, FormKind::Transfer(f) if f.direction == Direction::Pull);
@@ -246,6 +247,11 @@ fn draw_card(app: &mut App, frame: &mut Frame<'_>, layout: &DialogLayout) {
                 t!("git-push-form-tags"),
                 copy,
                 Some(Cow::Borrowed(t!("git-push-form-tags-hint"))),
+            ),
+            (DialogPart::Checkout, true) => (
+                t!("git-push-form-review"),
+                review,
+                Some(Cow::Borrowed(winc_editor::git::REVIEW_PREFIX)),
             ),
             (DialogPart::Track, true) => (
                 t!("git-push-form-force"),

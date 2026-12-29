@@ -16,9 +16,7 @@ impl App {
                 self.receive_lsp();
                 self.poll_formatting();
                 self.format_progress_tick(Instant::now());
-                if !(self.format.running.iter())
-                    .any(|r| r.lsp.as_ref().is_some_and(|c| c.token == token))
-                {
+                if self.lsp_task_index(token).is_none() {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(5));

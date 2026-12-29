@@ -1,6 +1,7 @@
 //! 输入框的绘制：会换行的多行输入区、单行的输入条，以及插入点。
 
 use super::*;
+use crate::field::single_line;
 
 mod page;
 
@@ -720,7 +721,7 @@ fn draw_single_line_field(
         stops.push((0, 0.0));
         let widths = match masked {
             true => Vec::new(),
-            false => grapheme_widths(frame, font, &tabs_as_spaces(field.text())),
+            false => grapheme_widths(frame, font, &single_line(&tabs_as_spaces(field.text()))),
         };
         for (k, (start, grapheme)) in field.text().grapheme_indices(true).enumerate() {
             width += widths.get(k).copied().unwrap_or(MASK_W);
@@ -813,7 +814,7 @@ fn draw_single_line_field(
             color,
         )
     } else {
-        put(frame, origin, before, color)
+        put(frame, origin, &single_line(before), color)
     };
 
     // 光标：组字时位于输入法在组字文字中的光标处，输入法要求隐藏时不显示。
@@ -845,7 +846,7 @@ fn draw_single_line_field(
                 .partition_point(|&(pos, _)| pos < field.caret());
         draw_mask(frame, x, area, rest, color);
     } else {
-        put(frame, x, after, color);
+        put(frame, x, &single_line(after), color);
     }
 
     // 有选区时不显示光标，选区本身已指示位置。

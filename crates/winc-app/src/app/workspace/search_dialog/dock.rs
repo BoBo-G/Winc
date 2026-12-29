@@ -34,7 +34,9 @@ impl App {
 
     /// 把结果放进面板的「搜索」标签并关闭对话框（`⌘↩`，Windows、Linux 上为 `Ctrl+↩`）。
     pub(in crate::app) fn dock_search_results(&mut self) {
-        self.close_search_dialog();
+        if self.search_dialog.open {
+            self.close_search_dialog();
+        }
         self.search_dialog.docked = true;
         self.reveal_result_tab();
     }

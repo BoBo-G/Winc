@@ -665,11 +665,7 @@ impl App {
             return;
         };
         let active = (self.vim_document().or(self.editor.active())).map(|doc| doc.id);
-        let same_side = match &state.side {
-            Some(held) => self.vim_side_holds(held),
-            None => self.vim_side().is_none(),
-        };
-        if state.doc != active || !same_side {
+        if state.doc != active || !self.vim_side_holds(state.side.as_deref()) {
             let left = state.doc;
             if let Some(left) = left {
                 self.vim_store_marks(left);
@@ -1162,6 +1158,7 @@ impl App {
         self.bars.search.regex = true;
         self.bars.search.case_sensitive = !query.ignore_case;
         self.bars.search.whole_word = false;
+        self.bars.find.vim_highlighted = true;
         self.bars.find.input.set_text(&query.regex);
         self.bars.find.filter_key = None;
     }

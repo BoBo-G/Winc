@@ -60,10 +60,10 @@ fn select_all_in_code_block_selects_code_first_then_document() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn split_markdown() -> (App, tempfile::TempDir) {
+fn split_markdown(text: &str) -> (App, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("split.md");
-    std::fs::write(&path, "# Heading\n".repeat(80)).unwrap();
+    std::fs::write(&path, text).unwrap();
     let mut app = app_with(&path, false);
     app.set_preview_mode(PreviewMode::Split);
     app.wait_for_markdown();
@@ -72,8 +72,33 @@ fn split_markdown() -> (App, tempfile::TempDir) {
 }
 
 #[test]
+fn preview_reference_uses_selected_code_lines_and_the_clicked_line() {
+    use crate::app::input::context_menu::MenuCommand;
+
+    let text = "# 示例\n\n```rust\nlet a = 1;\nlet b = 2;\nlet c = 3;\n```\n";
+    let (mut app, _dir) = split_markdown(text);
+    let md = &app.preview.markdown;
+    let layout = md.layout.as_ref().unwrap();
+    let shown = layout.text(0, layout.chars());
+    let offset = |s: &str| shown[..shown.find(s).unwrap()].chars().count();
+    let (x, y, h) = layout.caret_point(text.find("let c").unwrap()).unwrap();
+    let point = (layout.left + x + 1.0, md.area.y + y + h / 2.0 - md.scroll());
+
+    // 反向选择前两行代码，选区终点是第三行行首，源码光标仍在文首。
+    app.select_in_markdown(offset("let c"), offset("let a"));
+    app.preview.markdown.focused = true;
+    app.run_action(winc_keymap::Action::CopyReference);
+    assert_eq!(app.clipboard.copied.as_deref(), Some("split.md:4-5"));
+
+    // 第三行首字的左半边紧邻选区末尾，点中的是选区外的字符。
+    right_click(&mut app, point);
+    app.run_menu_command(MenuCommand::CopyReference);
+    assert_eq!(app.clipboard.copied.as_deref(), Some("split.md:6"));
+}
+
+#[test]
 fn split_markdown_clips_the_heading_above_the_body() {
-    let (mut app, _dir) = split_markdown();
+    let (mut app, _dir) = split_markdown(&"# Heading\n".repeat(80));
     let area = app.preview.markdown.area;
     let laid = app.preview.markdown.layout.as_ref().unwrap();
     let (left, pad) = (laid.left, laid.pad);
@@ -100,7 +125,7 @@ fn split_markdown_clips_the_heading_above_the_body() {
 fn split_markdown_wheel_up_from_bottom() {
     use winit::event::TouchPhase;
 
-    let (mut app, _dir) = split_markdown();
+    let (mut app, _dir) = split_markdown(&"# Heading\n".repeat(80));
     let source = app.layout.text;
     app.on_mouse_move(source.x + 40.0, source.y + 80.0);
     app.on_wheel_event(MouseScrollDelta::LineDelta(0.0, -100.0), TouchPhase::Moved);

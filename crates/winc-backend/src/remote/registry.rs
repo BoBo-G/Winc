@@ -78,13 +78,70 @@ pub fn register(target: Target, connection: Connection) -> std::sync::Weak<Conne
 /// 不等待断开完成。正在进行的请求随后以 [`io::ErrorKind::BrokenPipe`] 结束，远端仍在运行的
 /// 命令被强制结束。
 pub fn disconnect(target: &Target) {
+    disconnect_if(target, None);
+}
+
+/// 唤醒探测超时时，只断开仍登记在原处、且没有收到任何新帧的那条连接。
+fn disconnect_if(target: &Target, timeout: Option<(&Arc<Connection>, Instant)>) {
     let mut connections = CONNECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((expected, heard)) = timeout {
+        let current = connections.as_ref().and_then(|all| all.get(target));
+        if current.is_none_or(|c| !Arc::ptr_eq(c, expected)) || *expected.link.lock_heard() != heard
+        {
+            return;
+        }
+    }
     forward::stop_forwards(Some(target));
     let removed = connections.as_mut().and_then(|all| all.remove(target));
     CONNECTION_EPOCH.fetch_add(1, Ordering::Release);
     drop(connections);
     if let Some(removed) = removed {
         removed.shutdown_in_background();
+        if let Some((connection, _)) = timeout {
+            connection.link.notify_closed();
+        }
+    }
+}
+
+/// 系统唤醒后在后台探测各个 SSH 连接，可在界面线程调用。多个窗口收到同一广播只探测一轮。
+pub fn probe_after_resume() {
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if last.is_some_and(|start| start.elapsed() < PROBE) {
+        return;
+    }
+    if thread::Builder::new().spawn(probe_ssh).is_ok() {
+        *last = Some(Instant::now());
+    }
+}
+
+/// 先向所有主机发出探测，共用一次等待，避免前一台主机无响应时耽误其他连接。
+fn probe_ssh() {
+    let hosts: Vec<_> = {
+        let connections = CONNECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+        connections
+            .iter()
+            .flatten()
+            .filter(|(target, _)| target.is_ssh())
+            .map(|(target, connection)| (target.clone(), Arc::clone(connection)))
+            .collect()
+    };
+    let deadline = Instant::now() + PROBE;
+    let probes: Vec<_> = hosts
+        .into_iter()
+        .filter_map(|(target, connection)| {
+            let (id, heard) = connection.link.ping(deadline)?;
+            Some((target, connection, id, heard))
+        })
+        .collect();
+    if probes.is_empty() {
+        return;
+    }
+    thread::sleep(deadline.saturating_duration_since(Instant::now()));
+    for (target, connection, id, heard) in probes {
+        if connection.link.forget(id) {
+            disconnect_if(&target, Some((&connection, heard)));
+        }
     }
 }
 
@@ -175,3 +232,6 @@ pub(crate) fn connection(target: &Target) -> io::Result<Arc<Connection>> {
         .cloned()
         .ok_or_else(|| unavailable(Unavailable::NotConnected))
 }
+
+#[cfg(test)]
+mod tests;

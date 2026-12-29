@@ -258,10 +258,7 @@ impl App {
         if add {
             // `⌥` 单击添加或移除一个光标；点在已有光标上时移除该光标，不继续拖动。
             if count == 1 {
-                let before = doc.selections().0.len();
-                doc.record_cursors();
-                doc.toggle_cursor(pos);
-                drag = doc.selections().0.len() > before;
+                drag = doc.toggle_cursor(pos);
             } else {
                 let (from, to) = unit.around(doc.text(), pos);
                 doc.add_selection(Selection::new(from, to));

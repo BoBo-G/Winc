@@ -137,6 +137,20 @@ fn malformed_keep_is_rejected_without_dropping_server_items() {
     assert_eq!(ok.reply.keep, Some(vec![0, 2]));
 }
 
+fn completion_server() -> ServerKey {
+    ServerKey {
+        root: std::path::PathBuf::new(),
+        program: std::path::PathBuf::from("fake-ls"),
+        args: Vec::new(),
+        options: None,
+        user_options: None,
+        env: Vec::new(),
+        overrides: Vec::new(),
+        plugin_env: false,
+        project: None,
+    }
+}
+
 #[test]
 fn fast_plugin_and_transform_chain_survive_continued_identifier_typing() {
     use winc_config::Json;
@@ -187,17 +201,7 @@ fn fast_plugin_and_transform_chain_survive_continued_identifier_typing() {
     assert!(app.lsp.completion.plugin.busy());
     app.preview.markdown.suggest.selected = 1;
 
-    let server = ServerKey {
-        root: std::path::PathBuf::new(),
-        program: std::path::PathBuf::from("fake-ls"),
-        args: Vec::new(),
-        options: None,
-        user_options: None,
-        env: Vec::new(),
-        overrides: Vec::new(),
-        plugin_env: false,
-        project: None,
-    };
+    let server = completion_server();
     let lsp_list = Completion {
         incomplete: false,
         items: vec![
@@ -270,17 +274,7 @@ fn stale_incomplete_lsp_reply_after_backspace_keeps_valid_popup() {
     app.focus = crate::app::Focus::Editor;
     app.run(Command::Insert("fo".into()));
 
-    let server = ServerKey {
-        root: std::path::PathBuf::new(),
-        program: std::path::PathBuf::from("fake-ls"),
-        args: Vec::new(),
-        options: None,
-        user_options: None,
-        env: Vec::new(),
-        overrides: Vec::new(),
-        plugin_env: false,
-        project: None,
-    };
+    let server = completion_server();
     let initial = Completion {
         incomplete: true,
         items: vec![

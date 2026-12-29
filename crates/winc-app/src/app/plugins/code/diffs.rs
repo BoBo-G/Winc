@@ -286,7 +286,7 @@ fn build(
     let (old_path, new_path) = (path(&left), path(&right));
     let plain_text = winc_syntax::detect("");
     let language = match new_path.as_ref().or(old_path.as_ref()) {
-        Some(path) => winc_syntax::detect(&display_name(path)),
+        Some(path) => winc_editor::file_language(path),
         None => Some(winc_syntax::detect(&titles[1]))
             .filter(|language| !std::ptr::eq(*language, plain_text))
             .unwrap_or_else(|| winc_syntax::detect(&titles[0])),

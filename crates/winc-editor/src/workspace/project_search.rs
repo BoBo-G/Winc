@@ -146,6 +146,9 @@ impl Drop for Job {
 pub struct ProjectSearch {
     /// 按路径排序；搜索过程中陆续插入新文件的结果。
     pub results: Vec<FileResult>,
+    /// 文件树生成的绝对掩码所属的根。和输入框一样保留到下次搜索，
+    /// 即使该根已移除，也不能把掩码解释为另一个根下的相对路径。
+    pub mask_root: Option<PathBuf>,
     /// 当前结果对应的条件和工作区根目录。
     query: Option<Query>,
     root: PathBuf,
@@ -153,6 +156,8 @@ pub struct ProjectSearch {
     extra: Vec<PathBuf>,
     /// 各个附加目录在相对路径中的前缀和目录，每次 [`Self::start`] 时确定。
     labelled: Arc<[(String, PathBuf)]>,
+    /// 多根目录中指定了一个文件夹时，相对于选中根目录的掩码和重搜文件时的过滤条件。
+    folder: Option<(String, Filter)>,
     /// 按 `query` 编译好的匹配器，重新搜索个别文件时复用；查询为空或无法编译时为 `None`。
     matcher: Option<Matcher>,
     /// [`Self::start`] 收到的唤醒回调，后台重新搜索一批文件时同样使用；与 `matcher` 同时设置。
@@ -168,6 +173,39 @@ pub struct ProjectSearch {
 }
 
 impl ProjectSearch {
+    /// 把目录路径写成「包含」掩码，路径里的 glob 特殊字符按字面匹配。
+    pub fn folder_mask(dir: &Path) -> String {
+        let path = winc_backend::display(dir).unwrap_or_else(|| dir.to_string_lossy().into_owned());
+        let mut pattern = String::with_capacity(path.len());
+        for c in path.chars() {
+            match c {
+                '\\' if cfg!(windows) => pattern.push('/'),
+                '*' | '?' | '[' | ']' | '{' | '}' | ',' | '\\' => {
+                    pattern.extend(['[', c, ']']);
+                }
+                _ => pattern.push(c),
+            }
+        }
+        // glob 会去掉两端的空白。用目录分隔符保留名称末尾的空白。
+        if pattern.ends_with(char::is_whitespace) {
+            pattern.push('/');
+        }
+        pattern
+    }
+
+    /// 只剥离文件树指定的根。手写的普通 glob 仍按工作区规则解释。
+    pub fn scoped_mask(&self, include: &str) -> Option<(&Path, String)> {
+        let root = self.mask_root.as_deref().filter(|_| !include.is_empty())?;
+        let prefix = Self::folder_mask(root);
+        let rest = include.strip_prefix(prefix.trim_end_matches('/'))?;
+        let relative = match rest {
+            "" | "/" => String::new(),
+            _ if rest.starts_with('/') => format!(".{rest}"),
+            _ => return None,
+        };
+        Some((root, relative))
+    }
+
     /// 设置与工作区根目录一并搜索的附加目录，下一次 [`Self::start`] 起生效。
     ///
     /// 其中的文件的相对路径以该目录的前缀开头（与快速打开的文件表相同）。包含、排除的通配相对于
@@ -234,10 +272,6 @@ impl ProjectSearch {
     ) {
         self.clear();
         self.query = Some(query.clone());
-        self.root = root.to_path_buf();
-        let labels = crate::workspace::tree::folder_prefixes(root, &self.extra);
-        self.labelled = labels.into_iter().zip(self.extra.iter().cloned()).collect();
-
         if query.text.is_empty() {
             return;
         }
@@ -251,7 +285,26 @@ impl ProjectSearch {
                 return;
             }
         };
-        let filter = match Filter::new(root, &query.include, &query.exclude) {
+        let scoped = match mode {
+            Mode::Dependencies => None,
+            _ => self.scoped_mask(&query.include),
+        };
+        let relative = if let Some((folder, relative)) = scoped {
+            // 使用原始路径检查成员资格，不按可能有损的显示名称重新选择根。
+            if folder != root && !self.extra.iter().any(|extra| extra == folder) {
+                return;
+            }
+            self.root = folder.to_path_buf();
+            self.labelled = Arc::default();
+            Some(relative)
+        } else {
+            self.root = root.to_path_buf();
+            let labels = crate::workspace::tree::folder_prefixes(root, &self.extra);
+            self.labelled = labels.into_iter().zip(self.extra.iter().cloned()).collect();
+            None
+        };
+        let include = relative.as_deref().unwrap_or(&query.include);
+        let filter = match Filter::new(&self.root, include, &query.exclude) {
             Ok(filter) => filter,
             Err(error) => {
                 let message = error.message;
@@ -263,13 +316,16 @@ impl ProjectSearch {
             }
         };
 
+        self.folder = relative.map(|relative| (relative, filter.clone()));
         self.matcher = Some(matcher);
         self.wake = Some(wake);
         let source = match mode {
             Mode::Dependencies => Source::Dependencies,
             Mode::Tree => Source::Tree(filter, query.include_ignored),
             Mode::Open(files, mut untitled) => {
-                let files = files.into_iter().filter(|path| filter.admits(path));
+                let files = files
+                    .into_iter()
+                    .filter(|path| self.admits(path, Some(&filter)));
                 if !query.include.trim().is_empty() {
                     untitled.clear();
                 }
@@ -287,6 +343,7 @@ impl ProjectSearch {
         self.job = None;
         self.results = Vec::new();
         self.query = None;
+        self.folder = None;
         self.matcher = None;
         self.wake = None;
         self.total = 0;
@@ -520,6 +577,14 @@ impl ProjectSearch {
         }
     }
 
+    /// 打开的文件需应用普通掩码；重搜已有结果时，只需防止把其他目录的文件带回结果。
+    fn admits(&self, path: &Path, unscoped: Option<&Filter>) -> bool {
+        match &self.folder {
+            Some((_, filter)) => path.starts_with(&self.root) && filter.admits(path),
+            None => unscoped.is_none_or(|filter| filter.admits(path)),
+        }
+    }
+
     /// 按当前条件立即重新搜索一个文件，并用新结果替换该文件原有的结果。
     ///
     /// 替换了其中几处之后调用，无需从头搜索。`rope` 是文档已打开且有未保存修改时的内容；
@@ -532,6 +597,9 @@ impl ProjectSearch {
         };
         if rope.is_none() && winc_backend::is_remote(path) {
             self.refresh_files([(path.to_path_buf(), None)]);
+            return;
+        }
+        if !self.admits(path, None) {
             return;
         }
         let budget = Budget::new(MAX_RESULTS);
@@ -576,7 +644,10 @@ impl ProjectSearch {
         &mut self,
         files: impl IntoIterator<Item = (PathBuf, Option<Rope>)>,
     ) -> bool {
-        let files: Vec<_> = files.into_iter().collect();
+        let files: Vec<_> = files
+            .into_iter()
+            .filter(|(path, _)| self.admits(path, None))
+            .collect();
         if self.matcher.is_none() || files.is_empty() {
             return false;
         }

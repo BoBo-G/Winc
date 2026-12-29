@@ -232,11 +232,12 @@ impl Clipboard {
     ///
     /// `whole_line` 为 `true` 表示 `text` 是整行，见 [`Self::holds_line`]。
     pub(in crate::app) fn set_text(&mut self, text: String, whole_line: bool) -> bool {
-        self.write_text(text, None, whole_line)
+        self.write_text(text, None, whole_line, false)
     }
 
     /// 同时把带高亮格式的 `html` 和纯文本回退 `text` 写入剪贴板；返回是否写入了。
     ///
+    /// 记为编辑区来源 HTML，避免粘贴回 Winc Markdown 时重复把源码转写为富文本。
     /// 系统不支持 HTML 写入时自动回退为纯文本写入。
     pub(in crate::app) fn set_html(
         &mut self,
@@ -244,39 +245,62 @@ impl Clipboard {
         text: String,
         whole_line: bool,
     ) -> bool {
-        self.write_text(text, Some(html), whole_line)
+        self.write_text(text, Some(html), whole_line, true)
     }
 
-    fn write_text(&mut self, text: String, html: Option<String>, whole_line: bool) -> bool {
+    /// 同时把富文本 `html`（如只读 Markdown 预览表格）与纯文本回退 `text` 写入剪贴板，
+    /// 不标记为编辑区源码 HTML，使粘贴回 Winc Markdown 或 Word/PPT 时均可还原表格结构。
+    pub(in crate::app) fn set_rich_html(&mut self, html: String, text: String) -> bool {
+        self.write_text(text, Some(html), false, false)
+    }
+
+    fn write_text(
+        &mut self,
+        text: String,
+        html: Option<String>,
+        whole_line: bool,
+        mark_editor_html: bool,
+    ) -> bool {
         #[cfg(test)]
         if self.unavailable {
             return false;
         }
         self.wrote();
-        self.whole_line = whole_line.then(|| text.clone());
+        let line = whole_line.then(|| text.clone());
         #[cfg(test)]
-        {
-            self.editor_html = html.as_ref().map(|_| text.clone());
+        let source = {
+            let source = (mark_editor_html && html.is_some()).then(|| text.clone());
             self.copied = Some(text);
             self.copied_html = html;
             self.copied_files.clear();
             self.copied_image = None;
-            true
-        }
+            source
+        };
         #[cfg(not(test))]
-        {
-            self.editor_html = None;
+        let source = 'write: {
+            // Cutefish 的 XWayland 桥接会请求 arboard 无法应答的 UTF-8 别名。
+            // 编辑器复制优先保证纯文本可读，显式富文本复制仍由系统后端处理。
+            #[cfg(target_os = "linux")]
+            if (html.is_none() || mark_editor_html) && crate::wayland::copy_cutefish_text(&text) {
+                break 'write None;
+            }
             let Some(system) = self.system() else {
                 return false;
             };
             if let Some(html) = html
                 && system.set_html(html, Some(text.clone())).is_ok()
             {
-                self.editor_html = Some(text);
-                return true;
+                break 'write mark_editor_html.then_some(text);
             }
-            system.set_text(text).is_ok()
-        }
+            if system.set_text(text).is_err() {
+                return false;
+            }
+            None
+        };
+        // 写入失败时原剪贴板仍有效，整行复制和源码 HTML 的标记也必须保留。
+        self.whole_line = line;
+        self.editor_html = source;
+        true
     }
 
     /// 最近一次写入的 HTML 是否来自编辑区代码复制且纯文本仍与 `text` 相同。

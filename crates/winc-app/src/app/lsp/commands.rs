@@ -205,6 +205,38 @@ impl App {
         Some((shown, total - 1))
     }
 
+    /// 引用请求未发出时说明原因。没有配置服务器或服务器不提供引用查询时允许文本查找。
+    pub(super) fn reference_unavailable(&self) -> Option<String> {
+        if self.lsp_any(|caps| caps.references) {
+            return Some(
+                if self.name_span().is_none() {
+                    t!("editor-definition-no-name")
+                } else {
+                    t!("editor-references-failed")
+                }
+                .to_owned(),
+            );
+        }
+        let doc = self.editor.active()?;
+        if self.lsp.pending.contains_key(&doc.id) {
+            return Some(state_text(&LspState::Searching));
+        }
+        // 状态栏只显示一个服务器。必须确认其余服务器也不支持引用，才能改用文本搜索。
+        let mut keys = self.lsp.keys(doc.id).peekable();
+        let state = if keys.peek().is_some() {
+            keys.filter(|key| self.lsp_server_caps(key).is_none_or(|caps| caps.references))
+                .map(|key| self.server_state(doc, key))
+                .min_by_key(LspState::urgency)?
+        } else {
+            self.lsp_state()?.0
+        };
+        match state {
+            LspState::Unavailable | LspState::Missing | LspState::NotInstalled => None,
+            LspState::Ready(..) => Some(t!("editor-references-failed").to_owned()),
+            _ => Some(state_text(&state)),
+        }
+    }
+
     /// 返回文档 `doc` 与服务器 `key` 之间的状态。
     fn server_state<'a>(&self, doc: &Document, key: &'a ServerKey) -> LspState<'a> {
         let hub = self.link.shared.lsp.borrow();

@@ -63,6 +63,7 @@ pub const CONTRIBUTION_FIELDS: &[&str] = &[
     "localizations",
     "languages",
     "fileIcons",
+    "directoryIcons",
     "grammarFragments",
     "settings",
     "inputs",
@@ -89,6 +90,9 @@ pub const LANGUAGE_FILE_FIELDS: &[&str] =
 
 /// 文件图标条目的键。
 pub const FILE_ICON_FIELDS: &[&str] = &["icon", "extensions", "fileNames"];
+
+/// 目录图标条目的键。
+pub const DIRECTORY_ICON_FIELDS: &[&str] = &["icon", "directoryNames"];
 
 /// 声明新语言的语言条目的键。
 pub const LANGUAGE_DEFINITION_FIELDS: &[&str] = &[

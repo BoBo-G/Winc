@@ -15,6 +15,8 @@ pub(super) mod touch;
 /// 触摸手势、组合键与连按修饰键的输入状态。
 #[derive(Default)]
 pub(crate) struct InputState {
+    /// 正在分派长按产生的重复按键。文件删除和提示框按钮不能因长按而连续触发。
+    pub(super) repeating_key: bool,
     /// 当前的触摸接触点与正在识别的触摸手势。
     pub(in crate::app) touch: touch::TouchState,
     /// 两段组合键（如 `⌘K ⌘S`）的第一段，正在等待第二段。

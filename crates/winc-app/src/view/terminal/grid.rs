@@ -277,6 +277,7 @@ pub(super) fn draw_line(
         // 当前字符在 `part.text` 中的字节偏移。emoji 序列随首字符整体绘制；
         // `joined` 之前的字符已经绘制。
         let (mut offset, mut joined) = (0, 0);
+        let mut shaped_until = 0;
         // 当前字符在 `part.text` 中的字符序号。
         let mut index = 0;
         if !attrs.has(Attrs::HIDDEN) {
@@ -318,8 +319,12 @@ pub(super) fn draw_line(
                     let start = (x_of(col), baseline);
                     // 连字只含单格的 ASCII 符号，字节数、字符数和格数相同，且不越出本段的样式。
                     if ligatures
-                        && let Some(end) =
-                            ligature_at(&chars, index - 1, (chars.len(), chars.len()))
+                        && let Some(end) = ligature_at(
+                            &chars,
+                            index - 1,
+                            (chars.len(), chars.len()),
+                            &mut shaped_until,
+                        )
                     {
                         let len = end - (index - 1);
                         if frame.cell_ligatures(font, start, cell, &rest[..len], fg, clip) {

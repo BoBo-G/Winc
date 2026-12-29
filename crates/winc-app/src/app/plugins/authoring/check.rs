@@ -461,6 +461,12 @@ pub(super) fn referenced(plugin: &Plugin) -> Vec<&Path> {
         .chain(plugin.snippets.iter().map(|spec| spec.path.as_path()))
         .chain(plugin.file_icons.iter().map(|entry| entry.icon.as_path()))
         .chain(
+            plugin
+                .directory_icons
+                .iter()
+                .map(|entry| entry.icon.as_path()),
+        )
+        .chain(
             (plugin.buttons.iter().map(|button| &button.icon))
                 .chain(plugin.pages.iter().map(|page| &page.icon))
                 .filter_map(|icon| match icon {

@@ -559,6 +559,7 @@ pub(super) const IDEA: &[PresetRow] = &[
     ),
     row(ShowFiles, Global, &["cmd+1"], &["alt+1"]),
     row(ShowOutline, Global, &["cmd+7"], &["alt+7"]),
+    row(ShowOpenEditors, Global, &["cmd+8"], &["alt+8"]),
     row(GitFocusChanges, Global, &["cmd+0"], &["alt+0"]),
     row(ShowCommit, Global, &["cmd+k"], &["ctrl+k"]),
     row(GitShowLog, Global, &["cmd+9"], &["alt+9"]),
@@ -964,6 +965,7 @@ pub(super) const VSCODE: &[PresetRow] = &[
     row(ToggleSidebar, Global, &["cmd+b"], &["ctrl+b"]),
     row(FocusSidebar, Global, &["cmd+0"], &["ctrl+0"]),
     row(ShowFiles, Global, &["shift+cmd+e"], &["ctrl+shift+e"]),
+    row(ShowOpenEditors, Global, &["cmd+k e"], &["ctrl+k e"]),
     row(ShowCommit, Global, &["ctrl+shift+g"], &["ctrl+shift+g"]),
     // 本方案没有这个命令；F2 是重命名，编辑提交说明与之相当。
     row(GitRewordCommit, Editor, &["f2"], &["f2"]),

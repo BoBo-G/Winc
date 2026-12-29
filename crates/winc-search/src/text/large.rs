@@ -249,12 +249,50 @@ fn detect(
     if counts.mostly() {
         return Ok(Encoding::Lossy);
     }
+    for codec in super::fallback_encodings() {
+        if codec == encoding_rs::UTF_8 {
+            continue;
+        }
+        if decodes_stream_losslessly(codec, size, input, &read)? {
+            return Ok(Encoding::Legacy(codec));
+        }
+    }
     let start = sample_start.unwrap_or(0);
     let n = read(start, input)?;
-    let guess = guess_legacy(&input[..n], start + n as u64 == size, region());
+    let last = start + n as u64 == size;
+    let guess = guess_legacy(&input[..n], last, region());
     Ok(if guess == encoding_rs::UTF_8 {
         Encoding::Lossy
     } else {
         Encoding::Legacy(guess)
     })
+}
+
+/// 流式校验整份文件能否用 `codec` 无损解码，遇到首个非法字节即提前终止。
+fn decodes_stream_losslessly(
+    codec: &'static encoding_rs::Encoding,
+    size: u64,
+    input: &mut [u8],
+    read: &impl Fn(u64, &mut [u8]) -> io::Result<usize>,
+) -> io::Result<bool> {
+    let mut decoder = codec.new_decoder_without_bom_handling();
+    let mut out = vec![0u8; DETECT_SAMPLE * 4];
+    let mut at = 0u64;
+    while at < size {
+        let n = read(at, input)?;
+        let last = at + n as u64 == size;
+        let mut slice = &input[..n];
+        loop {
+            let (result, consumed, _) =
+                decoder.decode_to_utf8_without_replacement(slice, &mut out, last);
+            slice = &slice[consumed..];
+            match result {
+                encoding_rs::DecoderResult::InputEmpty => break,
+                encoding_rs::DecoderResult::OutputFull => continue,
+                encoding_rs::DecoderResult::Malformed(_, _) => return Ok(false),
+            }
+        }
+        at += n as u64;
+    }
+    Ok(true)
 }

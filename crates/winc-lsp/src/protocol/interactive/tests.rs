@@ -47,7 +47,7 @@ fn workspace_edits_preserve_versions_and_resources() {
 }
 
 /// `"edit": null` 按缺失处理且不丢弃整份列表。`source.fixAll` 必须带明确的 `kind`，保存时应用的
-/// 操作必须类别相符且带编辑。
+/// 操作必须类别相符，且不能执行未授权的命令。
 #[test]
 fn code_actions_handle_null_edit_and_require_explicit_fix_all_kind() {
     let value = Value::parse(
@@ -61,13 +61,15 @@ fn code_actions_handle_null_edit_and_require_explicit_fix_all_kind() {
     .unwrap();
     let actions = code_actions(value, false).unwrap();
     assert_eq!(actions.len(), 4);
-    assert!(!actions[0].edits_within("source.fixAll", true));
+    assert!(!actions[0].can_apply_within("source.fixAll", true, |_| false));
     assert!(actions[1].edit.is_none());
     assert!(actions[1].needs_resolve());
-    assert!(actions[1].edits_within("source.fixAll", true));
-    assert!(!actions[1].edits_within("source.fixAll", false));
+    assert!(actions[1].can_apply_within("source.fixAll", true, |_| false));
+    assert!(!actions[1].can_apply_within("source.fixAll", false, |_| false));
     assert!(actions[2].edit.is_none());
     assert_eq!(actions[2].command.as_ref().unwrap().name, "demo.run");
-    // 类别不符或只有命令的操作不能作为整理导入应用。
-    assert!(!(actions.iter()).any(|a| a.edits_within("source.organizeImports", true)));
+    // 未授权命令时，不采用仅返回命令的整理导入操作。
+    assert!(
+        !(actions.iter()).any(|a| a.can_apply_within("source.organizeImports", true, |_| false))
+    );
 }

@@ -297,6 +297,10 @@ fn from_helper() -> Vec<FromHelper> {
                 col: 0,
             },
         },
+        FromHelper::Event {
+            tab: 3,
+            event: Event::OpenUrl("http://localhost:5000/".into()),
+        },
         FromHelper::Process {
             tab: 1,
             name: "cargo".into(),

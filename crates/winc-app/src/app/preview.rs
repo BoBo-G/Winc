@@ -3,6 +3,7 @@
 //!
 //! 各种预览都在后台线程完成解码、解析和绘制，界面只收结果；排版与绘制在 `view` 模块中完成。
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use winc_editor::{DocumentId, PreviewKind, PreviewMode};
@@ -67,22 +68,24 @@ impl App {
         })
     }
 
-    /// 当前标签是本机磁盘上的网页文件时返回它的路径（标签栏右端显示「在浏览器中打开」）。
-    ///
-    /// 远端主机上的文件没有本机浏览器可以打开的地址。
-    pub(crate) fn browser_page(&self) -> Option<&Path> {
+    /// 当前网页在本机浏览器中打开时使用的路径。WSL 共享指向原文件，保留网页的相对引用。
+    pub(crate) fn browser_page(&self) -> Option<Cow<'_, Path>> {
         let doc = self.editor.active()?;
         if doc.unsupported.is_some() || doc.title.is_some() {
             return None;
         }
-        let path = doc
-            .path
-            .as_deref()
-            .filter(|p| !winc_backend::is_remote(p))?;
-        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-        PAGE_EXTENSIONS
-            .contains(&extension.as_str())
-            .then_some(path)
+        let path = doc.path.as_deref()?;
+        let extension = path.extension()?.to_str()?;
+        if !PAGE_EXTENSIONS
+            .iter()
+            .any(|ext| extension.eq_ignore_ascii_case(ext))
+        {
+            return None;
+        }
+        if !winc_backend::is_remote(path) {
+            return Some(Cow::Borrowed(path));
+        }
+        crate::app::remote::mounts::wsl_share(&winc_backend::locate(path)?).map(Cow::Owned)
     }
 
     /// 用默认浏览器打开当前的网页文件。
@@ -90,9 +93,10 @@ impl App {
     /// 查询和启动浏览器在后台线程进行，没有事件循环时（测试中）在本线程进行。浏览器读的是
     /// 磁盘上的文件：启动后有未保存的修改时在状态栏提示。
     pub(in crate::app) fn open_in_browser(&mut self) {
-        let Some(path) = self.browser_page().map(Path::to_path_buf) else {
+        let Some(path) = self.browser_page() else {
             return;
         };
+        let path = path.into_owned();
         let dirty = self.editor.active().is_some_and(|d| d.is_dirty());
         let Some(proxy) = self.link.proxy.clone() else {
             let result = crate::system::open_in_browser(&path);

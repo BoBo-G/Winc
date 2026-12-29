@@ -89,7 +89,7 @@ impl FormKind {
 /// 推送或拉取对话框的方向。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Direction {
-    /// 推送、发布或同步。
+    /// 推送或发布。
     Push(PushIntent),
     /// 从选的远程分支拉取到当前分支。
     Pull,
@@ -104,8 +104,6 @@ pub(crate) struct TransferForm {
     pub branch: String,
     /// 默认的远程：上游所在的远程，发布时是选出的远程。
     pub remote: String,
-    /// 默认的远程分支：上游的分支名，没有上游时与当前分支同名。
-    pub target: String,
     /// 当前目标的预览，等待后台读取时为 `None`。
     pub commits: Option<TransferPreview>,
     /// 最近一次请求的目标（远程、分支）。
@@ -301,8 +299,8 @@ impl App {
 
     /// 打开推送对话框，列出 `preview` 中会送出的提交。
     ///
-    /// 远程和目标先填实际推到的目标（远程配置了推送的引用时，例如代码评审的 `refs/for/<分支>`），
-    /// 其次是上游，发布时是选出的远程和同名分支；键盘焦点在主按钮上，回车即推送。
+    /// 发布时默认推到同名分支。其余推送未能确定目标时（如 `push.default=nothing`）须手动
+    /// 填写分支，以免误推到上游。
     pub(in crate::app) fn open_push_dialog(&mut self, preview: PushPreview) {
         if self.overlays.form_dialog.is_some() {
             return;
@@ -321,8 +319,10 @@ impl App {
         let (remote, target) = match (&intent, destination, tracked) {
             (_, Some(destination), _) => destination,
             (PushIntent::Publish(remote), None, _) => (remote.clone(), branch.clone()),
-            (_, None, Some(tracked)) => tracked,
-            (_, None, None) => (String::new(), branch.clone()),
+            (_, None, tracked) => (
+                tracked.map_or_else(String::new, |(remote, _)| remote),
+                String::new(),
+            ),
         };
         let direction = Direction::Push(intent);
         self.show_transfer_dialog(
@@ -402,7 +402,6 @@ impl App {
             direction,
             branch,
             remote: remote.clone(),
-            target,
             rows: preview_rows(commits.as_ref()),
             commits,
             read_for,
@@ -507,6 +506,7 @@ impl App {
         if self.picker_chooses_form_base() {
             self.close_picker();
         }
+        self.cancel_clone_connection();
         let Some(dialog) = self.overlays.form_dialog.take() else {
             return;
         };
@@ -584,9 +584,6 @@ impl App {
                     };
                 DialogLayout::compute(window, false, options)
             }
-            // 勾选项借用已有的部件：推送时 `Copy` 是「推送标签」，`Track` 是「强制推送」，
-            // `NewWindow` 是「不再询问」，拉取时 `Copy` 是「变基」。推送到某个提交为止总要确认，
-            // 没有「不再询问」。
             Some(FormKind::Transfer(form)) if form.is_multi_push() => {
                 let commit_lines: Vec<usize> = form
                     .repos
@@ -596,14 +593,8 @@ impl App {
                 DialogLayout::multi_push(window, &commit_lines, form.scroll)
             }
             Some(FormKind::Transfer(form)) => {
-                let options: &[DialogPart] = match form.direction {
-                    Direction::Push(_) if !matches!(form.source, PushSource::Commit(_)) => {
-                        &[DialogPart::Copy, DialogPart::Track, DialogPart::NewWindow]
-                    }
-                    Direction::Push(_) => &[DialogPart::Copy, DialogPart::Track],
-                    Direction::Pull => &[DialogPart::Copy],
-                };
-                let mut layout = DialogLayout::push(window, form.rows, options);
+                let name = dialog.map_or("", |d| d.name.text().trim());
+                let mut layout = DialogLayout::push(window, form.rows, form.options(name));
                 if form.direction == Direction::Pull {
                     layout.place_choose(layout.branch);
                 }
@@ -730,9 +721,10 @@ impl App {
             };
         }
         let name = dialog.name.text().trim();
-        let invalid = invalid_revision(name);
-        let remote = dialog.base.clone().unwrap_or_else(|| form.remote.clone());
         let pull = form.direction == Direction::Pull;
+        let invalid =
+            invalid_revision(name) || (!pull && winc_editor::git::review_branch(name) == Some(""));
+        let remote = dialog.base.clone().unwrap_or_else(|| form.remote.clone());
         let tracking = format!("{remote}/{name}");
         let missing = pull
             && !invalid
@@ -980,9 +972,12 @@ impl App {
             }
             return;
         }
+        let kind = dialog.kind.clone();
+        if matches!(kind, FormKind::Clone(_)) && self.connect_clone_parent() {
+            return;
+        }
         // 须在发起操作前记录编号：没有窗口时（测试中）后台操作会同步完成。
         let next = self.git.branch.started + 1;
-        let kind = dialog.kind.clone();
         if let Some(dialog) = &mut self.overlays.form_dialog {
             dialog.running = Some(next);
             dialog.error = None;
@@ -1019,14 +1014,10 @@ impl App {
                 let target = dialog.name.text().trim().to_owned();
                 match form.direction {
                     Direction::Push(intent) => {
-                        let defaults = (form.remote, form.target);
-                        let (tags, never) = (dialog.copy, dialog.new_window);
-                        let to = (form.source, remote, target);
                         self.submit_push(
-                            intent,
-                            defaults,
-                            to,
-                            (tags, never),
+                            (form.source, remote, target),
+                            matches!(intent, PushIntent::Publish(_)),
+                            (dialog.copy, dialog.new_window),
                             form.commits.filter(|_| forced).and_then(|p| p.expected),
                         );
                     }
@@ -1373,6 +1364,7 @@ impl App {
                     dialog.error = None;
                 }
             }
+            DialogPart::Checkout if self.toggle_review_target() => {}
             DialogPart::Copy | DialogPart::NewWindow | DialogPart::Checkout | DialogPart::Track => {
                 if let Some(dialog) = &mut self.overlays.form_dialog {
                     let option = match part {
@@ -1417,6 +1409,10 @@ impl App {
         let Some(dialog) = &mut self.overlays.form_dialog else {
             return;
         };
+        if dialog.review_target() {
+            dialog.track = false;
+            dialog.new_window = false;
+        }
         let FormKind::Transfer(form) = &mut dialog.kind else {
             return;
         };

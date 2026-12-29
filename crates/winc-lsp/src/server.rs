@@ -16,13 +16,6 @@ pub fn language_id<'a>(language: &'a str, file: &Path) -> &'a str {
         {
             "javascriptreact"
         }
-        "json"
-            if file
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonc")) =>
-        {
-            "jsonc"
-        }
         _ => language,
     }
 }

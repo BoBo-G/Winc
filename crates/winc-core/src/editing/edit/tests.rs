@@ -693,3 +693,28 @@ fn tab_aligns_to_block_indent_at_line_start() {
     assert_eq!(out, "function run(ready) {\n\tif (ready) {\n\t\t\n\t}\n}\n");
     assert_eq!(after, Selection::point(tab_line3 + 2));
 }
+
+#[test]
+fn line_operations_keep_the_selection_at_the_next_line_start() {
+    for (input, from, to, down, expected) in [
+        ("A\r\nB\nC", 0, 3, true, (3, 5)),
+        ("A\nB\r\nC", 0, 2, true, (2, 5)),
+        ("B\nA\r\nC", 2, 5, false, (0, 2)),
+        ("B\r\nA\nC", 3, 5, false, (0, 3)),
+    ] {
+        let (_, after, _) = run(input, Selection::new(to, from), |text, sel| {
+            move_lines(text, sel, down)
+        });
+        assert_eq!(after, Selection::new(expected.1, expected.0), "{input:?}");
+    }
+    for (input, end, eol, expected) in [("A\r\nB", 3, "\n", 2), ("A\nB", 2, "\r\n", 3)] {
+        let options = EditOptions {
+            line_ending: eol,
+            ..OPTIONS
+        };
+        let (_, after, _) = run(input, Selection::new(0, end), |text, sel| {
+            Some(copy_lines(text, sel, false, &options))
+        });
+        assert_eq!(after, Selection::new(0, expected));
+    }
+}

@@ -73,6 +73,10 @@ impl Filter {
     ///
     /// `name` 不是 `origin` 中的名字（见 [`Language::is_name`]）时返回 `None`。
     pub fn new(name: &str, origin: &'static Language) -> Option<Filter> {
+        Self::build(name, origin, false)
+    }
+
+    fn build(name: &str, origin: &'static Language, rpc_message: bool) -> Option<Filter> {
         if !origin.is_name(name) {
             return None;
         }
@@ -81,9 +85,31 @@ impl Filter {
             name: name.chars().collect(),
             origin,
             ignore_case,
-            finder: Finder::new(name, false, ignore_case)?,
+            finder: if rpc_message {
+                Finder::proto_message(name)?
+            } else {
+                Finder::new(name, false, ignore_case)?
+            },
             types: None,
         })
+    }
+
+    /// 为光标处的引用同时准备当前文件与项目的定义查找，二者使用同一上下文限制。
+    pub fn for_definition(
+        name: &str,
+        origin: &'static Language,
+        text: Option<&Rope>,
+        caret: usize,
+    ) -> Option<(Finder, Filter)> {
+        let rpc_message = origin.id == "protobuf"
+            && text.is_some_and(|t| super::definition::rpc_message_at(t, caret));
+        let filter = Self::build(name, origin, rpc_message)?;
+        let local = if rpc_message {
+            filter.finder.clone()
+        } else {
+            Finder::new(name, true, filter.ignore_case)?
+        };
+        Some((local, filter))
     }
 
     /// 设置识别项目中各文件语言时使用的窗口文件类型。
@@ -273,11 +299,10 @@ impl Filter {
     }
 
     fn detect(&self, path: &Path, first: &str) -> &'static Language {
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
         self.types
             .as_ref()
             .unwrap_or(FileAssociations::empty())
-            .detect(&name, first)
+            .detect(&winc_backend::native_lossy(path), first)
     }
 }
 

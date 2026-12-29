@@ -1,13 +1,13 @@
-//! 推送和拉取表单的目标分支候选。查询只读取已加载的远程分支。
+//! 推送和拉取表单的目标分支、评审选项与分支候选。候选只读取已加载的远程分支。
 
 use std::sync::{Arc, OnceLock};
 
 use cpui_render::Rect;
-use winc_editor::git::Branch;
+use winc_editor::git::{Branch, REVIEW_PREFIX, review_branch};
 use winc_layout::DialogPart;
 use winit::keyboard::{Key, NamedKey};
 
-use super::{FormDialog, FormKind, split_upstream};
+use super::{Direction, FormDialog, FormKind, PushSource, TransferForm, split_upstream};
 use crate::app::input::palette::{matched, needle, rate};
 use crate::app::{App, PICKER_ROW, POPUP_PAD, UserEvent};
 
@@ -62,7 +62,43 @@ impl Suggestions {
     }
 }
 
+impl TransferForm {
+    /// 单仓库推送中，`Checkout` 切换 Gerrit 评审，`Copy` 推送标签，`Track` 强制推送，
+    /// `NewWindow` 跳过后续确认。评审不提供强制推送，评审和指定提交的推送每次都要确认。
+    pub(super) fn options(&self, name: &str) -> &'static [DialogPart] {
+        use DialogPart::{Checkout, Copy, NewWindow, Track};
+        if self.direction == Direction::Pull {
+            return &[Copy];
+        }
+        if review_branch(name).is_some() {
+            return &[Checkout, Copy];
+        }
+        match (
+            name.starts_with("refs/"),
+            matches!(self.source, PushSource::Commit(_)),
+        ) {
+            (false, false) => &[Checkout, Copy, Track, NewWindow],
+            (false, true) => &[Checkout, Copy, Track],
+            (true, false) => &[Copy, Track, NewWindow],
+            (true, true) => &[Copy, Track],
+        }
+    }
+}
+
 impl FormDialog {
+    /// 单仓库推送的目标与输入框一致，切换评审时不另存一份状态。
+    fn push_target(&self) -> Option<&str> {
+        let FormKind::Transfer(form) = &self.kind else {
+            return None;
+        };
+        (!form.is_multi_push() && matches!(form.direction, Direction::Push(_)))
+            .then(|| self.name.text().trim())
+    }
+
+    pub(crate) fn review_target(&self) -> bool {
+        self.push_target().and_then(review_branch).is_some()
+    }
+
     pub(in crate::app::git) fn fill_transfer_branch(&mut self, name: &str) {
         if let FormKind::Transfer(form) = &mut self.kind {
             form.edited = false;
@@ -75,6 +111,21 @@ impl FormDialog {
 }
 
 impl App {
+    /// 直接改写可见目标，预览、键入和实际推送共用同一个值。
+    pub(super) fn toggle_review_target(&mut self) -> bool {
+        let Some(dialog) = &mut self.overlays.form_dialog else {
+            return false;
+        };
+        let Some(name) = dialog.push_target() else {
+            return false;
+        };
+        let target =
+            review_branch(name).map_or_else(|| format!("{REVIEW_PREFIX}{name}"), str::to_owned);
+        dialog.fill_transfer_branch(&target);
+        self.refresh_transfer_list();
+        true
+    }
+
     /// 设置表单起点或传输目标。新建分支和工作树时，`None` 表示当前提交。
     pub(in crate::app) fn choose_form_base(&mut self, base: Option<String>) {
         if let Some(dialog) = &mut self.overlays.form_dialog
@@ -121,6 +172,10 @@ impl App {
         form.edited = true;
         form.suggestions = None;
         let text = dialog.name.text().to_owned();
+        // 候选项是普通分支，不能用它覆盖用户输入的完整引用。
+        if text.starts_with("refs/") && matches!(form.direction, Direction::Push(_)) {
+            return;
+        }
         let query = Arc::new(needle(&text));
         if query.is_empty() {
             return;

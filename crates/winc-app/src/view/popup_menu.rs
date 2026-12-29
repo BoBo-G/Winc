@@ -527,7 +527,9 @@ fn draw_level(
             room -= KEY_GAP / 2.0;
         }
         let sample = match row {
-            PopupRow::Item { font: true, .. } if hovered => fonts.get(title),
+            PopupRow::Item {
+                font: Some(family), ..
+            } if hovered => fonts.get(family, title),
             _ => None,
         };
         if let Some(sample) = sample {
@@ -600,7 +602,7 @@ mod tests {
             checkable: false,
             danger: false,
             tag: 1,
-            font: false,
+            font: None,
         }
     }
 

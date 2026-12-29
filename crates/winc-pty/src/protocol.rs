@@ -19,7 +19,7 @@ pub const MAGIC: [u8; 8] = *b"winc-pty";
 /// 协议版本号。
 ///
 /// 消息的格式每变化一次加一。
-pub const VERSION: u32 = 15;
+pub const VERSION: u32 = 16;
 /// 一条消息的长度上限（字节，64 MiB）。
 ///
 /// 超过上限的消息视为对方出错并断开连接，避免一个错误的长度使对端分配数 GB 内存。
@@ -409,6 +409,8 @@ pub enum Event {
         /// 列号，从 1 起；未指定时为 0。
         col: u64,
     },
+    /// 远端终端请求在本机浏览器中打开网址（OSC 777）。
+    OpenUrl(String),
     /// Kitty 图形协议事件（传图、放置、删除）。
     Graphics(GraphicsEvent),
 }
@@ -571,6 +573,32 @@ pub fn is_remote_open_path(path: &[u8]) -> bool {
         && !path.split(|&b| b == b'/').any(|part| part == b"..")
         && !path.iter().any(u8::is_ascii_control)
         && !std::str::from_utf8(path).is_ok_and(|s| s.chars().any(char::is_control))
+}
+
+/// 是否为远端 `$BROWSER` 请求接受的网址：非空、不超过 2048 字节、不含控制字符、空白、`"` 或
+/// `\`，且协议为 `http`、`https` 或 `mailto`（不区分大小写）。
+pub fn is_remote_open_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.len() > 2048
+        || url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\\'))
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return false;
+    };
+    if scheme.eq_ignore_ascii_case("mailto") {
+        return !rest.is_empty();
+    }
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    rest.strip_prefix("//").is_some_and(|after| {
+        let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        !after[..end].is_empty()
+    })
 }
 
 /// 一个命令块：提示符、用户输入的命令和命令输出。

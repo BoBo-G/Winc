@@ -1,6 +1,8 @@
 //! `text_input` 的测试：在模拟内容视图的类上替换方法，核对输入法在按键以外提交后复位输入状态、
 //! 按键中提交后只有带 `⌘` 或 `⌃` 的按键复位，以及发出的 `AppKit` 消息与声明一致。
 
+use std::cell::Cell;
+
 use objc2::encode::Encode;
 use objc2::rc::autoreleasepool;
 use objc2::runtime::ClassBuilder;

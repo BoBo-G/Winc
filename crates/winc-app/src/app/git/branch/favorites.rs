@@ -47,9 +47,8 @@ impl App {
             }
         });
         self.git.refs_version += 1;
-        if self.picker_lists_branches() {
-            self.branch_picker_refresh();
-        }
+        // 收藏只改变行的顺序，保留当前查询下的折叠状态和选中项。
+        self.branch_picker_refreshed(&self.git.branches.clone());
         self.request_redraw();
     }
 

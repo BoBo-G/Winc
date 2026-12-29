@@ -255,7 +255,8 @@ impl App {
         if let Some(message) = &self.status.message {
             return Some(Cow::Borrowed(message));
         }
-        let busy = (self.format_in_progress())
+        let busy = (self.reference_in_progress())
+            .or_else(|| self.format_in_progress())
             .or_else(|| self.http_busy().then(|| t!("editor-http-sending")));
         busy.map(Cow::Borrowed)
     }
@@ -516,7 +517,9 @@ impl App {
             NoticeAction::WriteCommitGraph(root) => self.build_git_commit_graph(root),
             NoticeAction::CancelCommitGraph => self.cancel_git_commit_graph(),
             NoticeAction::Reconnect(folder) => {
-                self.reopen_remote(&folder);
+                if self.editor.root() == Some(folder.as_path()) {
+                    self.retry_remote(false);
+                }
             }
             NoticeAction::ConnectionError(error) => self.show_connection_error(error),
             NoticeAction::ImportRemoteServer(system) => {

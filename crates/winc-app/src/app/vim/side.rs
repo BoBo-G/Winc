@@ -31,6 +31,11 @@ pub(super) struct Side {
 }
 
 impl Side {
+    /// 同一标签同一侧且文本没有换过时，沿用原来的副本和标记。
+    fn matches(&self, tab: DocumentId, side: usize, text: &Rope) -> bool {
+        self.tab == tab && self.side == side && self.text.is_instance(text)
+    }
+
     /// 记下按下的键 `key` 及其是否经过映射，之前没有记下的键时同时记下此刻的选区。
     pub(super) fn record(&mut self, key: Key, remap: bool) {
         if self.keys.is_empty() {
@@ -50,13 +55,12 @@ impl std::fmt::Debug for Side {
 }
 
 impl App {
-    /// 返回当前标签的差异中只读光标所在的位置：（标签的序号，所在侧）；光标在可编辑的一侧或
-    /// 没有光标时返回 `None`。
-    pub(super) fn vim_side(&self) -> Option<(usize, usize)> {
-        let index = self.editor.active?;
-        let view = self.editor.documents[index].diff.as_deref()?;
+    /// 只读光标所在的标签、侧和文本。切换标签期间活动文档可能已不存在。
+    pub(super) fn vim_side(&self) -> Option<(DocumentId, usize, &Rope)> {
+        let tab = self.editor.active()?;
+        let view = tab.diff.as_deref()?;
         let (side, _) = view.read_caret().filter(|_| view.editing.is_none())?;
-        Some((index, side))
+        Some((tab.id, side, &view.side(side).text))
     }
 
     /// 光标在差异中只读的一侧时由 Vim 层执行应用的复制，可视模式随之结束；返回是否已执行。
@@ -72,15 +76,13 @@ impl App {
         })
     }
 
-    /// 副本 `held` 是否仍对应只读光标所在的一侧：同一个标签、同一侧，且该侧的文本没有换过。
-    pub(super) fn vim_side_holds(&self, held: &Side) -> bool {
-        self.vim_side().is_some_and(|(index, side)| {
-            let tab = &self.editor.documents[index];
-            let text = tab.diff.as_deref().map(|view| &view.side(side).text);
-            tab.id == held.tab
-                && side == held.side
-                && text.is_some_and(|t| held.text.is_instance(t))
-        })
+    /// Vim 的副本是否仍与当前视图一致。
+    pub(super) fn vim_side_holds(&self, held: Option<&Side>) -> bool {
+        match (held, self.vim_side()) {
+            (None, None) => true,
+            (Some(held), Some((tab, side, text))) => held.matches(tab, side, text),
+            _ => false,
+        }
     }
 
     /// 换成只读光标所在一侧的副本；光标不在只读的一侧时不留副本。
@@ -90,25 +92,21 @@ impl App {
     pub(super) fn vim_side_switch(&self, state: &mut VimState) {
         let left = state.side.take();
         let mut spare = state.parked.take();
-        if let Some((index, side)) = self.vim_side() {
-            let tab = &self.editor.documents[index];
-            let text = tab.diff.as_deref().map(|view| &view.side(side).text);
-            let fits = |held: &Side| {
-                held.tab == tab.id
-                    && held.side == side
-                    && text.is_some_and(|t| held.text.is_instance(t))
-            };
-            state.side = match text {
-                _ if spare.as_deref().is_some_and(fits) => spare.take(),
-                Some(text) => Some(Box::new(Side {
-                    tab: tab.id,
+        if let Some((tab, side, text)) = self.vim_side() {
+            state.side = if spare
+                .as_deref()
+                .is_some_and(|held| held.matches(tab, side, text))
+            {
+                spare.take()
+            } else {
+                Some(Box::new(Side {
+                    tab,
                     side,
                     text: text.clone(),
-                    doc: Document::snapshot(tab.id, text.clone()),
+                    doc: Document::snapshot(tab, text.clone()),
                     keys: Vec::new(),
                     start: Selection::default(),
-                })),
-                None => None,
+                }))
             };
         }
         let parked = left.or(spare);
@@ -120,8 +118,10 @@ impl App {
         let Some(held) = &mut state.side else {
             return;
         };
-        let index = self.editor.index_of(held.tab);
-        let view = index.and_then(|index| self.editor.documents[index].diff.as_deref());
+        let view = self
+            .editor
+            .document(held.tab)
+            .and_then(|doc| doc.diff.as_deref());
         let Some(read) = view.and_then(|view| view.read_selection) else {
             return;
         };
@@ -202,8 +202,10 @@ impl App {
 
     /// Vim 层处理之后把副本的选区写回差异视图，并返回 Vim 层滚动的行数。
     pub(super) fn vim_side_push(&mut self, held: &Side, top: f64) -> f64 {
-        let index = self.editor.index_of(held.tab);
-        let view = index.and_then(|index| self.editor.documents[index].diff.as_deref_mut());
+        let view = self
+            .editor
+            .document_mut(held.tab)
+            .and_then(|doc| doc.diff.as_deref_mut());
         if let Some(view) = view.filter(|view| view.editing.is_none()) {
             let selection = held.doc.selection;
             view.read_selection = Some(ReadSelection {

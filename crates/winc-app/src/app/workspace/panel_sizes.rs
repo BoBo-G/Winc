@@ -17,6 +17,7 @@ impl App {
             }
         };
         restore(&mut self.panels.outline.height, sizes.outline);
+        self.panels.open_editors.height = (sizes.open_editors > 0.0).then_some(sizes.open_editors);
         restore(&mut self.terminal.height, sizes.terminal_height);
         restore(&mut self.terminal.width, sizes.terminal_width);
         // 双击边缘会恢复默认宽度，0 同样沿用。
@@ -64,6 +65,10 @@ impl App {
             Drag::OutlineDivider { .. } => {
                 let height = self.panels.outline.height.round();
                 self.update_state(move |state| state.panel_sizes.outline = height);
+            }
+            Drag::OpenEditorsDivider { .. } => {
+                let height = self.panels.open_editors.height.unwrap_or(0.0).round();
+                self.update_state(move |state| state.panel_sizes.open_editors = height);
             }
             Drag::TerminalDivider { dock, .. } if self.dock_right(dock) => {
                 let width = self.terminal.width.round();

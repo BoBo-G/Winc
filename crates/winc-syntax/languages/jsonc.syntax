@@ -1,0 +1,10 @@
+language jsonc
+name JSONC
+extensions jsonc code-workspace winc-project
+files tsconfig.json jsconfig.json .eslintrc.json
+comment line //
+comment block /* */
+indent-after "{["
+indent-unit "  "
+
+limn json

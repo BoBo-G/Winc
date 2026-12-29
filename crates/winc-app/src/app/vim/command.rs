@@ -261,6 +261,7 @@ impl App {
         let case_sensitive = self.config.vim_ignore_case != Some(true);
         let search = &mut self.bars.search;
         (search.regex, search.whole_word, search.case_sensitive) = (false, false, case_sensitive);
+        self.bars.find.vim_highlighted = true;
         self.bars.find.vim = Some(VimFind {
             forward,
             case_sensitive,

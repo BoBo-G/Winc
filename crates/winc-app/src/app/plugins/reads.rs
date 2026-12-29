@@ -162,6 +162,7 @@ fn referenced(plugin: &Plugin) -> impl Iterator<Item = &Path> {
             .chain(plugin.snippets.iter().map(|file| &file.path))
             .chain(icons.clone())
             .chain(plugin.file_icons.iter().map(|entry| &entry.icon))
+            .chain(plugin.directory_icons.iter().map(|entry| &entry.icon))
             .chain(plugin.localizations.iter().map(|pack| &pack.path))
             .map(PathBuf::as_path)
     })

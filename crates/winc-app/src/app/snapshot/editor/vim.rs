@@ -201,3 +201,19 @@ fn visual_line_keeps_fold_at_eof_closed() {
     assert!(app.editor.active().unwrap().folded().is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn vim_sync_tolerates_a_missing_active_tab_and_recovers_on_navigation() {
+    let (mut app, dir) = vim_app("vim-missing-active", "one\ntwo\n");
+    app.editor.active = Some(app.editor.documents.len());
+    app.vim_sync();
+    assert_eq!(app.vim_mode(), None);
+    app.open_path(&dir.join("a.txt"));
+    app.vim_sync();
+    assert_eq!(app.vim_mode(), Some(Mode::Normal));
+    assert_eq!(
+        app.editor.active().unwrap().path.as_ref(),
+        Some(&dir.join("a.txt"))
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

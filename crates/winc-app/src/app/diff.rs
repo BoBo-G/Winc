@@ -15,7 +15,8 @@ mod fold;
 mod geometry;
 use geometry::diff_entry_in;
 pub(crate) use geometry::{
-    DiffHScroll, DiffLayout, diff_body_height, diff_parts, diff_top, replaces_hunks,
+    DiffHScroll, DiffLayout, diff_body_height, diff_max_scroll, diff_parts, diff_top,
+    replaces_hunks,
 };
 mod image;
 mod navigate;
@@ -461,14 +462,7 @@ impl App {
                 }
                 _ => self.settings_toggle(winc_layout::Setting::DiffCollapse),
             },
-            DiffTarget::Fold(gap) => {
-                self.finish_diff_fold(true);
-                if let Some(view) = self.editor.active_mut().and_then(|d| d.diff.as_deref_mut()) {
-                    view.expand(gap);
-                }
-                self.clamp_scroll();
-                self.start_diff_fold(gap, true);
-            }
+            DiffTarget::Fold(gap) => self.expand_diff_gap(gap),
             DiffTarget::Refold(gap) => {
                 self.finish_diff_fold(true);
                 // 有过渡时折叠在过渡结束后写入；没有时立即折叠。
@@ -1171,6 +1165,8 @@ pub(crate) const DIFF_HSCROLL: [(ScrollArea, Scrollbar); 2] = [
 /// 差异视图的界面状态：切换、定位时的过渡，以及后台的重新比较。
 #[derive(Default)]
 pub struct DiffState {
+    /// 在源文档中处理导航时，暂存发起操作的差异标签。
+    pub(in crate::app) navigation_tab: Option<DocumentId>,
     /// 所有并排差异共用的左侧文字区比例，仅在当前会话中保存。为 `None` 时平分。
     pub(crate) split_share: Option<f32>,
     /// 差异中用「»」替换一段改动后正在淡出的颜色。

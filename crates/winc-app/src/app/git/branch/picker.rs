@@ -3,7 +3,7 @@
 //! 搜索框下面是一排拉取、推送、获取（按住 ⌥ 时拉取换成拉取并变基），其下依次是最近使用、本地分支和
 //! 可以展开的远程分支，分支名按 `/` 分层，只展开当前分支所在的目录。同一个分支只列一次：本地分支一
 //! 屏放得下时不单列最近使用；已有本地分支的远程分支只在搜索时列出。输入框既能搜索也能新建：搜索时目
-//! 录全部展开，没有同名分支时最后一行是「新建分支」。回车切换到选中的分支，有未提交的更改时用提示框
+//! 录默认展开，没有同名分支时最后一行是「新建分支」。回车切换到选中的分支，有未提交的更改时用提示框
 //! 询问带过去还是储藏；右键或行尾的「⋯」打开分支的操作菜单。
 //! 表单的起点选择器沿用分支树和搜索，只将选中的引用填入表单。
 //! 拉取表单只列出所选远程的分支，保留分支名中的目录。
@@ -11,7 +11,9 @@
 mod merge;
 mod rows;
 
-pub use rows::branch_rows;
+pub(crate) use rows::favorites_key;
+pub(in crate::app::git) use rows::toggle_folder;
+pub use rows::{BranchList, branch_rows, locals_key};
 use rows::{branch_rows_for_base, tracked_changes};
 
 use std::collections::HashSet;
@@ -77,6 +79,8 @@ pub enum PickerPart {
     NewWorktree,
     /// 最近目录列表第几行行尾的「✕」：从最近列表中移除该目录。
     ForgetFolder(usize),
+    /// 移除书签列表中指定的条目（筛选前的下标），没有下标时询问是否清空列表。
+    RemoveBookmarks(Option<usize>),
     /// 连接远端主机的面板中第几行行尾的「✕」：从最近的记录中移除这个目录或主机。
     ForgetRemote(usize),
     /// 命令面板某一行右侧的配置快捷键按钮（`hits` 中的下标）。
@@ -255,37 +259,6 @@ pub fn without_recent(rows: Vec<BranchRow>) -> Vec<BranchRow> {
         !recent
     });
     kept.collect()
-}
-
-/// 「收藏」一组在 [`BranchList::toggled`] 中的记法：默认展开，收起后记入。
-pub(crate) fn favorites_key() -> (bool, String) {
-    (true, "\0favorites".to_owned())
-}
-
-/// 「最近」（`recent` 为真）或「本地」一组在 [`BranchList::toggled`] 中的记法：记作本地的一项，
-/// 路径以分支名中不会出现的空字符开头，不与目录的路径相同。
-pub fn locals_key(recent: bool) -> (bool, String) {
-    let name = if recent { "\0recent" } else { "\0local" };
-    (false, name.to_owned())
-}
-
-/// 排列分支选择器时用到的内容。
-pub struct BranchList<'a> {
-    /// 全部分支。
-    pub branches: &'a [Branch],
-    /// 最近切换到过的分支名，最近的在前。
-    pub recent: &'a [String],
-    /// 当前仓库收藏的分支 `(是否远程, 分支名)`，在对应分组内置顶显示。
-    pub favorites: &'a [(bool, String)],
-    /// [`needle`] 处理过的查询。
-    pub query: &'a [char],
-    /// 原样的查询文字，新建分支时用作名字。
-    pub text: &'a str,
-    /// 改变过默认展开状态的目录：（是否远程，目录路径）；远程分支一组的路径是空的。标签一组
-    /// 记作本地、路径为空的一项：本地分支的目录路径不会为空。
-    pub toggled: &'a HashSet<(bool, String)>,
-    /// 各个标签的名字，最近创建的在前。
-    pub tags: &'a [String],
 }
 
 /// 目录、组展开或收起之前的状态。
@@ -586,6 +559,7 @@ impl App {
                 self.open_worktree_dialog();
             }
             PickerPart::ForgetFolder(row) => self.forget_picker_folder(row),
+            PickerPart::RemoveBookmarks(item) => self.remove_picker_bookmarks(item),
             PickerPart::ForgetRemote(row) => self.forget_remote_row(row),
             PickerPart::ConfigureShortcut(hit) => self.open_palette_shortcut(hit),
         }
@@ -808,8 +782,9 @@ impl App {
     /// 单列最近使用时选中当前分支，选中的行记为自动选中（`Picker::default`）。其他情况选中第一个
     /// 分支，没有分支时选中第一个能选中的行。为分支比较选另一方时不自动选中当前分支。
     pub(in crate::app) fn branch_picker_refresh(&mut self) {
+        self.overlays.picker.filtered_branch_folders.clear();
         let rows = self.current_branch_rows();
-        let plain = needle(self.overlays.picker.input.text()).is_empty();
+        let plain = self.overlays.picker.input.text().trim().is_empty();
         let is_current = |row: &BranchRow| {
             matches!(row, BranchRow::Branch { index, .. }
                 if self.git.branches.get(*index).is_some_and(|b| b.current))
@@ -909,7 +884,7 @@ impl App {
             .position(same)
             .or_else(|| {
                 (self.picker_chooses_form_base()
-                    && needle(self.overlays.picker.input.text()).is_empty())
+                    && self.overlays.picker.input.text().trim().is_empty())
                 .then(|| self.applied_form_base_row(&rows))
                 .flatten()
             })
@@ -967,7 +942,9 @@ impl App {
             favorites: self.favorite_branches_for_current(),
             query: &query,
             text: self.overlays.picker.input.text(),
-            toggled: if form {
+            toggled: if !query.is_empty() {
+                &self.overlays.picker.filtered_branch_folders
+            } else if form {
                 &self.overlays.picker.form_branch_folders
             } else {
                 &self.git.branch_folders
@@ -1190,15 +1167,16 @@ impl App {
         let before = self.picker_fold_before();
         let key = (remote, path);
         let form_base = self.picker_chooses_form_base();
-        let folders = if form_base {
+        let filtered = !self.overlays.picker.input.text().trim().is_empty();
+        let folders = if filtered {
+            &mut self.overlays.picker.filtered_branch_folders
+        } else if form_base {
             &mut self.overlays.picker.form_branch_folders
         } else {
             &mut self.git.branch_folders
         };
-        if !folders.remove(&key) {
-            folders.insert(key);
-        }
-        if !form_base {
+        toggle_folder(folders, key);
+        if !form_base && !filtered {
             self.git.refs_version += 1;
         }
         let branches = self.git.branches.clone();

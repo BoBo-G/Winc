@@ -538,7 +538,7 @@ fn deleting_a_file_waits_for_queued_page_edits() {
         );
         let message = if changed { dirty.as_str() } else { "{}" };
         let _writer = queued(&mut app, "{}", message);
-        app.delete_entries(std::slice::from_ref(&file), true);
+        app.delete_entries(vec![file.clone()], true);
         assert!(!file.exists());
         for _ in 0..3 {
             app.code_wake(ID);

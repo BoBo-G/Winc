@@ -524,7 +524,7 @@ impl Git {
         prepare: impl FnOnce(&mut Command),
         progress: impl Fn(u8) + Send + Sync + 'static,
     ) -> Result<String, String> {
-        let target = parent.join(dir);
+        let target = winc_backend::join(parent, dir);
         let before =
             winc_backend::fs::read_dir(&target).map(|mut entries| entries.next().is_none());
         let absent = !winc_backend::fs::exists(&target);
@@ -652,6 +652,15 @@ impl Git {
         origin
             .cloned()
             .ok_or_else(|| winc_i18n::t!("git-no-remote").to_owned())
+    }
+
+    /// 列出仓库 `root` 配置的所有远程名称与地址。
+    ///
+    /// # Errors
+    ///
+    /// `git` 执行失败或被取消时返回说明。
+    pub fn remote_urls(&self, root: &Path, cancel: &Cancel) -> Result<Vec<Remote>, String> {
+        self.remote_list(root, cancel).map(|(_, remotes)| remotes)
     }
 }
 

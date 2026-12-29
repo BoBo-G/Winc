@@ -3,7 +3,7 @@
 use super::*;
 
 /// 服务器支持的交互功能。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InteractiveOptions {
     /// 是否支持整份文档格式化。
     pub formatting: bool,
@@ -25,6 +25,8 @@ pub struct InteractiveOptions {
     pub fix_all: bool,
     /// 是否声明了整理导入（`codeActionKinds` 含 `source.organizeImports` 或其子类别）。
     pub organize_imports: bool,
+    /// 服务器在 `codeActionProvider.codeActionKinds` 中显式声明的类别；未声明该字段时为 `None`。
+    pub code_action_kinds: Option<Vec<String>>,
     /// 是否可以延迟获取代码操作内容。
     pub resolve_action: bool,
     /// 是否允许执行服务器命令。
@@ -52,14 +54,37 @@ pub struct InteractiveOptions {
 impl InteractiveOptions {
     /// 是否可以只查询类别 `kind` 的代码操作。
     ///
-    /// 全文修复和整理导入须由服务器声明，其他类别只需支持代码操作。
+    /// 全文修复和整理导入在未列出 `codeActionKinds` 时仍需显式声明；服务器显式列出
+    /// `codeActionKinds` 时按前缀层级匹配。
     pub fn offers_action(&self, kind: &str) -> bool {
+        if self.code_action_kinds.is_some() {
+            return self.offers_configured_action(kind);
+        }
+        if !self.code_actions {
+            return false;
+        }
         if code_action_kind_within(kind, "source.fixAll") {
             self.fix_all
         } else if code_action_kind_within(kind, "source.organizeImports") {
             self.organize_imports
         } else {
-            self.code_actions
+            true
+        }
+    }
+
+    /// 对于用户在 `codeActionsOnSave` 中显式配置的类别 `kind`，服务器是否可能支持该类别。
+    ///
+    /// 服务器显式列出了 `codeActionKinds` 时按层级校验；只声明 `codeActionProvider: true`
+    /// （未列出具体类别）时允许尝试请求。
+    pub fn offers_configured_action(&self, kind: &str) -> bool {
+        if !self.code_actions {
+            return false;
+        }
+        match &self.code_action_kinds {
+            Some(kinds) => kinds.iter().any(|declared| {
+                code_action_kind_within(kind, declared) || code_action_kind_within(declared, kind)
+            }),
+            None => true,
         }
     }
 }
@@ -337,14 +362,24 @@ impl CodeAction {
         self.edit.is_none() && self.command.is_none() && self.original.is_some()
     }
 
-    /// 是否为类别 `kind`（如 `source.fixAll`）或其子类别中可用、带编辑（或可延迟获取编辑）的操作。
-    pub fn edits_within(&self, kind: &str, can_resolve: bool) -> bool {
+    /// 是否为指定类别或其子类别中可用的操作。只有命令时须由调用方明确授权。
+    pub fn can_apply_within(
+        &self,
+        kind: &str,
+        can_resolve: bool,
+        allow_command: impl FnOnce(&str) -> bool,
+    ) -> bool {
         self.disabled.is_none()
             && self
                 .kind
                 .as_deref()
                 .is_some_and(|k| code_action_kind_within(k, kind))
-            && (self.edit.is_some() || (can_resolve && self.needs_resolve()))
+            && (self.edit.is_some()
+                || can_resolve && self.needs_resolve()
+                || self
+                    .command
+                    .as_ref()
+                    .is_some_and(|cmd| allow_command(&cmd.name)))
     }
 }
 
@@ -402,10 +437,11 @@ pub(super) fn options(caps: Value<'_>, provider: impl Fn(&str) -> bool) -> Inter
             .and_then(|field| list(field, Value::text))
             .unwrap_or_default()
     };
-    let action_kinds = caps
+    let declared_action_kinds = caps
         .field("codeActionProvider")
-        .map(|v| strings(v, "codeActionKinds"))
-        .unwrap_or_default();
+        .and_then(|v| v.field("codeActionKinds"))
+        .and_then(|field| list(field, Value::text));
+    let action_kinds = declared_action_kinds.as_deref().unwrap_or(&[]);
     let declares =
         |base| (action_kinds.iter()).any(|kind: &String| code_action_kind_within(kind, base));
     InteractiveOptions {
@@ -421,6 +457,7 @@ pub(super) fn options(caps: Value<'_>, provider: impl Fn(&str) -> bool) -> Inter
         code_actions: provider("codeActionProvider"),
         fix_all: declares("source.fixAll"),
         organize_imports: declares("source.organizeImports"),
+        code_action_kinds: declared_action_kinds,
         resolve_action: caps
             .field("codeActionProvider")
             .is_some_and(|v| flag(v, "resolveProvider")),
@@ -802,7 +839,7 @@ pub enum InteractiveRequest {
         /// 适用于查询范围的诊断。
         diagnostics: Vec<Diagnostic>,
         /// 限定返回的操作类别（如 `"source.fixAll"`）；`None` 表示不限定。
-        only: Option<&'static str>,
+        only: Option<String>,
         /// 是否由编辑器自动触发（对应协议 `triggerKind`：假为 1 显式调用，真为 2 自动触发）。
         automatic: bool,
     },
@@ -990,7 +1027,7 @@ impl InteractiveRequest {
             Self::Rename { .. } => caps.rename,
             Self::Actions {
                 only: Some(kind), ..
-            } => caps.offers_action(kind),
+            } => caps.offers_configured_action(kind),
             Self::Actions { .. } => caps.code_actions,
             Self::ResolveAction(action) => caps.resolve_action && action.original.is_some(),
             Self::Execute(_) => caps.execute_command,

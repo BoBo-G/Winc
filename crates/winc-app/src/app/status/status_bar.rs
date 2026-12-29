@@ -426,7 +426,7 @@ impl App {
         self.editor.redetect_active_language();
     }
 
-    /// 扩展名设置改变时按本窗口的规则重新识别，保留手动选择的语言。
+    /// 文件类型关联改变时按本窗口的规则重新识别，保留手动选择的语言。
     pub(in crate::app) fn extension_languages_changed(&mut self) {
         install_extension_languages(&self.config);
         if !self.editor.refresh_languages() {
@@ -448,10 +448,8 @@ impl App {
     }
 }
 
-/// 把配置 `config` 中扩展名所用的语言交给语法高亮，此后按文件名识别语言时都按它识别。
+/// 将用户的文件类型关联用于语言识别。
 pub(crate) fn install_extension_languages(config: &winc_config::Config) {
     let pairs = config.extension_languages.iter();
-    winc_syntax::set_extension_languages(
-        pairs.map(|(extension, id)| (extension.as_str(), id.as_str())),
-    );
+    winc_syntax::set_extension_languages(pairs.map(|(key, id)| (key.as_str(), id.as_str())));
 }

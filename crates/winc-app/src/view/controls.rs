@@ -4,9 +4,20 @@
 
 use super::*;
 
+const POPUP_LEFT: f32 = 10.0;
+const POPUP_ARROW: f32 = 16.0;
+const POPUP_PADDING: f32 = POPUP_LEFT + POPUP_ARROW + SETTINGS_GLYPH_PAD;
+
+/// 菜单控件容纳宽度为 `text_width` 的文字所需的总宽度，不超过 `available`。
+///
+/// 文字宽度向上取整，避免绘制时扣除边距和箭头后比实测宽度略窄而触发省略。
+pub(in crate::view) fn popup_width(text_width: f32, available: f32) -> f32 {
+    (text_width.max(0.0).ceil() + POPUP_PADDING).min(available.max(0.0))
+}
+
 /// 菜单控件扣除边距和箭头后可显示文字的宽度。
 pub(in crate::view) fn popup_text_width(width: f32) -> f32 {
-    (width - 10.0 - SETTINGS_GLYPH_PAD - 16.0).max(0.0)
+    (width - POPUP_PADDING).max(0.0)
 }
 
 /// 绘制点击后弹出菜单的值：平时是一段右对齐的淡色文本（未选择时 `dim` 为真，颜色更淡），
@@ -41,9 +52,9 @@ pub(in crate::view) fn popup_text(
         frame.rect_clipped(rect, RADIUS_ROW, p.hover, clip);
     }
     let area = Rect::new(
-        rect.x + 10.0,
+        rect.x + POPUP_LEFT,
         rect.y,
-        (rect.w - 10.0 - SETTINGS_GLYPH_PAD).max(0.0),
+        (rect.w - POPUP_LEFT - SETTINGS_GLYPH_PAD).max(0.0),
         rect.h,
     );
     let room = Rect::new(area.x, area.y, popup_text_width(rect.w), area.h);

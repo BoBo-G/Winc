@@ -179,8 +179,10 @@ pub(crate) struct TermTab {
     pub typed: bool,
     /// 保存最近输出的文件名（见 `App::terminal_outputs_dir`）；不保存时为 `None`。
     pub output: Option<String>,
-    /// 启动此终端时连接的 SSH 主机；本机、WSL 和任务终端为 `None`。
+    /// 启动目录所在的远端目标，包括 SSH、容器和经服务器连接的 WSL 发行版。
     pub(crate) remote_target: Option<winc_backend::Target>,
+    /// 本机通过 `wsl.exe` 启动的发行版，未使用编辑器的远端连接。
+    pub(super) local_wsl: Option<String>,
     /// 标签上是否显示主机：终端的主机不是打开的目录所在的主机。
     host_shown: bool,
     /// 要显示主机时、没有用户起的名字的标签上的名字，含主机。其余情况为空。
@@ -351,6 +353,7 @@ impl TermTab {
             typed: false,
             output: None,
             remote_target: None,
+            local_wsl: None,
             host_shown: false,
             remote_label: String::new(),
             run: None,
@@ -618,7 +621,7 @@ impl TermTab {
             return Some(if text.is_empty() { &self.process } else { text });
         }
         if self.remote_target.is_some() {
-            // 远端 SSH 会话的本机前台进程总是 `ssh`，停在远端提示符时不视为有程序运行；
+            // 本机前台进程可能只是 `ssh` 或 `wsl.exe`，停在远端提示符时不视为有程序运行；
             // 仅在 shell 集成上报了运行中的命令块或任务终端时才需要确认。
             return None;
         }
@@ -648,19 +651,13 @@ impl TermTab {
         self.refresh_remote_label();
     }
 
-    /// 记下这个终端连接的 SSH 主机。
-    pub(crate) fn set_remote_target(&mut self, target: Option<winc_backend::Target>) {
-        self.remote_target = target;
-        self.refresh_remote_label();
-    }
-
     /// 设标签上是否显示主机。
     pub(crate) fn set_host_shown(&mut self, shown: bool) {
         self.host_shown = shown;
         self.refresh_remote_label();
     }
 
-    /// 按标题和主机重新生成 [`TermTab::label`] 用的远端标签。本机的前台进程总是 `ssh`，不当作
+    /// 按标题和主机重新生成 [`TermTab::label`] 用的远端标签。本机的连接程序不当作
     /// 名字，标题里已有主机名时不再重复。界面语言变化时也要重新生成。
     pub(crate) fn refresh_remote_label(&mut self) {
         self.remote_label = match &self.remote_target {

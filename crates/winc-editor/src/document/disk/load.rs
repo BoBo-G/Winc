@@ -137,8 +137,7 @@ fn load_auto(
 /// 文档已按 Unicode 转义显示（`prefer`）时，重读后没有转义也转换。
 pub(super) fn unicode_escapes(loaded: Loaded, path: &Path, prefer: Encoding) -> Loaded {
     let forced = matches!(prefer, Encoding::UnicodeEscapes { .. }).then_some(prefer);
-    let name = path.file_name().map(|n| n.to_string_lossy());
-    let properties = name.is_some_and(|n| winc_syntax::detect(&n).id == "properties");
+    let properties = crate::file_language(path).id == "properties";
     let Content::Rope(rope) = &loaded.text else {
         return loaded;
     };

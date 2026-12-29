@@ -647,7 +647,7 @@ pub(super) fn limn_kind(kind: u8) -> limn::TokenKind {
         Some(TokenKind::Keyword | TokenKind::Decorator | TokenKind::Tag | TokenKind::Strong) => {
             L::Keyword
         }
-        Some(TokenKind::Builtin | TokenKind::Constant) => L::Constant,
+        Some(TokenKind::Builtin | TokenKind::Constant | TokenKind::Variant) => L::Constant,
         Some(TokenKind::Type | TokenKind::Namespace | TokenKind::Emphasis) => L::Type,
         Some(TokenKind::String) => L::String,
         Some(TokenKind::Escape) => L::Escape,

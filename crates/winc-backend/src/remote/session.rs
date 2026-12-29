@@ -484,6 +484,23 @@ pub(super) struct Pending {
 }
 
 impl Link {
+    /// 不等待写入队列。队列满时放弃本轮探测，不能据此判断对端无响应。
+    pub(super) fn ping(self: &Arc<Self>, deadline: Instant) -> Option<(u32, Instant)> {
+        let (id, _) = self.reserve().ok()?;
+        // 首个请求会重置 `heard`，在登记后、发出前记下它，之后收到任何帧都说明连接可用。
+        let heard = *self.lock_heard();
+        if Instant::now() < deadline
+            && self
+                .enqueue(kind::PING, id, Vec::new(), deadline, &|| false)
+                .is_ok()
+        {
+            Some((id, heard))
+        } else {
+            self.forget(id);
+            None
+        }
+    }
+
     pub(super) fn enqueue(
         self: &Arc<Self>,
         kind: u8,
@@ -498,7 +515,8 @@ impl Link {
             let _ = thread::Builder::new().spawn(move || {
                 for pending in rx {
                     let Some(link) = link.upgrade() else { break };
-                    if link.write_pending(&pending).is_err() {
+                    // 探测请求由定时检查清理。写入失败时提前移除会被误认为已收到应答。
+                    if link.write_pending(&pending).is_err() && pending.frame.kind != kind::PING {
                         link.forget(pending.frame.id);
                     }
                 }

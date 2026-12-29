@@ -362,14 +362,11 @@ pub(in crate::lang) static JSON: Language = Language {
     name: "JSON",
     extensions: &[
         "json",
-        "jsonc",
         "json5",
         "jsonl",
         "ndjson",
         "geojson",
         "webmanifest",
-        "code-workspace",
-        "winc-project",
         "sublime-project",
     ],
     file_names: &[
@@ -381,6 +378,20 @@ pub(in crate::lang) static JSON: Language = Language {
         "composer.lock",
         "flake.lock",
     ],
+    limn: Some(limn::lang::json),
+    line_comments: &["//"],
+    block_comments: &[("/*", "*/")],
+    indent_after: &['{', '['],
+    indent_unit: "  ",
+    ..crate::lang::DEFAULT
+};
+
+/// `jsonc` 的元数据。
+pub(in crate::lang) static JSONC: Language = Language {
+    id: "jsonc",
+    name: "JSONC",
+    extensions: &["jsonc", "code-workspace", "winc-project"],
+    file_names: &["tsconfig.json", "jsconfig.json", ".eslintrc.json"],
     limn: Some(limn::lang::json),
     line_comments: &["//"],
     block_comments: &[("/*", "*/")],
@@ -473,23 +484,6 @@ pub(in crate::lang) static LEAN: Language = Language {
     block_comments: &[("/-", "-/")],
     nested_comments: true,
     name_chars: &['\'', '!', '?'],
-    indent_unit: "  ",
-    ..crate::lang::DEFAULT
-};
-
-/// `less` 的元数据。
-pub(in crate::lang) static LESS: Language = Language {
-    id: "less",
-    name: "Less",
-    extensions: &["less"],
-    limn: Some(limn::lang::scss),
-    line_comments: &["//"],
-    block_comments: &[("/*", "*/")],
-    single_quote_string: true,
-    names_in_strings: true,
-    name_chars: &['-'],
-    name_sigils: &['-', '@'],
-    indent_after: &['{'],
     indent_unit: "  ",
     ..crate::lang::DEFAULT
 };

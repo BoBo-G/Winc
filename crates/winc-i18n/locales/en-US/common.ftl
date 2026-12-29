@@ -99,6 +99,7 @@ close-confirm-window = Close this window?
 net-proxy = Couldn’t connect to the proxy server
 net-proxy-auth = The proxy server requires authentication
 net-certificate = Couldn’t verify the server’s certificate
+net-tls = Couldn’t establish a secure connection to the server
 net-timeout = The connection timed out
 net-network = Couldn’t reach the server
 net-server = The server returned an error

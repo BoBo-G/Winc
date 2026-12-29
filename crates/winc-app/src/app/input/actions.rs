@@ -61,6 +61,12 @@ impl App {
         {
             return true;
         }
+        if self.log_focused() && matches!(action, Copy | Cut | Paste) {
+            if action == Copy {
+                self.copy(false);
+            }
+            return true;
+        }
         // 「未提交的更改」中编辑的命令（复制、粘贴、撤销等）交给当前段，按差异标签处理。
         if (action.group() == winc_keymap::Group::Edit
             || matches!(action, Save | SaveWithoutFormatting))
@@ -261,6 +267,8 @@ impl App {
             }
             CopyKeyPath => self.copy_key_path(),
             CopyReference => self.copy_reference(false),
+            CopyGitWebLink => self.copy_or_open_file_web_link(true),
+            OpenGitWebLink => self.copy_or_open_file_web_link(false),
             CopyAbsoluteReference => self.copy_reference(true),
             OpenInTerminal => {
                 let target = self.shortcut_target();
@@ -505,6 +513,7 @@ impl App {
             Fix => self.fix_active(),
             CompareWithClipboard => self.compare_with_clipboard(),
             CompareWithSaved => self.compare_with_saved(),
+            CompareOpenTabs => self.compare_open_tabs(),
 
             // 日志里 `⌘F` 是提交筛选输入框，不进入分支、标签搜索。
             Find if self.log_find_target() => {
@@ -593,25 +602,29 @@ impl App {
                 };
                 self.find_in_folder(&path);
             }
-            RenameFile | DeleteFile | DeleteFilePermanently => {
+            RenameFile => {
                 let Some(path) = self.shortcut_target() else {
                     return false;
                 };
-                match action {
-                    RenameFile => self.start_rename(&path),
-                    // 文件树里删除选中的各项。
-                    _ if self.focus == Focus::Tree => {
-                        let paths = self.tree_targets();
-                        self.ask_delete_all(paths, action == DeleteFilePermanently);
-                    }
-                    _ => self.ask_delete_all(vec![path], action == DeleteFilePermanently),
+                self.start_rename(&path);
+            }
+            DeleteFile | DeleteFilePermanently => {
+                let paths = if self.focus == Focus::Tree {
+                    self.tree_targets()
+                } else {
+                    self.shortcut_target().into_iter().collect()
+                };
+                if paths.is_empty() {
+                    return false;
                 }
+                self.ask_delete_all(paths, action == DeleteFilePermanently);
             }
             OpenSelected => self.open_selected(false),
             PreviewSelected => self.open_selected(true),
 
             ToggleSidebar => self.toggle_sidebar(),
             CollapseAllFolders => self.run_tree_tool(winc_layout::TreeTool::CollapseAll),
+            ToggleHiddenFiles => self.toggle_hidden_files(),
             FocusSidebar => self.focus_sidebar(),
             ShowFiles => self.toggle_files(),
             IncreaseFontSize => self.step_font_size(Some(true)),
@@ -790,6 +803,7 @@ impl App {
             GitRevertChange => self.revert_change_at_caret(),
             ShowCommit => self.show_commit(),
             GitFocusChanges => self.focus_commit_list(),
+            ShowOpenEditors => self.show_open_editors(),
             ShowOutline => self.show_outline(),
             ToggleProblems => self.click_problems_button(),
             OpenInBrowser => self.open_in_browser(),
@@ -958,6 +972,7 @@ impl App {
             | Action::EditProjectSnippets
             | Action::OpenProjectConfigFile
             | Action::CollapseAllFolders
+            | Action::ToggleHiddenFiles
             | Action::NewFileInCurrentFolder
             | Action::NewFileInRoot
                 if self.editor.root().is_none() =>

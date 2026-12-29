@@ -1,11 +1,24 @@
-//! Markdown 原文的字数：中日韩文字每个字算一个，其余文字按词算，词中的撇号和连字符不断开；
-//! 链接和图片的地址、HTML 标签和行首有序列表的序号不算。
+//! Markdown 和纯文本的字数：中日韩文字每个字算一个，其余文字按词算，词中的撇号和连字符不断开。
+//! 只在 Markdown 中跳过链接和图片的地址、HTML 标签和行首有序列表的序号。
 //!
 //! 按片段读入，可以直接读 rope 的各块，不必把整篇拼成一个字符串。
 
-/// 数 `chunks` 拼起来的原文有多少字。
+/// 数 `chunks` 拼起来的 Markdown 原文有多少字。
 pub fn count<'a>(chunks: impl IntoIterator<Item = &'a str>) -> usize {
-    let mut counter = Counter::default();
+    count_chunks(chunks, true)
+}
+
+/// 数纯文本的字数，保留形似 Markdown 标记的内容。
+pub fn count_plain<'a>(chunks: impl IntoIterator<Item = &'a str>) -> usize {
+    count_chunks(chunks, false)
+}
+
+fn count_chunks<'a>(chunks: impl IntoIterator<Item = &'a str>, markdown: bool) -> usize {
+    let mut counter = Counter {
+        markdown,
+        head: markdown,
+        ..Counter::default()
+    };
     for chunk in chunks {
         for c in chunk.chars() {
             counter.push(c);
@@ -27,10 +40,11 @@ enum Skip {
 
 #[derive(Default)]
 struct Counter {
+    markdown: bool,
     words: usize,
     /// 正在读一个词。
     in_word: bool,
-    /// 这一行到目前为止只有空白和引用的 `>`。
+    /// Markdown 行首，到目前为止只有空白和引用的 `>`。
     head: bool,
     /// 正在读的词从行首开始、全是数字：可能是有序列表的序号。
     number: bool,
@@ -40,14 +54,10 @@ struct Counter {
     joiner: Option<char>,
     skip: Skip,
     prev: char,
-    started: bool,
 }
 
 impl Counter {
     fn push(&mut self, c: char) {
-        if !self.started {
-            (self.started, self.head) = (true, true);
-        }
         if let Some(joiner) = self.joiner.take() {
             if c.is_ascii_digit() {
                 self.number = false;
@@ -80,12 +90,13 @@ impl Counter {
             }
             Skip::None => {}
         }
-        if c == '(' && self.prev == ']' {
+        if self.markdown && c == '(' && self.prev == ']' {
             self.end_word(c);
             self.skip = Skip::Destination(0);
             return self.next(c);
         }
-        if self.prev == '<' && (c.is_ascii_alphabetic() || matches!(c, '/' | '!')) {
+        if self.markdown && self.prev == '<' && (c.is_ascii_alphabetic() || matches!(c, '/' | '!'))
+        {
             self.end_word(c);
             self.skip = Skip::Tag;
             return self.next(c);
@@ -113,7 +124,7 @@ impl Counter {
             self.head = false;
         }
         if c == '\n' {
-            self.head = true;
+            self.head = self.markdown;
         }
         self.next(c);
     }

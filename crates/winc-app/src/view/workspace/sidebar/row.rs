@@ -73,8 +73,8 @@ pub(in crate::view) struct TreeRow {
 /// 名称之前的图标。
 #[derive(Debug, Clone, Copy)]
 pub(in crate::view) enum RowIcon<'a> {
-    /// 目录，值为图标是否打开。
-    Folder(bool),
+    /// 目录，值为名称和图标是否打开。
+    Folder { name: &'a str, open: bool },
     /// 文件名对应的类型图标。
     File(&'a str),
 }
@@ -111,8 +111,8 @@ impl TreeRow {
             icons::chevron_turned(frame, center, 6.0, open * FRAC_PI_2, p.text_dim, clip);
         }
         match icon {
-            Some(RowIcon::Folder(open)) => {
-                icons::folder(frame, (x, (cy - 6.0).round()), open, p.folder, clip);
+            Some(RowIcon::Folder { name, open }) => {
+                draw_directory_icon(frame, app, (x, cy), name, open, clip);
             }
             Some(RowIcon::File(name)) => {
                 draw_file_icon(frame, app, (x + 1.5, cy), name, clip);

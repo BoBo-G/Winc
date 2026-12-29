@@ -88,6 +88,8 @@ pub enum Failure {
     ProxyAuth,
     /// 服务器的证书无法验证。
     Certificate,
+    /// TLS 握手失败：无法与服务器建立安全连接。
+    Tls,
     /// 超过了等待时间。
     Timeout,
     /// 连不上服务器。
@@ -127,15 +129,22 @@ impl Failure {
             return Self::http_error(status);
         }
         let proxy = stderr.to_ascii_lowercase().contains("proxy");
+        // 代理以 407 拒绝 CONNECT 时，`curl` 只给出退出码 56（8.19 以前）或 7，原因只在错误输出里；
+        // 只认独立的 407，OpenSSL 1.0.x 的错误码（如 140770FC）里也有这三位。
+        let rejected = stderr
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|t| t == "407");
         match code {
-            _ if stderr.contains("407") => Failure::ProxyAuth,
+            _ if rejected => Failure::ProxyAuth,
             Some(5 | 97) => Failure::Proxy,
             Some(7) if proxied => Failure::Proxy,
             Some(56) if proxied && proxy => Failure::Proxy,
             Some(6 | 7 | 52 | 55 | 56) => Failure::Network,
             Some(22) => Failure::Server,
             Some(28) => Failure::Timeout,
-            Some(35 | 51 | 58 | 60 | 77 | 83 | 90 | 91) => Failure::Certificate,
+            // 35 是握手失败（连接被重置、协议或密码套件不匹配等），不是证书无法验证。
+            Some(35) => Failure::Tls,
+            Some(51 | 58 | 60 | 77 | 83 | 90 | 91) => Failure::Certificate,
             _ => Failure::other(stderr, code),
         }
     }
@@ -174,6 +183,7 @@ impl Failure {
             Failure::Proxy => t!("net-proxy").to_owned(),
             Failure::ProxyAuth => t!("net-proxy-auth").to_owned(),
             Failure::Certificate => t!("net-certificate").to_owned(),
+            Failure::Tls => t!("net-tls").to_owned(),
             Failure::Timeout => t!("net-timeout").to_owned(),
             Failure::Network => t!("net-network").to_owned(),
             Failure::NotFound | Failure::Server => t!("net-server").to_owned(),

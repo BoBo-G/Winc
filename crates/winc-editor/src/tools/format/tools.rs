@@ -146,6 +146,7 @@ pub const PRESETS: &[Preset] = &[
             "markdown",
             "yaml",
             "json",
+            "jsonc",
         ],
         auto: Auto::When(PRETTIER_FILES),
     },
@@ -160,7 +161,7 @@ pub const PRESETS: &[Preset] = &[
         name: "Biome",
         task: Task::Format,
         command: "biome format --stdin-file-path={file}",
-        languages: &["javascript", "typescript", "tsx", "css", "json"],
+        languages: &["javascript", "typescript", "tsx", "css", "json", "jsonc"],
         auto: Auto::When(&[
             Sign::File("biome.json"),
             Sign::File("biome.jsonc"),
@@ -184,6 +185,7 @@ pub const PRESETS: &[Preset] = &[
             "markdown",
             "yaml",
             "json",
+            "jsonc",
         ],
         auto: Auto::When(&[
             Sign::File(".oxfmtrc.json"),

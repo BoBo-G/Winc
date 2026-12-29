@@ -2,7 +2,58 @@
 
 use super::*;
 
+impl DiffSide {
+    /// 横向滚动范围。可打印 ASCII 每字节一格，其他行按制表位、宽字符和控制字符规则计宽。
+    pub fn widest_units(&self, rule: text::CellRule) -> usize {
+        if let Some(columns) = self.grid_columns() {
+            return columns * text::SUB;
+        }
+        let mut widest = 0;
+        let _ = self
+            .text
+            .visit_lines(0, text::MAX_LINE_BYTES, |_, _, content| {
+                let units = text::text_units(content.chars().take(MAX_LINE_CHARS), 0, rule);
+                widest = widest.max(units);
+                std::ops::ControlFlow::Continue(())
+            });
+        widest
+    }
+
+    /// 按文本块扫描，不为每一行构造切片。跨块的行延续计数，CRLF 中的空段不影响最大值。
+    fn grid_columns(&self) -> Option<usize> {
+        let (mut widest, mut columns) = (0, 0);
+        for chunk in self.text.chunks() {
+            for byte in chunk.bytes() {
+                match byte {
+                    b' '..=b'~' => columns += 1,
+                    b'\n' | b'\r' => {
+                        widest = widest.max(columns);
+                        columns = 0;
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        Some(widest.max(columns).min(MAX_LINE_CHARS))
+    }
+}
+
 impl DiffView {
+    /// 打开差异时一次应用显示设置。后台已经按默认设置排好，只有行布局改变时才重排。
+    pub fn arrange(&mut self, unified: bool, aligned: bool, collapse: bool) {
+        self.aligned = aligned;
+        let unified = unified && self.image.is_none();
+        if self.unified == unified
+            && self.collapse == collapse
+            && self.expanded.is_empty()
+            && self.pinned.is_none()
+        {
+            return;
+        }
+        self.unified = unified;
+        self.set_collapse(collapse, 0);
+    }
+
     /// 按改动和折叠状态重新排列两侧的显示行。
     pub(super) fn layout(&mut self) {
         self.update_code_hidden();

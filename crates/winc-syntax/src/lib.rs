@@ -31,7 +31,7 @@ pub use winc_core::text::MAX_LINE_CHARS;
 
 pub use lang::{
     FileAssociations, FileNames, Language, LanguageDefinition, by_id, detect,
-    detect_with_first_line, fence, find, languages, set_extension_languages,
+    detect_with_first_line, fence, find, glob_matches, languages, set_extension_languages,
     unrecognized_extension,
 };
 pub use lexer::{Token, TokenKind};

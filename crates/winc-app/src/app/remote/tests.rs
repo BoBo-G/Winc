@@ -21,7 +21,8 @@ fn ssh_warnings_take_precedence_over_the_final_authentication_error() {
         t!("workspace-remote-host-key-changed")
     );
     let other = "user@host: Connection closed";
-    assert_eq!(connection_summary(&format!("@@@@@\n{other}")), other);
+    assert!(login_error(denied).is_some());
+    assert!(login_error(other).is_none());
 }
 
 /// 同一台主机的连接共用一把锁，逐个进行；不同主机互不相干。

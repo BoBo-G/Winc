@@ -131,16 +131,7 @@ impl App {
         let Some(anchor) = self.actions_anchor() else {
             return;
         };
-        let asked = (self.lsp.sessions.values())
-            .any(|session| session.requests.contains_key(&Lane::Actions));
-        if self.lsp.actions.anchor == Some(anchor)
-            && self.lsp.actions.found.is_some()
-            && self.lsp.actions.due.is_none()
-            && !asked
-        {
-            self.open_action_menu();
-            return;
-        }
+        // 停留时的自动查询可能只返回快速修复。显式请求要让服务器补全重构等操作。
         self.lsp.actions.anchor = Some(anchor);
         self.lsp.actions.show = true;
         self.lsp.actions.due = None;
@@ -415,7 +406,7 @@ pub(in crate::app) fn actions_request(
     doc: &Document,
     caps: &winc_lsp::Capabilities,
     span: std::ops::Range<usize>,
-    only: Option<&'static str>,
+    only: Option<String>,
     automatic: bool,
 ) -> Option<Request> {
     let rope = doc.text().rope()?;

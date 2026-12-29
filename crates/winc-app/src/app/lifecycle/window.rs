@@ -276,8 +276,13 @@ impl App {
         if let Some(window) = &self.window.handle {
             window.set_minimized(false);
             #[cfg(all(unix, not(target_os = "macos")))]
-            let activated = (self.opening.activation.take())
-                .is_some_and(|token| crate::wayland::activate(window, token));
+            let activated = (self.opening.activation.take()).is_some_and(|token| {
+                if crate::wayland::is_wayland(window) {
+                    crate::wayland::activate(window, token)
+                } else {
+                    crate::x11::activate(window, &token.into_raw())
+                }
+            });
             #[cfg(not(all(unix, not(target_os = "macos"))))]
             let activated = false;
             if !activated {

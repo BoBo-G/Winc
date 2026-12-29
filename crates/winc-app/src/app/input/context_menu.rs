@@ -102,6 +102,8 @@ pub enum MenuButton {
     LastCommit,
     /// 文件树工具栏收起按钮以后的「⋯」。
     TreeMore,
+    /// 搜索面板收起的工具。
+    SearchMore,
     /// 插件工具栏收起按钮以后的「⋯」。
     PluginOverflow,
     /// 栏上打开菜单的内置按钮。
@@ -118,8 +120,8 @@ pub enum MenuButton {
     TableSheets,
     /// 编辑区有终端时标签栏的「+」：新建文件或终端。
     NewTab,
-    /// 查找条或全局搜索的搜索历史下拉按钮（`true` 为全局搜索）。
-    SearchHistory(bool),
+    /// 搜索历史下拉按钮。
+    SearchHistory(SearchHistorySource),
     /// 终端面板标签栏上的运行配置名。
     RunConfigs,
     /// 调试面板工具栏上的调试配置名。
@@ -245,12 +247,16 @@ pub enum MenuCommand {
     CopyAsPrompt,
     /// 编辑区：复制 `路径:行`。
     CopyReference,
+    /// 复制当前文件及选中行的远程仓库网页链接。
+    CopyGitWebLink,
+    /// 在浏览器中打开当前文件及选中行的远程仓库网页。
+    OpenGitWebLink,
     Rename,
     Delete,
     /// 文件树里多选时：在编辑区打开选中的各个文件（目录跳过）；搜索结果里：打开这一行所在的
     /// 文件，匹配行还选中这一处。
     OpenFiles,
-    /// 文件树或标签栏里正好选中两个文件时，并排比较它们。
+    /// 并排比较文件树中选中的两个文件。
     CompareFiles,
     /// 保存右键点击的标签。
     Save,
@@ -353,6 +359,8 @@ pub enum MenuCommand {
     NewSshTerminal,
     /// 打开运行配置文件。
     RunEdit,
+    /// 初始化运行配置文件（尚未创建 `.winc/run.json` 时显示在终端「⋯」菜单）。
+    RunInit,
     /// 项目名菜单：最近列表中的目录，参数为列表下标（从 0 起）。
     OpenRecent(usize),
     /// 移除菜单弹出时该位置显示的目录。
@@ -449,11 +457,12 @@ pub enum MenuCommand {
     /// 将文件与指定 Git 分支或标签中的版本比较。
     CompareWithBranch,
     CompareWithPrevious,
-    /// 标签菜单中的一项：把这个标签与当前标签比较。
-    CompareWithActive,
-    /// 标签菜单「与其他标签比较」中的一项：把这个标签与第 `i` 个标签比较，参数为 `documents` 的
-    /// 下标。
-    CompareWithTab(usize),
+    /// 按打开菜单时的显示顺序比较选中的两个标签。
+    CompareSelectedTabs([DocumentId; 2]),
+    /// 与打开菜单时的当前标签比较。
+    CompareWithActive(DocumentId),
+    /// 与指定标签比较。用文档标识，避免菜单打开后标签移动或关闭导致比较对象错位。
+    CompareWithTab(DocumentId),
     /// 设置中「添加语言…」菜单的一项，参数为语言在 `winc_syntax::languages()` 中的序号（从 0 起）。
     Language(usize),
     /// 设置中「排除的语言」菜单的一项：切换某种语言保存时是否跳过格式化和修复，
@@ -541,6 +550,12 @@ pub enum MenuCommand {
     OutlinePosition(winc_config::OutlinePosition),
     /// 大纲标题行、大纲标签菜单中的一项：把大纲移到文件树下方或某个辅助栏。
     MoveOutline(winc_config::OutlinePosition),
+    /// 设置中「已打开的编辑器位置」菜单的一项。
+    OpenEditorsPosition(winc_config::OutlinePosition),
+    /// 「已打开的编辑器」标题行、标签菜单中的一项：把面板移到文件树上方或某个辅助栏。
+    MoveOpenEditors(winc_config::OutlinePosition),
+    /// 设置中「默认编码」菜单的一项，参数为 `winc_editor::encoding::CHOICES` 中的下标。
+    FilesEncoding(usize),
     /// 大纲、插件收缩栏标题行菜单中的一项：显示或关闭大纲。
     ToggleOutline,
     /// 辅助标签菜单中的一项：把这个辅助标签移到右侧（`true`）或下方的辅助栏。
@@ -834,12 +849,18 @@ pub enum MenuCommand {
     CommitCoAuthor(usize),
     /// 文件树工具栏的「⋯」：刷新目录。
     TreeRefresh,
+    /// 搜索面板收起的工具。
+    SearchTool(winc_layout::PanelTool),
+    /// 提交面板的刷新按钮。
+    CommitRefresh,
     /// 文件树工具栏的「⋯」：折叠所有目录。
     TreeCollapseAll,
     /// 文件树工具栏的「⋯」：定位当前文件。
     TreeLocate,
     /// 文件树工具栏的「⋯」：显示或隐藏「已打开的编辑器」面板。
     ToggleOpenEditors,
+    /// 文件树工具栏的「⋯」：显示或隐藏以 `.` 开头的隐藏文件。
+    ToggleHiddenFiles,
     /// 文件树工具栏的「⋯」：启用或关闭「大纲」面板（联动设置 `editor.outline`）。
     ToggleOutlineSection,
     /// 打开文件树的过滤框。
@@ -971,6 +992,8 @@ impl MenuCommand {
             MenuCommand::CopyRelativePath => Action::CopyRelativePath,
             MenuCommand::CopyAsPrompt => Action::CopyAsPrompt,
             MenuCommand::CopyReference => Action::CopyReference,
+            MenuCommand::CopyGitWebLink => Action::CopyGitWebLink,
+            MenuCommand::OpenGitWebLink => Action::OpenGitWebLink,
             MenuCommand::Rename => Action::RenameFile,
             MenuCommand::Delete => Action::DeleteFile,
             MenuCommand::Save => Action::Save,
@@ -1141,8 +1164,8 @@ pub struct ContextMenu {
     pub log_root: Option<PathBuf>,
     /// 菜单项。
     pub entries: Vec<MenuEntry>,
-    /// 项目菜单弹出时的最近目录。
-    pub recent: Vec<PathBuf>,
+    /// 菜单弹出时的路径：项目菜单的最近目录或文件树多选的操作目标。
+    pub paths: Vec<PathBuf>,
     /// 弹出菜单时的分支列表：菜单项中的分支下标按此列表解释。
     ///
     /// 菜单打开期间 Git 状态可能刷新，最新的列表与菜单项不再对应。只有分支、日志的分支筛选和
@@ -1187,11 +1210,11 @@ impl App {
                 MenuEntry::Item(command, true)
             })
             .collect();
-        let mut views = vec![MenuEntry::Item(MenuCommand::ToggleOpenEditors, true)];
-        if self.config.outline_position.unwrap_or_default() == winc_config::OutlinePosition::Sidebar
-        {
-            views.push(MenuEntry::Item(MenuCommand::ToggleOutlineSection, true));
-        }
+        let views = vec![
+            MenuEntry::Item(MenuCommand::ToggleHiddenFiles, true),
+            MenuEntry::Item(MenuCommand::ToggleOpenEditors, true),
+            MenuEntry::Item(MenuCommand::ToggleOutlineSection, true),
+        ];
         if entries.is_empty() {
             views
         } else {

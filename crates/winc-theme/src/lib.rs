@@ -27,7 +27,7 @@ use winc_core::text;
 use winc_syntax::TokenKind;
 
 /// 语法色总数和十个基础色之外可单独指定的槽位数。
-const SYNTAX_COUNT: usize = 20;
+const SYNTAX_COUNT: usize = 21;
 const EXTRA_SYNTAX_COUNT: usize = SYNTAX_COUNT - 10;
 
 /// 一套界面配色，通过 `dark` 区分深色和浅色。
@@ -211,8 +211,10 @@ pub struct Palette {
     pub syntax_variable: Color,
     /// 函数参数。
     pub syntax_parameter: Color,
-    /// 常量与枚举成员。
+    /// 常量、只读变量与只读属性。
     pub syntax_constant: Color,
+    /// 枚举成员。未指定时沿用常量色。
+    pub syntax_variant: Color,
     /// 命名空间、模块与包名。
     pub syntax_namespace: Color,
     /// 运算符。
@@ -400,8 +402,8 @@ struct Tokens {
     /// 浅色主题的语法色按色相压暗：在卡片底色上对比度至少 6:1，注释至少 4.5:1，否则细笔画
     /// 的彩色字在白底上显得发虚。
     syntax: [Color; 10],
-    /// 扩展语法色：变量、参数、常量、命名空间、内建、运算符、标签、属性、转义、宏；为 `None` 时
-    /// 沿用对应的基础语法色。
+    /// 扩展语法色：变量、参数、常量、命名空间、内建、运算符、标签、属性、转义、宏、枚举成员。
+    /// 未指定的颜色由 [`Tokens::resolved_syntax`] 按类别继承。
     syntax_extra: [Option<Color>; EXTRA_SYNTAX_COUNT],
     /// 终端的 16 色（黑、红、绿、黄、蓝、品红、青、白，再是各自的亮色），与所在主题的语法色
     /// 同一色系。
@@ -484,6 +486,7 @@ impl Tokens {
         let escape = pick(self.syntax_extra[8], self.syntax[4]);
         // 宏默认使用装饰器与预处理指令的颜色，和普通函数区分。
         let macro_name = pick(self.syntax_extra[9], self.syntax[7]);
+        let variant = pick(self.syntax_extra[10], constant);
         [
             self.syntax[0],
             self.syntax[1],
@@ -505,6 +508,7 @@ impl Tokens {
             attribute,
             escape,
             macro_name,
+            variant,
         ]
     }
 }
@@ -670,6 +674,7 @@ impl Palette {
             syntax_attribute: syn[17],
             syntax_escape: syn[18],
             syntax_macro: syn[19],
+            syntax_variant: syn[20],
             terminal_fg: syn[0],
             terminal_preedit: t.text,
             terminal_bg: t.card,
@@ -757,6 +762,7 @@ impl Palette {
             TokenKind::Variable => self.syntax_variable,
             TokenKind::Parameter => self.syntax_parameter,
             TokenKind::Constant => self.syntax_constant,
+            TokenKind::Variant => self.syntax_variant,
             TokenKind::Namespace => self.syntax_namespace,
             TokenKind::Operator => self.syntax_operator,
             TokenKind::Interpolation => self.syntax_interpolation,

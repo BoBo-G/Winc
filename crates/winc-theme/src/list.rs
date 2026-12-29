@@ -282,8 +282,9 @@ impl Themes {
             if path.extension() != Some("json".as_ref()) {
                 continue;
             }
-            match entry.file_type() {
-                Ok(kind) if kind.is_file() => {}
+            // 跟随链接检查目标类型，主题标识和管理路径仍取自主题目录中的文件名。
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {}
                 Ok(_) => continue,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => {

@@ -12,40 +12,74 @@ impl App {
         }
     }
 
-    /// 到 `target` 的连接意外中断：打开的目录在该主机上时自动重新连接一次（不向用户提问）；
-    /// 不成功时提示，并提供重新连接的按钮。
-    ///
-    /// 没有定时的重试：连接中断时、之后窗口每次重新获得焦点时各试一次（见
-    /// [`App::check_remote`]），电脑从睡眠中醒来、网络恢复后回到窗口即可接上。
-    pub(in crate::app) fn remote_closed(&mut self, target: &Target) {
+    /// 收到中断通知或切回窗口时检查当前目录，忽略其他主机和已经恢复的连接。
+    pub(in crate::app) fn check_remote(&mut self, closed: Option<&Target>) {
         self.code_watch_host();
-        let root = self.editor.root().map(Path::to_path_buf);
-        let Some(root) = root.filter(|root| {
-            winc_backend::locate(root).is_some_and(|location| location.target == *target)
-        }) else {
+        let Some(at) = self.editor.root().and_then(winc_backend::locate) else {
             return;
         };
-        let Some(location) = winc_backend::locate(&root) else {
-            return;
-        };
-        // 连接对话框开着时不抢它的位置：那里的连接结束后，下一次获得焦点再试。
-        let busy = self.remote.connecting.is_some() || self.remote.form.is_some();
-        if busy || self.remote.paused || !self.target_allowed(&location.target) {
+        if closed.is_some_and(|host| host != &at.target)
+            || !self.target_allowed(&at.target)
+            || remote::is_connected(&at.target)
+        {
             return;
         }
-        let path = String::from_utf8_lossy(&location.path).into_owned();
-        self.remote_open(location.target, path, After::Restore);
+        if at.target.is_ssh() && self.link.key.is_some() {
+            self.link.shared.begin_recovery(at.target);
+        } else if !self.remote.paused && self.can_retry_remote() {
+            self.retry_remote(true);
+        }
     }
 
-    /// 窗口重新获得焦点时调用：打开的目录所在主机的连接已不可用时重新连接（见
-    /// [`App::remote_closed`]）。连接是进程内各窗口共用的，中断的通知只送到发起连接的窗口。
-    pub(in crate::app) fn check_remote(&mut self) {
-        self.code_watch_host();
-        let target = (self.editor.root())
-            .and_then(winc_backend::locate)
-            .map(|location| location.target);
-        if let Some(target) = target.filter(|target| !remote::is_connected(target)) {
-            self.remote_closed(&target);
+    /// 包括手动发起的连接，避免其他窗口同时向该主机发起重试。
+    pub(crate) fn connecting_host(&self) -> Option<&Target> {
+        self.remote.connecting.as_ref()
+    }
+
+    /// 不抢占用户正在填写的连接对话框。
+    pub(crate) fn can_retry_remote(&self) -> bool {
+        self.remote.connecting.is_none() && self.remote.form.is_none()
+    }
+
+    /// 只恢复当前工作区的连接。自动重试不询问口令，用户点「重新连接」时才询问。
+    pub(crate) fn retry_remote(&mut self, quiet: bool) {
+        if let Some(at) = self.editor.root().and_then(winc_backend::locate)
+            && self.target_allowed(&at.target)
+            && !remote::is_connected(&at.target)
+        {
+            let path = String::from_utf8_lossy(&at.path).into_owned();
+            self.remote_open(at.target, path, After::Restore { quiet });
+        }
+    }
+
+    /// 同一次中断只提示一次，后续自动重试不追加通知。
+    pub(crate) fn remote_lost(&mut self, target: &Target) {
+        if self.remote.lost.is_none()
+            && let Some(root) = self.editor.root().map(Path::to_path_buf)
+        {
+            self.remote.lost = Some(root.clone());
+            self.notify_with(
+                NoticeKind::Error,
+                t!("workspace-remote-lost", host = target.display_name()),
+                NoticeAction::Reconnect(root),
+            );
+        }
+    }
+
+    /// 重连和切换目录后移除指向旧目录的操作。
+    pub(in crate::app) fn clear_remote_loss(&mut self) {
+        self.remote.paused = false;
+        if let Some(root) = self.remote.lost.take() {
+            self.dismiss_notices_with(&NoticeAction::Reconnect(root));
+        }
+    }
+
+    /// 重新连接后按窗口获得焦点处理。断开期间主机系统未知，重新收集按系统筛选的插件贡献。
+    pub(crate) fn remote_restored(&mut self) {
+        self.clear_remote_loss();
+        self.check_disk();
+        if self.plugins.is_some() {
+            self.refresh_plugins();
         }
     }
 
@@ -63,6 +97,9 @@ impl App {
     /// 进程已经启动、正在取得目录的路径时同样有效。
     pub(in crate::app) fn cancel_remote(&mut self) {
         if let Some(abort) = &self.remote.abort {
+            if let Some(target) = &self.remote.connecting {
+                self.link.shared.pause_recovery(target);
+            }
             self.remote.declined = true;
             abort.abort();
         }
@@ -118,9 +155,7 @@ impl App {
             })
     }
 
-    /// 命令「断开 SSH 连接」：关闭打开的远端目录，并断开到该主机的连接。
-    ///
-    /// 连接是进程内各窗口共用的：其他窗口打开着同一主机上的目录时，它们会提示连接已断开。
+    /// 命令「断开 SSH 连接」先走正常的关闭流程，允许用户保存文档或取消。
     pub(in crate::app) fn remote_disconnect(&mut self) {
         let target = (self.editor.root())
             .and_then(winc_backend::locate)
@@ -131,12 +166,102 @@ impl App {
         self.request_folder_close(Some(target));
     }
 
+    /// 只在最后一个使用者关闭目录后断开，保留其他窗口的终端、端口转发和语言服务器。
+    pub(in crate::app) fn disconnect_unused(&mut self, target: &Target) {
+        let shared = target.is_ssh() && self.link.shared.other_window_on(target, self.link.key);
+        if self.connecting_host() == Some(target) {
+            // 已确认关闭目录，晚到的手动连接也不能重新打开它。其他窗口仍在使用时允许连接完成。
+            self.remote.after = After::Restore { quiet: true };
+            if !shared && let Some(abort) = &self.remote.abort {
+                abort.abort();
+            }
+        }
+        if shared {
+            return;
+        }
+        self.link.shared.stop_recovery(Some(target));
+        remote::disconnect(target);
+    }
+
     /// 关闭 SSH 远程模块时调用：断开全部非 WSL 的远端连接（WSL 为本机子系统，不受该开关影响）。
     pub(in crate::app) fn stop_remote(&mut self) {
+        self.clear_remote_loss();
+        self.link.shared.stop_recovery(None);
         for target in remote::connected() {
             if target.distro().is_none() {
                 remote::disconnect(&target);
             }
         }
+    }
+
+    /// 正在下载远端服务程序的进度百分比（`0..=99`）；未在下载时为 `None`。
+    pub(crate) fn remote_download_progress(&self) -> Option<u8> {
+        if self.remote_stage() != Some(Stage::Fetching) {
+            return None;
+        }
+        let pct = self.remote.download_progress.load(Ordering::Relaxed);
+        (pct <= 100).then_some(pct)
+    }
+
+    /// 正在进行的连接在登录之后到达的阶段；没有连接在进行、还在连接网络或登录时为 `None`。
+    pub(super) fn remote_stage(&self) -> Option<Stage> {
+        let stage = *(self.remote.stage.lock()).unwrap_or_else(PoisonError::into_inner);
+        stage.filter(|_| self.remote.connecting.is_some())
+    }
+
+    /// 连接到达了新的阶段：更新右上角的提示；连接对话框按钮上的字在绘制时读取。
+    pub(in crate::app) fn remote_stage_changed(&mut self) {
+        let (Some(stage), Some(target)) = (self.remote_stage(), &self.remote.connecting) else {
+            return;
+        };
+        if self.notices.shows(NoticeKey::Connect) {
+            let host = target.as_str();
+            let message = match (stage, self.remote_download_progress()) {
+                (Stage::Fetching, Some(percent)) => {
+                    t!(
+                        "workspace-remote-downloading",
+                        host = host,
+                        percent = percent
+                    )
+                }
+                (Stage::Fetching, None) => t!("workspace-remote-preparing", host = host),
+                (Stage::Uploading, _) => t!("workspace-remote-installing", host = host),
+                (Stage::Starting, _) => t!("workspace-remote-starting", host = host),
+            };
+            self.pin_notice(NoticeKey::Connect, message, NoticeAction::CancelConnect);
+        }
+        self.request_redraw();
+    }
+
+    /// 取走这一轮的结果，先处理同时到达的取消，再决定是否重试。
+    pub(super) fn take_connection(&mut self) -> Option<(Target, Outcome)> {
+        let outcome = self
+            .remote
+            .outcome
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let outcome = outcome?;
+        let target = self.remote.connecting.take()?;
+        self.remote
+            .download_progress
+            .store(u8::MAX, Ordering::Relaxed);
+        self.end_remote_questions();
+        // 取消与完成同时发生时以取消为准：不打开用户已经放弃的目录。
+        let aborted = (self.remote.abort.take()).is_some_and(|abort| abort.is_aborted());
+        let outcome = match outcome {
+            Ok(_) if aborted => Err(String::new()),
+            other => other,
+        };
+        self.settle_remote_password(target.as_str(), outcome.is_ok());
+        // 连接的提示到此为止；它的按钮已经没有可取消的对象。
+        self.dismiss_notice(NoticeKey::Connect);
+        if !matches!(self.remote.after, After::Restore { quiet: true })
+            && let Err(error) = &outcome
+            && (self.remote.declined || aborted || login_error(error).is_some())
+        {
+            self.link.shared.pause_recovery(&target);
+        }
+        Some((target, outcome))
     }
 }

@@ -66,6 +66,9 @@ fn copy_as_prompt_respects_ignore_rules_only_when_expanding_folders() {
 
 #[test]
 fn delete_key_trashes_the_selection_and_a_selected_folder_covers_its_children() {
+    use winc_keymap::Action;
+    use winit::keyboard::{Key, NamedKey};
+
     let dir = sample_folder("tree-multi-delete-key");
     let mut app = app_with(&dir, false);
     app.trash = delete_for_test;
@@ -83,11 +86,25 @@ fn delete_key_trashes_the_selection_and_a_selected_folder_covers_its_children() 
     assert_eq!(selected_names(&app), ["src", "main.rs", "a.txt"]);
     assert_eq!(app.tree_targets(), [root.join("src"), root.join("a.txt")]);
 
-    app.run_action(winc_keymap::Action::DeleteFile);
+    // 免确认只适用于移到废纸篓。永久删除仍须确认，取消后保留原选区。
+    app.config.confirm_delete = Some(false);
+    app.run_action(Action::DeleteFilePermanently);
+    app.pointer.modifiers = command_modifiers();
+    assert!(app.alert_key(&Key::Named(NamedKey::Enter), true));
+    app.pointer.modifiers = ModifiersState::empty();
+    assert!(app.alert_key(&Key::Named(NamedKey::Escape), false));
+    assert!(root.join("src").exists());
+    assert!(root.join("a.txt").exists());
+    app.run_action(Action::DeleteFile);
     assert!(!root.join("src").exists());
     assert!(!root.join("a.txt").exists());
-    let moved = format!("已将 2 项移到{}", crate::app::snapshot::trash_name());
-    assert_eq!(app.status.message.as_deref(), Some(moved.as_str()));
+    // 文件树已选中下一项，长按产生的重复删除键不能删掉它。
+    let next = app.tree_targets();
+    assert!(!next.is_empty());
+    app.input.repeating_key = true;
+    app.run_action(Action::DeleteFile);
+    app.input.repeating_key = false;
+    assert!(next.iter().all(|path| path.exists()));
 
     std::fs::remove_dir_all(&dir).unwrap();
 }

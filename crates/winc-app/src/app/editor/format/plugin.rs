@@ -85,7 +85,7 @@ impl App {
         self.format.running.push(Running {
             id,
             task: Task::Format,
-            organize: false,
+            code_action: None,
             source: RunningSource::Rope(sent),
             save,
             partial: selection,

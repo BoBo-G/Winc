@@ -265,6 +265,14 @@ pub struct Run {
     pub style: Style,
 }
 
+/// 写入样式段，相邻且样式相同的文字共用一段。
+fn push_run(runs: &mut Vec<Run>, end: usize, style: Style) {
+    match runs.last_mut() {
+        Some(last) if last.style == style => last.end = end,
+        _ => runs.push(Run { end, style }),
+    }
+}
+
 /// 行内样式。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Style {
@@ -289,9 +297,9 @@ impl Style {
     pub const CODE: u16 = 1 << 3;
     /// 脚注引用（上标的编号）。
     pub const NOTE: u16 = 1 << 4;
-    /// 上标（HTML 的 `<sup>`）。
+    /// 上标（`^文字^` 或 HTML 的 `<sup>`）。
     pub const SUP: u16 = 1 << 5;
-    /// 下标（HTML 的 `<sub>`）。
+    /// 下标（`~文字~` 或 HTML 的 `<sub>`）。
     pub const SUB: u16 = 1 << 6;
     /// 行内公式：这一段文字是 LaTeX 原文，排版时按 [`math::parse`] 排成公式。
     pub const MATH: u16 = 1 << 7;
@@ -382,13 +390,7 @@ impl Inline {
             return;
         }
         self.text.push_str(text);
-        match self.runs.last_mut() {
-            Some(last) if last.style == style => last.end = self.text.len(),
-            _ => self.runs.push(Run {
-                end: self.text.len(),
-                style,
-            }),
-        }
+        push_run(&mut self.runs, self.text.len(), style);
     }
 
     /// 去掉开头和末尾的空白（HTML 里常见，分段处的换行和缩进），行内代码的首尾空白保留。
@@ -431,7 +433,16 @@ pub fn parse(text: &str) -> Markdown {
 
 /// 解析 `text`，按 `options` 显示；只给出软换行的显示方式时也可以直接传 [`SoftBreaks`]。
 pub fn parse_with(text: &str, options: impl Into<Options>) -> Markdown {
-    budget::build(text, options.into(), usize::MAX)
+    parse_recording(text, options.into(), None)
+}
+
+/// 可编辑预览同时记录行内标记在原文中的范围，供光标接触时显示。
+fn parse_recording(
+    text: &str,
+    options: Options,
+    elements: Option<&mut Vec<Range<usize>>>,
+) -> Markdown {
+    budget::build(text, options, usize::MAX, elements)
         .unwrap_or_default()
         .finish(text)
 }
@@ -469,6 +480,8 @@ struct Builder<'s> {
     placed: usize,
     /// 原文。
     source: &'s str,
+    /// 仅在排版光标所在段落时收集行内元素的原文范围。
+    elements: Option<&'s mut Vec<Range<usize>>>,
     /// 当前事件在原文中的范围（`start..end`），以及在其中已经对照到哪里（见 [`locate`]）。
     start: usize,
     cursor: usize,
@@ -772,7 +785,7 @@ impl Builder<'_> {
         };
         emoji::shortcodes(&mut inline);
         autolink::autolink(&mut inline);
-        mark::apply(&mut inline, self.source);
+        mark::apply(&mut inline, self.source, self.elements.as_deref_mut());
         if leaf != Leaf::Cell && inline.align == Align::None {
             inline.align = self.aligns.last().copied().unwrap_or_default();
         }
@@ -1191,6 +1204,7 @@ mod item;
 mod list;
 mod mark;
 mod parse_options;
+pub mod to_html;
 pub use budget::{parse_bounded_at, storage};
 mod shrink;
 mod source;

@@ -91,6 +91,7 @@ ignore
 gitattributes
 codeowners
 json
+jsonc
 http
 html
 xml

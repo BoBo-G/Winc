@@ -3,6 +3,8 @@
 //! 清单只声明从哪里找。`files` 与 `path` 只列出已有的文件，不运行程序。`command` 是一条插件
 //! 命令，标准输出的每一行是一个候选值，与其他命令一样须由权限覆盖。
 
+pub use winc_syntax::glob_matches;
+
 use crate::Json;
 
 use super::issue::{Expected, Issue, Reason, optional_choice, quoted, unknown_keys};
@@ -361,37 +363,6 @@ fn valid_name_pattern(text: &str) -> bool {
         && text != ".."
         && !text.contains(['/', '\\', ':', '\0'])
         && !text.contains("${")
-}
-
-/// 名称 `name` 是否与模式 `pattern` 相符：`*` 匹配任意多个字符，`?` 匹配一个字符。
-/// `ignore_case` 为真时不区分 ASCII 大小写。
-pub fn glob_matches(pattern: &str, name: &str, ignore_case: bool) -> bool {
-    let same = |a: char, b: char| a == b || ignore_case && a.eq_ignore_ascii_case(&b);
-    let (pattern, name): (Vec<char>, Vec<char>) =
-        (pattern.chars().collect(), name.chars().collect());
-    let (mut p, mut n) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while n < name.len() {
-        match pattern.get(p) {
-            Some('*') => {
-                star = Some((p, n));
-                p += 1;
-            }
-            Some(&c) if c == '?' || same(c, name[n]) => {
-                p += 1;
-                n += 1;
-            }
-            _ => match star {
-                Some((at, from)) => {
-                    p = at + 1;
-                    n = from + 1;
-                    star = Some((at, from + 1));
-                }
-                None => return false,
-            },
-        }
-    }
-    pattern[p..].iter().all(|&c| c == '*')
 }
 
 /// 列出命令的一行输出：`值<Tab>显示文字`，显示文字可以省略。空行、含有控制字符或过长的值

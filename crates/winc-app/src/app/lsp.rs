@@ -313,6 +313,8 @@ pub(crate) struct Manager {
     folding: folding::Folding,
     /// 快速打开中 `#` 模式的工作区符号。
     workspace_symbols: workspace_symbols::WorkspaceSymbols,
+    /// 引用查询在状态栏中的等待提示。
+    references: navigation::ReferenceProgress,
     /// 正在后台读取预览行的定义或引用列表。
     previews: Option<navigation::PlacePreviews>,
     /// 问题面板。
@@ -390,6 +392,11 @@ impl App {
     /// 返回进程内各窗口共用的服务器进程及其状态。
     pub(super) fn lsp_hub(&self) -> Rc<RefCell<Hub>> {
         Rc::clone(&self.link.shared.lsp)
+    }
+
+    /// 向服务器 `key` 的 LSP 日志追加一行客户端诊断说明。
+    pub(in crate::app) fn lsp_append_log(&self, key: &ServerKey, message: String) {
+        self.lsp_hub().borrow_mut().append_log(key, message);
     }
 
     /// 返回本窗口在 [`Hub`] 中的标识。

@@ -23,39 +23,31 @@ pub(in crate::view) fn draw_selection_toolbar(app: &mut App, frame: &mut Frame<'
         app.preview.markdown.toolbar = None;
         return;
     };
-    let Some(rope) = app.editor.active().and_then(|d| d.text().rope()) else {
+    let (Some(start), Some(end)) = (
+        super::caret_rect(app, selection.from()),
+        super::caret_rect(app, selection.to()),
+    ) else {
         return;
     };
-    let chars = rope.len_chars();
-    let byte = |pos: usize| rope.char_to_byte(pos.min(chars));
-    let (from, to) = (byte(selection.from()), byte(selection.to()));
-    let Some(laid) = app.preview.markdown.layout.as_ref() else {
-        return;
-    };
-    let (Some(start), Some(end)) = (laid.caret_point(from), laid.caret_point(to)) else {
-        return;
-    };
-    let top = area.y - app.preview.markdown.scroll();
     let groups = Tool::ALL.iter().filter(|t| t.starts_group()).count() as f32;
-    let (left, n) = (laid.left, Tool::ALL.len() as f32);
+    let n = Tool::ALL.len() as f32;
     let w = n * BUTTON + (n + 1.0) * GAP + groups * (SEPARATOR + GAP);
     let h = BUTTON + GAP * 2.0;
-    let fixed = app
-        .preview
-        .markdown
+    let md = &app.preview.markdown;
+    let fixed = md
         .toolbar
-        .and_then(|toolbar| toolbar.left);
+        .and_then(|toolbar| Some(md.layout.as_ref()?.left + toolbar.left?));
     let x = match fixed {
-        Some(x) => left + x,
-        None if (start.1 - end.1).abs() < 0.5 => left + (start.0 + end.0) / 2.0 - w / 2.0,
-        None => left + start.0,
+        Some(x) => x,
+        None if (start.y - end.y).abs() < 0.5 => (start.x + end.x) / 2.0 - w / 2.0,
+        None => start.x,
     };
     let x = x.min(area.right() - w - 8.0).max(area.x + 8.0).round();
-    let above = top + start.1 - OFFSET - h;
+    let above = start.y - OFFSET - h;
     let y = if above >= area.y + 4.0 {
         above
     } else {
-        top + end.1 + end.2 + OFFSET
+        end.bottom() + OFFSET
     };
     if y > area.bottom() || y + h < area.y {
         return;

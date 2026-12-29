@@ -746,3 +746,95 @@ fn remote_default_server_dir_and_env_round_trip() {
     assert_eq!(reparsed.remote_server_dir, config.remote_server_dir);
     assert_eq!(reparsed.remote_env, config.remote_env);
 }
+
+#[test]
+fn open_editors_config_round_trip() {
+    let text = r#"{
+        "editor": {
+            "openEditors": true,
+            "openEditorsPosition": "right"
+        }
+    }"#;
+    let (config, problems) = Config::parse(text);
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(config.open_editors, Some(true));
+    assert_eq!(config.open_editors_position, Some(OutlinePosition::Right));
+
+    let (reparsed, reparsed_problems) = Config::parse(&config.to_json());
+    assert!(reparsed_problems.is_empty(), "{reparsed_problems:?}");
+    assert_eq!(reparsed.open_editors, config.open_editors);
+    assert_eq!(reparsed.open_editors_position, config.open_editors_position);
+}
+
+#[test]
+fn files_encoding_and_fallbacks_round_trip() {
+    let text = r#"{
+        "files": {
+            "encoding": "gb2312",
+            "fallbackEncodings": ["gb18030", "shift-jis", "utf-8", "bogus"]
+        }
+    }"#;
+    let (config, problems) = Config::parse(text);
+    assert_eq!(config.files_encoding.as_deref(), Some("GBK"));
+    assert_eq!(
+        config.files_fallback_encodings,
+        Some(vec!["gb18030".to_owned(), "Shift_JIS".to_owned()])
+    );
+    assert_eq!(problems.len(), 2, "{problems:?}");
+
+    let (reparsed, reparsed_problems) = Config::parse(&config.to_json());
+    assert!(reparsed_problems.is_empty(), "{reparsed_problems:?}");
+    assert_eq!(reparsed.files_encoding, config.files_encoding);
+    assert_eq!(
+        reparsed.files_fallback_encodings,
+        config.files_fallback_encodings
+    );
+}
+
+#[test]
+fn code_actions_on_save_resolve_and_round_trip() {
+    let user_text = r#"{
+        "format": {
+            "codeActionsOnSave": {
+                "source.fixAll": "explicit",
+                "JavaScript": {
+                    "source.removeUnusedImports.ts": "always",
+                    "source.fixAll": "never"
+                }
+            }
+        }
+    }"#;
+    let (user, problems) = Config::parse(user_text);
+    assert!(problems.is_empty(), "{problems:?}");
+
+    let project_text = r#"{
+        "format": {
+            "codeActionsOnSave": {
+                "rust": { "source.fixAll": "never" }
+            }
+        }
+    }"#;
+    let (project, p_problems) = Config::parse(project_text);
+    assert!(p_problems.is_empty(), "{p_problems:?}");
+
+    let js = CodeActionsOnSave::resolve(
+        &user.code_actions_on_save,
+        Some(&project.code_actions_on_save),
+        "javascript",
+    );
+    assert_eq!(js.get("source.fixAll"), Some(&CodeActionOnSave::Never));
+    assert_eq!(
+        js.get("source.removeUnusedImports.ts"),
+        Some(&CodeActionOnSave::Always)
+    );
+    let rs = CodeActionsOnSave::resolve(
+        &user.code_actions_on_save,
+        Some(&project.code_actions_on_save),
+        "rust",
+    );
+    assert_eq!(rs.get("source.fixAll"), Some(&CodeActionOnSave::Never));
+
+    let (reparsed, reparsed_problems) = Config::parse(&user.to_json());
+    assert!(reparsed_problems.is_empty(), "{reparsed_problems:?}");
+    assert_eq!(reparsed.code_actions_on_save, user.code_actions_on_save);
+}

@@ -52,8 +52,9 @@ impl App {
             Setting::ItalicComments => self.italic_comments(),
             Setting::WheelZoom => self.config.wheel_zoom != Some(false),
             Setting::HttpResponseBeside => self.config.http_split_response == Some(true),
-            Setting::OpenPlacesBeside => self.config.open_places_beside != Some(false),
+            Setting::OpenPlacesBeside => self.places_open_beside_on_click(),
             Setting::Outline => self.config.outline != Some(false),
+            Setting::OpenEditors => self.open_editors_enabled(),
             Setting::LineNumbers => self.line_numbers_shown(),
             Setting::DiffInline => self.config.diff_inline == Some(true),
             Setting::DiffAlign => self.config.diff_align_unchanged == Some(true),
@@ -72,11 +73,13 @@ impl App {
             Setting::SmoothScrolling => self.smooth_scrolling(),
             Setting::CompactFolders => self.config.compact_folders != Some(false),
             Setting::TreeDetails => self.tree_details(),
+            Setting::TreeGitStatus => self.config.tree_show_git_status != Some(false),
             Setting::TreeStickyScroll => self.config.tree_sticky_scroll != Some(false),
             Setting::TreeIndentGuides => self.config.tree_show_indent_guides != Some(false),
             Setting::ExpandLongNames => !self.long_names_in_tooltip(),
             Setting::AutoReveal => self.auto_reveal(),
             Setting::ConfirmDragAndDrop => self.config.confirm_drag_and_drop != Some(false),
+            Setting::ConfirmDelete => self.config.confirm_delete != Some(false),
             Setting::PreviewOnClick => self.config.preview_on_click == Some(true),
             Setting::RemoteImages => self.config.markdown_remote_images != Some(false),
             Setting::MarkdownFitTables => self.config.markdown_fit_tables == Some(true),
@@ -121,7 +124,9 @@ impl App {
             Setting::RemoteModule => self.remote_enabled(),
             Setting::PluginsModule => self.plugins_enabled(),
             Setting::PluginCheckUpdates => self.config.plugins_check_updates != Some(false),
-            Setting::Plugin(index) | Setting::PluginHeader(index) => self.plugin_on(index),
+            Setting::Plugin(index) | Setting::PluginHeader(index) => {
+                self.plugin_on(index) || self.plugin_tools_only(index)
+            }
             Setting::PluginOwnSettings(plugin) => self.plugin_settings_own(plugin),
             Setting::PluginFilePage(_, row) => (self.settings.listed.plugin_file_page(row))
                 .is_some_and(|line| self.state.file_page_on(&line.plugin, &line.page)),
@@ -165,7 +170,7 @@ impl App {
         self.settings_set_switch(Setting::Outline, !self.switch_on(Setting::Outline));
     }
 
-    pub(super) fn settings_set_switch(&mut self, setting: Setting, on: bool) {
+    pub(in crate::app) fn settings_set_switch(&mut self, setting: Setting, on: bool) {
         if !on && matches!(setting, Setting::PluginsModule) {
             self.after_page_messages(None, None, |app| {
                 app.apply_switch(Setting::PluginsModule, false)
@@ -180,6 +185,9 @@ impl App {
             return;
         }
         self.vim_forget_option(setting);
+        let open_editors_was_shown =
+            setting == Setting::OpenEditors && !on && self.open_editors_tab_shown();
+        let outline_was_shown = setting == Setting::Outline && !on && self.outline_tab_shown();
         match setting {
             Setting::TrimTrailingWhitespace => {
                 self.config.files_trim_trailing_whitespace = Some(on)
@@ -255,6 +263,14 @@ impl App {
             Setting::HttpResponseBeside => self.config.http_split_response = Some(on),
             Setting::OpenPlacesBeside => self.config.open_places_beside = Some(on),
             Setting::Outline => self.config.outline = Some(on),
+            Setting::OpenEditors => {
+                self.config.open_editors = Some(on);
+                self.panels.open_editors.visible = on;
+                self.panels.open_editors.motion = None;
+                if on {
+                    self.panels.open_editors.collapsed = false;
+                }
+            }
             Setting::LineNumbers => self.config.line_numbers = Some(on),
             Setting::DiffInline => self.config.diff_inline = Some(on),
             Setting::DiffAlign => self.config.diff_align_unchanged = Some(on),
@@ -273,10 +289,12 @@ impl App {
             Setting::SmoothScrolling => self.config.smooth_scrolling = Some(on),
             Setting::CompactFolders => self.config.compact_folders = Some(on),
             Setting::TreeDetails => self.config.tree_show_details = Some(on),
+            Setting::TreeGitStatus => self.config.tree_show_git_status = Some(on),
             Setting::TreeStickyScroll => self.config.tree_sticky_scroll = Some(on),
             Setting::TreeIndentGuides => self.config.tree_show_indent_guides = Some(on),
             Setting::AutoReveal => self.config.tree_auto_reveal = Some(on),
             Setting::ConfirmDragAndDrop => self.config.confirm_drag_and_drop = Some(on),
+            Setting::ConfirmDelete => self.config.confirm_delete = Some(on),
             Setting::PreviewOnClick => self.config.preview_on_click = Some(on),
             Setting::RemoteImages => self.config.markdown_remote_images = Some(on),
             Setting::MarkdownFitTables => self.config.markdown_fit_tables = Some(on),
@@ -409,19 +427,45 @@ impl App {
         }
         if matches!(
             setting,
-            Setting::Minimap | Setting::LineNumbers | Setting::StatusBar | Setting::Outline
+            Setting::Minimap
+                | Setting::LineNumbers
+                | Setting::StatusBar
+                | Setting::Outline
+                | Setting::OpenEditors
         ) {
             self.relayout();
         }
-        // 关掉大纲时焦点在大纲上的，交给文件树（大纲在辅助栏中时交给编辑区）。
-        if setting == Setting::Outline && !on && self.focus == Focus::Outline {
-            let docked = self.config.outline_position.unwrap_or_default();
-            let focus = if docked == winc_config::OutlinePosition::Sidebar {
-                Focus::Tree
-            } else {
-                Focus::Editor
-            };
-            self.set_focus(focus);
+        if setting == Setting::OpenEditors {
+            if on && self.open_editors_docked() {
+                self.show_open_editors_tab();
+            } else if !on {
+                self.panels.open_editors.in_panel = false;
+                if open_editors_was_shown {
+                    let dock = self.aux_tab_dock(crate::app::AuxTab::OpenEditors);
+                    self.after_aux_tab_closed(dock);
+                }
+            }
+        }
+        // 关掉大纲时清理辅助栏标签并把焦点移出大纲。
+        if setting == Setting::Outline {
+            if on && self.outline_docked() {
+                self.show_outline_tab();
+            } else if !on {
+                self.panels.outline.in_panel = false;
+                if outline_was_shown {
+                    let dock = self.aux_tab_dock(crate::app::AuxTab::Outline);
+                    self.after_aux_tab_closed(dock);
+                }
+                if self.focus == Focus::Outline {
+                    let docked = self.config.outline_position.unwrap_or_default();
+                    let focus = if docked == winc_config::OutlinePosition::Sidebar {
+                        Focus::Tree
+                    } else {
+                        Focus::Editor
+                    };
+                    self.set_focus(focus);
+                }
+            }
         }
         if matches!(setting, Setting::DiffInline | Setting::DiffAlign) {
             self.apply_diff_layout();

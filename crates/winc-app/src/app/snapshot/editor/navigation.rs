@@ -2,7 +2,7 @@
 //! 后退与前进、快捷键、编辑命令，以及粘滞滚动。
 
 use super::*;
-use crate::app::editor::definition::PlacesKind;
+use crate::app::editor::definition::{PlacesKind, local_place};
 
 /// 将光标放在当前文档中 `word` 第 `nth` 次出现（从 0 起）的位置，偏移为词首之后 1 个字符。
 fn caret_on(app: &mut App, word: &str, nth: usize) {
@@ -220,56 +220,42 @@ fn definition_search_scopes_to_related_languages_and_skips_unrelated_assets() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `editor.openPlacesBeside` 控制单击位置浮窗中的结果是否拆屏到旁边窗格，Alt 单击始终在旁边打开。
+/// 单击用法默认在当前窗格打开。按住 Alt 单击时，无论设置如何都在旁边窗格打开。
 #[test]
 fn open_places_beside_controls_clicking_a_places_row() {
-    let dir = sample_folder("places-click-beside");
-    let main = dir.join("main.rs");
-    let first = dir.join("first.rs");
-    let second = dir.join("second.rs");
-    std::fs::write(&main, "fn run() {\n    target();\n}\n").unwrap();
-    std::fs::write(&first, "pub fn target() {}\n").unwrap();
-    std::fs::write(&second, "pub fn target() {}\n").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.rs");
+    std::fs::write(&main, "fn run() {}\n").unwrap();
+    let usage = "run();\n";
+    let text = ropey::Rope::from_str(usage);
+    let items = ["first.rs", "second.rs"].map(|file| {
+        let path = dir.path().join(file);
+        std::fs::write(&path, usage).unwrap();
+        local_place(&path, file, &text, 0, 0, 3)
+    });
 
-    let click_first_row = |app: &mut App, alt: bool| {
-        caret_on(app, "target", 0);
-        app.go_to_definition();
-        app.poll_definitions();
-        assert!(app.overlays.picker.places().is_some());
-        paint(app);
-        let parts = crate::app::workspace::picker::picker_parts(app, app.layout.picker);
-        let row = parts.row(0, app.overlays.picker.scroll);
-        app.pointer.modifiers = if alt {
-            ModifiersState::ALT
-        } else {
-            ModifiersState::empty()
-        };
-        click(app, (row.x + 12.0, row.y + row.h / 2.0));
-        app.pointer.modifiers = ModifiersState::empty();
-    };
+    let mut app = app_with(&main, false);
+    let origin = app.editor.panes.focused;
+    let plain = ModifiersState::empty();
+    for (setting, modifiers, beside) in [
+        (None, plain, false),
+        (Some(false), plain, false),
+        (Some(false), ModifiersState::ALT, true),
+        (Some(true), plain, true),
+        (Some(true), ModifiersState::ALT, true),
+    ] {
+        app.config.open_places_beside = setting;
+        app.show_places(PlacesKind::Usages, "run".into(), items.to_vec());
+        let parts = crate::app::workspace::picker::picker_parts(&app, app.layout.picker);
+        let row = parts.row(1, app.overlays.picker.scroll);
+        app.pointer.modifiers = modifiers;
+        click(&mut app, (row.x + 12.0, row.y + row.h / 2.0));
+        app.pointer.modifiers = plain;
 
-    // 关闭开关后：普通单击留在当前窗格，不拆屏；Alt 单击仍在旁边窗格打开。
-    let mut app = app_with(&dir, false);
-    app.config.open_places_beside = Some(false);
-    app.open_path(&main);
-    click_first_row(&mut app, false);
-    assert!(!app.editor.panes.is_split());
-    assert!(matches!(
-        active_name(&app).as_str(),
-        "first.rs" | "second.rs"
-    ));
-
-    app.open_path(&main);
-    click_first_row(&mut app, true);
-    assert!(app.editor.panes.is_split());
-
-    // 恢复默认（开启）：回到单窗格后，普通单击拆屏到旁边窗格。
-    app.close_tab(app.editor.active.unwrap());
-    assert!(!app.editor.panes.is_split());
-    app.config.open_places_beside = None;
-    app.open_path(&main);
-    click_first_row(&mut app, false);
-    assert!(app.editor.panes.is_split());
-
-    let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(active_name(&app), "second.rs");
+        let panes = &app.editor.panes;
+        assert_eq!(panes.is_split(), beside, "{setting:?} {modifiers:?}");
+        assert_eq!(panes.focused != origin, beside);
+        app.close_tab(app.editor.active.unwrap());
+    }
 }

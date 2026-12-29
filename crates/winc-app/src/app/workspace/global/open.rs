@@ -15,17 +15,23 @@ impl App {
         self.panels.global.open_only || self.editor.workspace.is_none()
     }
 
-    /// 返回只在打开的文件中搜索时（[`App::searches_open_only`]）的范围：有路径的文档（有未保存
-    /// 修改时附带当前内容）和未命名的文档。终端、差异、日志、输出等不是文件内容的标签不在其中。
-    ///
-    /// 内容共享持有，不复制；耗时与打开的标签数有关。
-    pub(in crate::app::workspace) fn open_search_documents(
+    /// 搜索和计算打开文件的摘要时，排除终端、差异、日志、输出等非文件标签。
+    pub(in crate::app::workspace) fn searchable_documents(
         &self,
+    ) -> impl Iterator<Item = &Document> {
+        self.editor
+            .documents
+            .iter()
+            .filter(|d| !d.terminal && d.title.is_none() && d.edits_text())
+    }
+
+    /// 有路径的文档只在内容有改动时附带文本；未命名文档始终按内存中的内容搜索。
+    pub(in crate::app::workspace) fn open_search_documents<'a>(
+        docs: impl IntoIterator<Item = &'a Document>,
     ) -> (Vec<(PathBuf, Option<Rope>)>, Vec<Untitled>) {
         let mut files = Vec::new();
         let mut untitled = Vec::new();
-        let docs = self.editor.documents.iter();
-        for doc in docs.filter(|d| !d.terminal && d.title.is_none() && d.edits_text()) {
+        for doc in docs {
             match &doc.path {
                 Some(path) => {
                     let rope = doc.is_dirty().then(|| doc.text().rope().cloned());

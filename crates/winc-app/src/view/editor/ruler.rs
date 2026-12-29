@@ -13,7 +13,7 @@ use winc_layout::hscrollbar_thumb;
 ///
 /// `index` 超出 `documents` 的范围时 panic。
 pub(super) fn draw_editor_scrollbar(app: &mut App, frame: &mut Frame<'_>, index: usize) {
-    let searched = app.bars.search.document() == Some(app.editor.documents[index].id);
+    let searched = app.bars.search.is_for(&app.editor.documents[index]);
     let show_matches = (app.layout.search.h > 0.0 || app.vim_highlights()) && searched;
     // 重命名时标注服务器给出的各处出现，不标注选中文字的其他出现。
     let renamed = app.lsp_rename_marks(&app.editor.documents[index]);

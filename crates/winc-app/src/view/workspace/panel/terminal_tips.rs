@@ -110,6 +110,10 @@ pub(super) fn header_tip(app: &App, hit: HeaderHit) -> Option<(Rect, String)> {
             let rect = app.terminal_hovered_hit(hit)?;
             Some((rect, t!("workspace-outline-move-sidebar").to_owned()))
         }
+        hit @ HeaderHit::AuxClose(crate::app::AuxTab::OpenEditors) => {
+            let rect = app.terminal_hovered_hit(hit)?;
+            Some((rect, t!("workspace-outline-move-sidebar").to_owned()))
+        }
         hit @ HeaderHit::SearchDialog => {
             let rect = app.terminal_hovered_hit(hit)?;
             let name = t!("workspace-search-tool-open-dialog");
@@ -135,7 +139,6 @@ pub(super) fn header_tip(app: &App, hit: HeaderHit) -> Option<(Rect, String)> {
             let rect = app.terminal_hovered_hit(hit)?;
             let label = match button {
                 RunButton::Menu => t!("terminal-run-select").to_owned(),
-                RunButton::Start if app.run.list.is_empty() => t!("terminal-run-add").to_owned(),
                 RunButton::Start if app.run_config_running() => {
                     with_key(t!("terminal-run-again"), Some(Action::RunConfiguration))
                 }

@@ -83,7 +83,7 @@ const PREFETCH: usize = 100;
 ///
 /// 取自调参：更早的跳转极少再被回退到。
 const LOG_HISTORY: usize = 100;
-/// 显示「正在读取…」之前等待详情返回的时长。
+/// 显示读取提示之前等待日志或详情返回的时长（毫秒）。
 ///
 /// 取自调参：详情通常在数十毫秒内返回，等待该时长可避免提示出现后立即被结果替换而闪烁。
 const LOADING_DELAY: Duration = Duration::from_millis(300);
@@ -321,9 +321,13 @@ enum Loaded {
         generation: u64,
         result: Result<Vec<Commit>, String>,
         stream: Option<RepositoryLog>,
-        unmerged: Option<std::collections::HashSet<String>>,
-        /// 第一批提交（`skip == 0`）的实际耗时，用于判断是否提示建立 `commit-graph` 索引。
-        elapsed: Option<Duration>,
+    },
+    /// 首批提交交回后补上的分支合并标记和建立索引的建议。
+    LogMetadata {
+        doc: DocumentId,
+        generation: u64,
+        unmerged: Option<HashSet<String>>,
+        suggest_graph: bool,
     },
     /// 在后台为本地仓库建立 `commit-graph` 索引的结果。
     CommitGraph {
@@ -504,6 +508,8 @@ pub(crate) struct LogState {
     ///
     /// 只过滤分支面板里的树，不改提交列表的筛选条件；所有日志标签共用。
     pub branch_filter: TextField,
+    /// 当前分支搜索结果中手动收起的分组和目录。
+    filtered_branch_folders: HashSet<(bool, String)>,
     /// 打开文件差异的标签；依次查看多个文件时只占用一个标签。
     preview: Option<DocumentId>,
     /// 当前预览对应的提交及文件列表，独立于日志中后来选中的提交。
@@ -636,7 +642,7 @@ pub(crate) struct LogState {
     /// 读取期间由后台任务持有，返回后再放回此处；重新读取、读取完毕或关闭标签时移除，
     /// `git` 进程随之结束。
     streams: HashMap<DocumentId, (u64, RepositoryLog)>,
-    /// 各日志标签当前的 `git log`（读取中的或保留在 `streams` 中的）的取消句柄。
+    /// 各日志标签当前的 `git log` 与随后查询分支合并标记的 `git rev-list` 共用的取消句柄。
     ///
     /// 条件变了而后台仍在读取作废的一批时取消，不必等它读完这一批（按说明筛选时可能要走完整段
     /// 历史）才按新的条件读取。
@@ -709,6 +715,7 @@ impl Default for LogState {
             results: channel(),
             filter: TextField::default(),
             branch_filter: TextField::default(),
+            filtered_branch_folders: HashSet::new(),
             preview: None,
             tree: None,
             diff_request: 0,
@@ -867,8 +874,10 @@ impl App {
                     .log_doc()
                     .and_then(|d| d.log.as_deref()?.selected_oid().map(str::to_owned));
                 if let Some(oid) = oid {
-                    self.flash(t!("git-log-copied-oid", commit = short(&oid)));
-                    self.set_clipboard(oid, false);
+                    let message = t!("git-log-copied-oid", commit = short(&oid));
+                    if self.try_copy_text(oid) {
+                        self.flash(message);
+                    }
                 }
             }
             LogTarget::CopyRef(i) => {

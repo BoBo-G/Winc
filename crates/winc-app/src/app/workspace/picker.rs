@@ -411,9 +411,10 @@ impl App {
         };
         let editor = self.layout.editor;
         let w = PLACES_WIDTH.min(editor.w - 24.0).max(0.0);
-        let chrome = BAR_HEIGHT + 2.0 * PICKER_PAD + PLACES_FOOTER;
-        let fit = |space: f32| ((space - chrome) / PICKER_ROW).floor().max(0.0) as usize;
         let hits = self.overlays.picker.hits.len();
+        let footer = if hits == 0 { 0.0 } else { PLACES_FOOTER };
+        let chrome = BAR_HEIGHT + 2.0 * PICKER_PAD + footer;
+        let fit = |space: f32| ((space - chrome) / PICKER_ROW).floor().max(0.0) as usize;
         let wanted = hits.clamp(1, PICKER_MAX_ROWS);
         let line_h = self.fonts.line_height;
         let (most, least) = PREVIEW_LINES;
@@ -868,20 +869,24 @@ impl App {
         }
     }
 
-    /// 上下移动选中项，`down` 为 `true` 时向下；到达两端后停止，不绕回。
+    /// 上下移动选中项，`down` 为 `true` 时向下。命令面板的首尾两项可以互相跳转。
     pub(in crate::app) fn picker_move(&mut self, down: bool) {
-        if self.overlays.picker.hits.is_empty() {
+        let len = self.overlays.picker.hits.len();
+        if len == 0 {
             return;
         }
 
-        let last = self.overlays.picker.hits.len() - 1;
+        let selected = self.overlays.picker.selected;
         self.overlays.picker.default = None;
         self.overlays.picker.selected = if self.picker_lists_branches() {
             self.branch_picker_step(down)
+        } else if self.picker_lists_commands() {
+            let step = if down { 1 } else { len - 1 };
+            (selected + step) % len
         } else if down {
-            (self.overlays.picker.selected + 1).min(last)
+            (selected + 1).min(len - 1)
         } else {
-            self.overlays.picker.selected.saturating_sub(1)
+            selected.saturating_sub(1)
         };
 
         self.picker_reveal();
@@ -1023,7 +1028,7 @@ impl App {
     ///
     /// 已有旧表时保留旧表，新表建好之前面板仍可使用，不会变空。测试中没有事件循环，同步建立。
     fn build_index(&mut self, root: &Path) {
-        if !watch::watch_enabled(&self.config, root) {
+        if !self.workspace_watch_enabled() {
             return;
         }
         let extra = self.extra_folders();
@@ -1048,13 +1053,22 @@ pub(crate) fn picker_span(app: &App) -> f32 {
     picker_parts(app, app.picker_rect()).list.h
 }
 
-/// 返回卡片 `card` 的各部件：列出位置（定义、用法、书签）时是带底栏的位置浮窗，否则是快速
-/// 打开面板。
+/// 位置浮窗没有匹配项时只留一行提示。有匹配项时即使放不下预览，也要保留路径底栏。
+pub(crate) fn places_parts(card: Rect, hits: &[usize], preview: f32) -> PickerParts {
+    if hits.is_empty() {
+        PickerParts::new(card)
+    } else {
+        PickerParts::places(card, preview)
+    }
+}
+
+/// 返回卡片 `card` 的各部件。
 ///
 /// 绘制、点击和滚动都用这里的几何。
 pub(crate) fn picker_parts(app: &App, card: Rect) -> PickerParts {
-    if app.overlays.picker.places().is_some() {
-        PickerParts::places(card, app.overlays.picker.preview.1)
+    let picker = &app.overlays.picker;
+    if picker.places().is_some() {
+        places_parts(card, &picker.hits, picker.preview.1)
     } else if app.picker_is_git() {
         use crate::app::git::branch::picker::GIT_PICKER_ACTIONS;
         let actions = if app.picker_has_actions() {
@@ -1299,6 +1313,8 @@ pub struct Picker {
     pub(in crate::app) mode: PickerMode,
     /// 正在列出的插件来源，没有列出来源时为 `None`。
     pub(crate) source: Option<crate::app::plugins::pickers::SourceList>,
+    /// 书签列表生成时的摘要，移除前用于核对目标。
+    pub(in crate::app) bookmark_digest: u64,
     /// 位置浮窗中选中处的代码预览和预览区的高度（逻辑像素），高度为 0 时不显示。
     pub(crate) preview: (Preview, f32),
     /// 日志多选筛选器中尚未应用的候选项与选择。
@@ -1307,6 +1323,8 @@ pub struct Picker {
     pub(crate) tab_windows: Option<TabWindows>,
     /// 表单选择器中改变过的目录展开状态，与其他分支选择器各自保存。
     pub(in crate::app) form_branch_folders: std::collections::HashSet<(bool, String)>,
+    /// 当前筛选结果中手动收起的分支组和目录，不改变清空筛选后的展开状态。
+    pub(in crate::app) filtered_branch_folders: std::collections::HashSet<(bool, String)>,
     /// 分支选择器、位置选择器的展开位置。
     pub(crate) anchor: GitAnchor,
     /// 「与分支比较…」选中的仓库根目录与文件路径，选择分支后用于打开差异；两者相同时比较整个
@@ -1349,10 +1367,12 @@ impl Default for Picker {
             scroll: 0.0,
             symbols: None,
             mode: PickerMode::Text,
+            bookmark_digest: 0,
             preview: Default::default(),
             log_choices: None,
             tab_windows: None,
             form_branch_folders: Default::default(),
+            filtered_branch_folders: Default::default(),
             anchor: GitAnchor::Branch,
             compare_file: None,
             height: None,

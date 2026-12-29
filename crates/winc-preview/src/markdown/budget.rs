@@ -24,9 +24,15 @@ impl SourceMap {
     }
 }
 
-pub(super) fn build(text: &str, options: Options, limit: usize) -> Option<Builder<'_>> {
+pub(super) fn build<'s>(
+    text: &'s str,
+    options: Options,
+    limit: usize,
+    elements: Option<&'s mut Vec<Range<usize>>>,
+) -> Option<Builder<'s>> {
     let mut builder = Builder {
         source: text,
+        elements,
         options,
         ..Builder::default()
     };
@@ -88,7 +94,7 @@ pub fn parse_bounded_at(
     if limit == 0 || bytes < size_of::<Block>() {
         return None;
     }
-    let mut builder = build(text, SoftBreaks::Joined.into(), limit)?;
+    let mut builder = build(text, SoftBreaks::Joined.into(), limit, None)?;
     let main = builder.finish_blocks(text);
     let mut blocks = builder.root;
     shrink::shrink(&mut blocks);

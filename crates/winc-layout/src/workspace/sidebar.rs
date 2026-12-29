@@ -51,7 +51,7 @@ pub const TREE_NAME_MIN: f32 = 48.0;
 /// 和箭头的右边界，工具栏不会越过该边界。
 pub fn tree_tools(header: Rect, name_right: f32) -> (Vec<(Rect, TreeTool)>, Option<Rect>) {
     let right = header.right() - 8.0;
-    let room = ((right - name_right) / BUTTON_SMALL).floor().max(0.0) as usize;
+    let room = toolbar_slots(header, name_right);
     let all = TreeTool::ALL.len();
     let button = |i, count| toolbar_button(header, right, i, count);
 
@@ -97,6 +97,34 @@ pub fn folding_tools(
 
     let more = (more > 0.0).then(|| toolbar_button(header, right, 0, 1));
     (tools, more)
+}
+
+fn toolbar_slots(header: Rect, name_right: f32) -> usize {
+    ((header.right() - 8.0 - name_right) / BUTTON_SMALL)
+        .floor()
+        .max(0.0) as usize
+}
+
+/// 侧栏标题行的工具按钮。放不下时末格留给菜单，其余按钮的矩形为空，绘制与命中共用。
+/// Git 的菜单始终可见，搜索菜单仅在有收起的按钮时显示。
+pub fn sidebar_tools<T: Copy, const N: usize>(
+    header: Rect,
+    name_right: f32,
+    actions: [T; N],
+    more: Option<T>,
+) -> [(Rect, T); N] {
+    let count = toolbar_slots(header, name_right).max(1).min(N);
+    std::array::from_fn(|i| {
+        if i >= count {
+            return (Rect::default(), actions[i]);
+        }
+        let tool = if i + 1 == count && count < N {
+            more.unwrap_or(actions[N - 1])
+        } else {
+            actions[i]
+        };
+        (toolbar_button(header, header.right() - 8.0, i, count), tool)
+    })
 }
 
 /// 返回右对齐于 `right` 的一排 `count` 个工具栏按钮中第 `i` 个（从 0 起）的位置，在 `bar`

@@ -56,6 +56,9 @@ git-branch-compare-with-current = Compare with Current Branch
 git-open-in-browser = Open in Browser
 git-copy-web-link = Copy Web Link
 git-web-link-copied = Copied web link
+git-web-link-copied-modified = Copied web link (file has local changes; line numbers may differ)
+git-web-link-no-remote = This repository has no remote web URL
+git-web-link-untracked = File is not in the current commit
 git-web-link-failed = Couldn’t open the browser ({ $error })
 git-history-group = Commit History
 git-history-more = View Earlier Commits in Log
@@ -529,6 +532,7 @@ git-force-push-multi-confirm = Force push { $count ->
 }?
 git-force-push-multi-confirm-detail = Each selected repository’s remote branch will be overwritten using --force-with-lease, failing safely if the remote has new commits.
 git-fetch-others-failed = Fetch failed in some repositories: { $failed }
+git-push-form-review = Send to Gerrit for review
 git-push-form-tags = Push tags
 git-push-form-tags-hint = All local tags
 git-push-form-force = Force push

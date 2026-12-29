@@ -175,12 +175,14 @@ impl App {
     }
 
     /// `⌥` 单击：在 `pos`（字符偏移）处添加光标；点在已有的光标或选区上时移除该光标或选区。
-    pub(in crate::app) fn toggle_cursor(&mut self, pos: usize) {
-        if let Some(doc) = self.text_document() {
-            doc.toggle_cursor(pos);
-            doc.goal_cell = None;
-        }
+    pub(in crate::app) fn toggle_cursor(&mut self, pos: usize) -> bool {
+        let Some(doc) = self.text_document() else {
+            return false;
+        };
+        let added = doc.toggle_cursor(pos);
+        doc.goal_cell = None;
         self.cursors_changed();
+        added
     }
 
     /// `⌥` 双击、三击：把 `pos`（字符偏移）处的词或整行添加为选区，继续按住拖动时按 `unit` 扩展。

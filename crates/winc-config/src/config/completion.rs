@@ -237,7 +237,12 @@ impl ConfigFile {
             ["lsp", "servers", _, "initializationOptions"] => {
                 &["{}", "[]", "\"\"", "true", "false", "0", "null"]
             }
-            ["lsp", "servers", _, "env", _] if !project => Hint::String.choices(),
+            ["lsp", "servers", _, "commandsOnSave"] if !project => Hint::Array.choices(),
+            ["lsp", "servers", _, "env", _] | ["lsp", "servers", _, "commandsOnSave", "[]"]
+                if !project =>
+            {
+                Hint::String.choices()
+            }
             ["lsp", "servers", _, key] if server_fields.contains(key) => Hint::Object.choices(),
             ["editor", "extensionLanguages", _] | ["format", "onSaveExclude", "[]"] => {
                 return strings(range, languages());

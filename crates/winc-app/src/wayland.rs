@@ -227,3 +227,72 @@ impl Wayland {
         Some(exported)
     }
 }
+
+/// 在 Cutefish 的 Wayland 会话中直接提供 UTF-8 文本，绕过 X11 选择目标的别名转换。
+/// 系统没有安装 wl-clipboard 或合成器未响应时，调用方继续使用常规剪贴板后端。
+#[cfg(all(target_os = "linux", not(test)))]
+pub(crate) fn copy_cutefish_text(text: &str) -> bool {
+    use std::io::{ErrorKind, Write};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| {
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
+            && ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP"]
+                .iter()
+                .any(|key| {
+                    std::env::var(key).is_ok_and(|value| {
+                        value
+                            .split(':')
+                            .any(|name| name.eq_ignore_ascii_case("cutefish"))
+                    })
+                })
+    }) {
+        return false;
+    }
+
+    // 只向系统安装的程序写入标准输入，剪贴板内容不进入参数、环境变量或临时文件。
+    let Ok((mut writer, input)) = UnixStream::pair() else {
+        return false;
+    };
+    let Ok(mut child) = Command::new("/usr/bin/wl-copy")
+        .args(["--type", "text/plain;charset=utf-8"])
+        .stdin(OwnedFd::from(input))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    // 写入和退出共用半秒上限。由内核等待缓冲区可写，避免大段文本按固定间隔分批发送。
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut remaining = text.as_bytes();
+    while !remaining.is_empty() {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() || writer.set_write_timeout(Some(timeout)).is_err() {
+            break;
+        }
+        match writer.write(remaining) {
+            Ok(0) => break,
+            Ok(n) => remaining = &remaining[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    if remaining.is_empty() {
+        drop(writer);
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+                Err(_) => break,
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}

@@ -211,9 +211,9 @@ fn approved_plugins_round_trip_empty_permissions() {
     assert_eq!(parsed.plugin_grants("acme.theme", "1.1.0", &[]), None);
 }
 
-/// 版本变化后再次批准时，仍声明的已撤销权限保持撤销，新声明的权限被授予。
+/// 再次批准时保留已撤销和待允许的权限，只授予新声明的权限。
 #[test]
-fn approving_again_keeps_revoked_permissions() {
+fn restoring_tools_keeps_full_approval_and_permission_decisions() {
     use crate::plugin::Permission;
     let (git, make) = (
         Permission::Program("git".into()),
@@ -221,13 +221,22 @@ fn approving_again_keeps_revoked_permissions() {
     );
     let mut state = State::default();
     let first = std::slice::from_ref(&git);
-    state.approve_plugin("acme.cpp", "1.0.0", first);
-    state.set_plugin_grant("acme.cpp", "1.0.0", first, &git, false);
-    let declared = [git.clone(), make.clone()];
-    state.approve_plugin("acme.cpp", "1.1.0", &declared);
+    let id = "winc.c-cpp";
+    state.approve_plugin(id, "1.0.0", first);
+    state.set_plugin_grant(id, "1.0.0", first, &git, false);
+    let pending = Permission::Program("clang".into());
+    let tools = [git.clone(), pending.clone()];
+    state.approve_plugin_tools(id, "1.0.1", &tools);
+    assert!(state.plugin_approved(id.into(), "1.0.1", &tools, false));
+    let declared = [git, pending.clone(), make.clone()];
+    state.approve_plugin(id, "1.1.0", &declared);
     assert_eq!(
-        state.plugin_grants("acme.cpp", "1.1.0", &declared),
+        state.plugin_grants(id, "1.1.0", &declared),
         Some(&[make][..])
+    );
+    assert_eq!(
+        state.plugin_pending(id, "1.1.0", &declared),
+        Some(&[pending][..])
     );
 }
 

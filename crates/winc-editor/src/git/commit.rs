@@ -433,6 +433,34 @@ impl Git {
         self.run(&mut command, SHOW_TIMEOUT, cancel).is_ok()
     }
 
+    /// 返回仓库当前的 `HEAD` 提交号（前提是相对路径 `relative` 已存在于 `HEAD` 提交树中）。
+    /// 未初始化提交或文件尚未提交到 `HEAD` 时返回 `Ok(None)`。
+    ///
+    /// # Errors
+    ///
+    /// `git ls-tree` 执行失败或被取消时返回错误说明。
+    pub fn head_oid_for_file(
+        &self,
+        root: &Path,
+        relative: &str,
+        cancel: &Cancel,
+    ) -> Result<Option<String>, String> {
+        let mut head = self.command(root);
+        head.args(["rev-parse", "--verify", "--quiet", "HEAD"]);
+        let Ok(stdout) = self.run(&mut head, SHOW_TIMEOUT, cancel) else {
+            return Ok(None);
+        };
+        let oid = String::from_utf8_lossy(&stdout).trim().to_owned();
+        if oid.is_empty() {
+            return Ok(None);
+        }
+        let mut tree = self.command(root);
+        tree.args(["--literal-pathspecs", "ls-tree", "--name-only", &oid, "--"]);
+        tree.arg(relative);
+        let listed = self.run(&mut tree, SHOW_TIMEOUT, cancel)?;
+        Ok((!listed.is_empty()).then_some(oid))
+    }
+
     /// 读最近 `commits` 个提交：其他作者（`名字 <邮箱>`，按 `.mailmap` 归并，最近的在前，不重复，
     /// 不含仓库配置的当前用户）和当前用户自己写的提交信息（最近的在前，不重复，最多 `own` 条）。
     ///

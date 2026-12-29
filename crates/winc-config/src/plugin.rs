@@ -56,7 +56,7 @@ pub use discover::{
     Browse, Discover, MAX_CHOICE_CHARS, MAX_DISCOVER_PATTERNS, MAX_DISCOVERED, SystemList,
     SystemText, glob_matches, parse_discovered_line,
 };
-pub use file_icons::{FileIcon, MAX_FILE_ICON_NAMES};
+pub use file_icons::{DirectoryIcon, FileIcon, MAX_FILE_ICON_NAMES};
 pub use git::{PluginGitUrlError, valid_git_url, validate_git_url};
 pub use icons::BUILTIN_ICONS;
 pub use inputs::{
@@ -131,6 +131,8 @@ pub struct Plugin {
     pub definitions: Vec<PluginLanguage>,
     /// 文件图标。
     pub file_icons: Vec<FileIcon>,
+    /// 目录图标。
+    pub directory_icons: Vec<DirectoryIcon>,
     /// 相对于插件目录的共用语法片段文件。
     pub grammar_fragments: Vec<PathBuf>,
     /// 插件声明的设置。
@@ -334,6 +336,7 @@ impl Plugin {
                 languages: Vec::new(),
                 definitions: Vec::new(),
                 file_icons: Vec::new(),
+                directory_icons: Vec::new(),
                 grammar_fragments: Vec::new(),
                 settings: Vec::new(),
                 inputs: Vec::new(),
@@ -408,6 +411,7 @@ impl Plugin {
             languages: Vec::new(),
             definitions: Vec::new(),
             file_icons: Vec::new(),
+            directory_icons: Vec::new(),
             grammar_fragments: Vec::new(),
             settings: Vec::new(),
             inputs: Vec::new(),
@@ -502,6 +506,9 @@ impl Plugin {
         let mut taken = file_icons::Taken::default();
         self.file_icons = items(contributes, "fileIcons", report, |item, notes| {
             FileIcon::parse(item, &mut taken, notes)
+        });
+        self.directory_icons = items(contributes, "directoryIcons", report, |item, notes| {
+            DirectoryIcon::parse(item, &mut taken, notes)
         });
         let mut setting_keys = std::collections::BTreeSet::new();
         self.settings = items(contributes, "settings", report, |item, notes| {

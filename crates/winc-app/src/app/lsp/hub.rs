@@ -46,6 +46,12 @@ pub(super) struct Launch {
     pub(super) initialize_timeout: Option<Duration>,
 }
 
+/// 服务器尚未应答的请求。命令可能通过 applyEdit 反向请求修改文档。
+struct Asker {
+    owner: Owner,
+    executes: bool,
+}
+
 /// 一个服务器进程及各窗口共用的会话状态。
 pub(super) struct Server {
     /// 进程的操作句柄，收到退出事件后释放。
@@ -76,9 +82,12 @@ pub(super) struct Server {
     /// 打开的同一文件不关联，直至该窗口关闭此文档。
     owners: HashMap<String, (Owner, DocumentId)>,
     /// 尚未应答的请求及发起请求的窗口。
-    askers: HashMap<RequestId, Owner>,
+    askers: HashMap<RequestId, Asker>,
     /// 最近发起可能引起服务器编辑请求（执行命令、代码操作、重命名）的窗口。
     editor: Option<Owner>,
+    /// 保存命令的请求编号及窗口内的任务编号。applyEdit 不指明来源，命令结束后也要拒绝
+    /// 迟到的编辑，直到下次显式执行命令。
+    save_command: Option<(RequestId, u64)>,
     /// 已交给窗口、尚未回应的编辑请求：按编号保存协议标识和处理它的窗口。
     edits: HashMap<u64, (ServerRequestId, Owner)>,
     /// 代其他服务器执行、尚未应答的 tsserver 命令：按请求标识保存发出命令的服务器和原请求。
@@ -120,6 +129,8 @@ pub(super) enum Delivery {
         wake: u64,
         /// 中心分配的编号，回应时交给 [`Hub::reply_edit`]。
         ticket: u64,
+        /// 保存命令只允许修改发起保存的文档。
+        save_token: Option<u64>,
         /// 已解码的编辑。
         edit: WorkspaceEdit,
     },
@@ -188,6 +199,26 @@ impl Server {
     /// 是否仍在运行，或将在关停后重启。
     pub(super) fn live_or_restarting(&self) -> bool {
         self.client.is_some() && (!self.stopping || self.restart.is_some())
+    }
+
+    fn executing(&self) -> bool {
+        self.askers.values().any(|a| a.executes)
+    }
+
+    fn is_save_command(&self, id: RequestId) -> bool {
+        self.save_command.is_some_and(|(request, _)| request == id)
+    }
+
+    /// applyEdit 不带命令编号。保存命令不能与任何其他命令重叠。
+    fn accepts_command(&self, save: bool) -> bool {
+        self.live()
+            && if save {
+                !self.executing()
+            } else {
+                !self
+                    .save_command
+                    .is_some_and(|(id, _)| self.askers.contains_key(&id))
+            }
     }
 
     /// 是否有打开的关联文档，或尚未完成的请求、编辑和桥接调用。
@@ -361,6 +392,7 @@ impl Hub {
             owners: HashMap::new(),
             askers: HashMap::new(),
             editor: None,
+            save_command: None,
             edits: HashMap::new(),
             bridged: HashMap::new(),
             idle_since: None,
@@ -603,7 +635,7 @@ impl Hub {
             }
         }
         let mine: Vec<_> = (server.askers.iter())
-            .filter(|(_, asker)| **asker == owner)
+            .filter(|(_, asker)| asker.owner == owner)
             .map(|(&id, _)| id)
             .collect();
         let opened: Vec<_> = (server.owners.iter())
@@ -746,19 +778,52 @@ impl Hub {
         revision: u64,
         request: Request,
     ) -> Option<RequestId> {
+        self.request_with_save(key, owner, uri, revision, request, None)
+    }
+
+    /// 在应用组合操作的直接编辑前检查一次，实际发送时仍按同一规则判断。
+    pub(in crate::app) fn accepts_command(&self, key: &ServerKey, save: bool) -> bool {
+        self.get(key)
+            .is_some_and(|server| server.accepts_command(save))
+    }
+
+    /// 保存命令绑定到具体请求。协议没有提供 applyEdit 的来源编号，因此保存命令与其他命令互斥。
+    pub(super) fn request_with_save(
+        &mut self,
+        key: &ServerKey,
+        owner: Owner,
+        uri: String,
+        revision: u64,
+        request: Request,
+        save_token: Option<u64>,
+    ) -> Option<RequestId> {
         let server = self.servers.get_mut(key).filter(|s| !s.stopping)?;
-        let edits = matches!(
+        let executes = match &request {
+            Request::Interactive(InteractiveRequest::Execute(_)) => true,
+            Request::Raw { method, .. } => method == "workspace/executeCommand",
+            _ => false,
+        };
+        let may_edit = matches!(
             &request,
             Request::Raw { .. }
                 | Request::Interactive(
-                    InteractiveRequest::Execute(_)
-                        | InteractiveRequest::Actions { .. }
+                    InteractiveRequest::Actions { .. }
                         | InteractiveRequest::ResolveAction(_)
                         | InteractiveRequest::Rename { .. }
                 )
         );
+        if save_token.is_some() && !executes
+            || executes && !server.accepts_command(save_token.is_some())
+        {
+            self.append_log(
+                key,
+                "workspace/executeCommand: skipped conflicting command during save".into(),
+            );
+            return None;
+        }
         let timeout = match &request {
             Request::Raw { .. }
+            | Request::References { .. }
             | Request::Interactive(
                 InteractiveRequest::Format(_)
                 | InteractiveRequest::Actions { only: Some(_), .. }
@@ -772,8 +837,12 @@ impl Hub {
         };
         let client = server.client.as_mut()?;
         let id = client.request(uri, revision, request, timeout)?;
-        server.askers.insert(id, owner);
-        if edits {
+        server.askers.insert(id, Asker { owner, executes });
+        if executes {
+            server.save_command = save_token.map(|token| (id, token));
+        }
+        // 查询操作的窗口不能接管其他窗口尚在执行的命令。
+        if executes || (may_edit && !server.executing()) {
             server.editor = Some(owner);
         }
         Some(id)
@@ -786,14 +855,20 @@ impl Hub {
         }
     }
 
-    /// 取消请求，之后到达的应答不再交给窗口。
+    /// 取消请求。保存命令须等服务器确认结束后才能解除互斥。
     pub(super) fn cancel(&mut self, key: &ServerKey, id: RequestId) {
-        if let Some(server) = self.servers.get_mut(key) {
-            server.askers.remove(&id);
-            if let Some(client) = &server.client {
+        let Some(server) = self.servers.get_mut(key) else {
+            return;
+        };
+        if let Some(client) = &server.client {
+            if !server.is_save_command(id) {
                 client.cancel(id);
+            } else if client.cancel_with_response(id) {
+                // 任务已移除，迟到的编辑会被拒绝，但请求归属要保留至收到应答或进程超时。
+                return;
             }
         }
+        server.askers.remove(&id);
     }
 
     /// 窗口 `owner` 是否有尚未处理的事件。
@@ -837,17 +912,35 @@ impl Hub {
     /// 服务器的编辑请求交给最近发起执行命令、代码操作或重命名的窗口，其次是当前窗口。
     /// 其余事件交给使用该服务器的全部窗口。
     pub(crate) fn drain(&mut self, wake: Option<u64>) {
-        let keys: Vec<_> = (self.servers.iter())
-            .filter(|(_, s)| s.client.is_some() && wake.is_none_or(|wake| wake == s.wake))
-            .map(|(key, _)| key.clone())
+        let batches: Vec<_> = (self.servers.iter())
+            .filter(|(_, s)| wake.is_none_or(|wake| wake == s.wake))
+            .filter_map(|(key, server)| {
+                let events = server.client.as_ref()?.drain();
+                (!events.is_empty()).then(|| (key.clone(), events))
+            })
             .collect();
-        for key in keys {
-            self.drain_one(&key);
+        for (key, events) in batches {
+            self.dispatch(&key, events);
         }
     }
 
-    /// 取出 `key` 的协议事件并分发。
-    fn drain_one(&mut self, key: &ServerKey) {
+    /// 模拟客户端的命令超时，避免测试等待完整的传输时限。
+    #[cfg(all(test, unix))]
+    pub(in crate::app) fn expire_save_command(&mut self, key: &ServerKey) {
+        let (id, _) = self.servers[key].save_command.unwrap();
+        self.dispatch(
+            key,
+            vec![Event::Response {
+                id,
+                uri: String::new(),
+                revision: 0,
+                result: Err(RequestError::Timeout),
+            }],
+        );
+    }
+
+    /// 按客户端交付的顺序分发同一进程的协议事件。
+    fn dispatch(&mut self, key: &ServerKey, events: Vec<Event>) {
         let Some(server) = self.servers.get_mut(key) else {
             return;
         };
@@ -861,10 +954,11 @@ impl Hub {
         let mut inlay_refresh = false;
         let mut diagnostic_refresh = false;
         let mut stopped = false;
+        let mut restart_after_timeout = None;
         let mut ready = false;
         let mut asked = Vec::new();
         let mut answered = Vec::new();
-        for event in client.drain() {
+        for event in events {
             match event {
                 Event::Ready(caps) => {
                     server.caps = Some(Rc::new(caps));
@@ -965,9 +1059,15 @@ impl Hub {
                     revision,
                     result,
                 } => {
-                    if let Some(owner) = server.askers.remove(&id)
-                        && server.users.contains(&owner)
-                    {
+                    let Some(Asker { owner, .. }) = server.askers.remove(&id) else {
+                        continue;
+                    };
+                    // 本地合成的超时不代表旧命令已经停止。若继续复用此进程，
+                    // 下一次普通命令将无法区分迟到的 applyEdit 和自己的编辑。
+                    if matches!(result, Err(RequestError::Timeout)) && server.is_save_command(id) {
+                        restart_after_timeout = server.users.first().copied();
+                    }
+                    if server.users.contains(&owner) {
                         let wake = server.wake;
                         let key = key.clone();
                         let response = Delivery::Response {
@@ -983,15 +1083,31 @@ impl Hub {
                 }
                 Event::ApplyEdit { id, edit } if !server.stopping => {
                     let users = &server.users;
-                    let owner = (server.editor.filter(|o| users.contains(o)))
-                        .or_else(|| users.contains(&self.focused).then_some(self.focused))
-                        .or_else(|| users.first().copied());
+                    let owner = match server.save_command {
+                        Some((request, _)) => server
+                            .askers
+                            .get(&request)
+                            .map(|asker| asker.owner)
+                            .filter(|o| users.contains(o)),
+                        None => (server.editor.filter(|o| users.contains(o)))
+                            .or_else(|| users.contains(&self.focused).then_some(self.focused))
+                            .or_else(|| users.first().copied()),
+                    };
                     match owner {
                         Some(owner) => {
                             self.last_edit += 1;
                             let (wake, ticket) = (server.wake, self.last_edit);
                             server.edits.insert(ticket, (id, owner));
-                            mail.push((owner, Delivery::ApplyEdit { wake, ticket, edit }));
+                            let save_token = server.save_command.map(|(_, token)| token);
+                            mail.push((
+                                owner,
+                                Delivery::ApplyEdit {
+                                    wake,
+                                    ticket,
+                                    save_token,
+                                    edit,
+                                },
+                            ));
                         }
                         None => client.reply_edit(id, Err(t!("lsp-edit-failed").to_owned())),
                     }
@@ -1046,6 +1162,12 @@ impl Hub {
         }
         if stopped {
             self.exited(key);
+        } else if let Some(owner) = restart_after_timeout {
+            self.append_log(
+                key,
+                "workspace/executeCommand: restarting server after a save command timed out".into(),
+            );
+            self.stop(key, owner, true);
         }
         if diagnostics_changed {
             self.bump_diagnostics();
@@ -1066,6 +1188,7 @@ impl Hub {
         server.owners.clear();
         server.askers.clear();
         server.editor = None;
+        server.save_command = None;
         server.edits.clear();
         server.idle_since = None;
         let bridged: Vec<_> = server.bridged.drain().map(|(_, bridged)| bridged).collect();
@@ -1151,6 +1274,16 @@ impl Hub {
             .collect::<Vec<_>>();
         for (_, from, request) in queued {
             self.answer(&from, &request, None);
+        }
+    }
+
+    /// 往服务器 `key` 的日志追加一条客户端诊断记录（受 [`LOG_LINES`] 上限约束）。
+    pub(in crate::app::lsp) fn append_log(&mut self, key: &ServerKey, message: String) {
+        if let Some(server) = self.servers.get_mut(key) {
+            if server.log.len() == LOG_LINES {
+                server.log.remove(0);
+            }
+            server.log.push(message);
         }
     }
 }

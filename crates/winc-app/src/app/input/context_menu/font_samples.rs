@@ -34,10 +34,10 @@ pub(crate) struct FontSample {
 }
 
 impl FontSample {
-    fn new(fonts: &OutlineFonts, family: &str) -> Self {
+    fn new(fonts: &OutlineFonts, family: &str, title: &str) -> Self {
         let specs = [FontSpec::Name(family.to_owned())];
         let (mut outline, mut width) = (Vec::new(), 0.0);
-        for c in family.chars() {
+        for c in title.chars() {
             let Some(glyph) = fonts.glyph(OutlineFont::new(&specs), c) else {
                 continue;
             };
@@ -61,9 +61,9 @@ pub(crate) struct FontSamples(Arc<Mutex<State>>);
 
 #[derive(Debug, Default)]
 struct State {
-    ready: HashMap<String, Arc<FontSample>>,
+    ready: HashMap<&'static str, Arc<FontSample>>,
     /// 最近一次绘制时悬停着但还没有读出的字体。
-    wanted: Option<String>,
+    wanted: Option<(&'static str, String)>,
     loading: bool,
 }
 
@@ -72,15 +72,16 @@ impl FontSamples {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// 按字体主名缓存轮廓，显示文字可含本地化别名。
     /// 字体 `family` 的名称，还没有读出时为 `None`，并记下需要读取。
-    pub(crate) fn get(&self, family: &str) -> Option<Arc<FontSample>> {
+    pub(crate) fn get(&self, family: &'static str, title: &str) -> Option<Arc<FontSample>> {
         if SYMBOL_FONTS.contains(&family) {
             return None;
         }
         let mut state = self.state();
         let ready = state.ready.get(family).cloned();
         if ready.is_none() {
-            state.wanted = Some(family.to_owned());
+            state.wanted = Some((family, title.to_owned()));
         }
         ready
     }
@@ -89,17 +90,17 @@ impl FontSamples {
 impl App {
     /// 在后台读取 `samples` 中需要的字体，读完后重绘。同时只读取一次，期间划过的字体不排队。
     pub(crate) fn load_font_samples(&mut self, samples: &FontSamples) {
-        let family = {
+        let (family, title) = {
             let mut state = samples.state();
-            let Some(family) = state.wanted.take().filter(|_| !state.loading) else {
+            let Some(request) = state.wanted.take().filter(|_| !state.loading) else {
                 return;
             };
             state.loading = true;
-            family
+            request
         };
         let samples = samples.clone();
         self.spawn_then(UserEvent::FontSamplesRead, move || {
-            let sample = Arc::new(FontSample::new(&OutlineFonts::new(), &family));
+            let sample = Arc::new(FontSample::new(&OutlineFonts::new(), family, &title));
             let mut state = samples.state();
             state.ready.insert(family, sample);
             state.loading = false;

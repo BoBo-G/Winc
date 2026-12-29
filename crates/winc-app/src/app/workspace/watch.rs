@@ -148,29 +148,32 @@ impl Default for TreeScans {
     }
 }
 
-/// 同一工作区的目录属于同一主机，递归监视和快速打开的文件索引共用该主机的开关。
-pub(super) fn watch_enabled(config: &Config, folder: &Path) -> bool {
-    winc_backend::locate(folder)
-        .and_then(|at| config.host(at.target.as_str()))
-        .and_then(|host| host.watch)
-        .unwrap_or(true)
-}
-
 impl App {
-    /// 当前工作区是否启用了目录监视与快速打开文件索引。
+    /// 同一工作区的目录属于同一主机，递归监视与快速打开索引共用项目或主机的开关。
     pub(crate) fn workspace_watch_enabled(&self) -> bool {
-        self.editor
-            .root()
-            .is_none_or(|root| watch_enabled(&self.config, root))
+        self.disk
+            .project_watch
+            .or_else(|| {
+                let at = winc_backend::locate(self.editor.root()?)?;
+                self.config.host(at.target.as_str())?.watch
+            })
+            .unwrap_or(true)
+    }
+
+    /// 切换项目或保存项目文件后，按新的项目设置更新监视。
+    pub(super) fn set_project_watch(&mut self, watch: Option<bool>) {
+        let enabled = self.workspace_watch_enabled();
+        self.disk.project_watch = watch;
+        self.update_workspace_watch(enabled);
     }
 
     /// 只在当前工作区的监视开关发生变化时更新监视和索引。工作区外的文档只监视父目录。
-    pub(in crate::app) fn update_workspace_watch(&mut self, old: &Config) {
+    pub(in crate::app) fn update_workspace_watch(&mut self, was_enabled: bool) {
         let Some(root) = self.editor.root() else {
             return;
         };
-        let enabled = watch_enabled(&self.config, root);
-        if enabled == watch_enabled(old, root) {
+        let enabled = self.workspace_watch_enabled();
+        if enabled == was_enabled {
             return;
         }
         if enabled {
@@ -251,7 +254,7 @@ impl App {
         let Some(proxy) = self.link.proxy.clone() else {
             return;
         };
-        if !shallow && !watch_enabled(&self.config, &folder) {
+        if !shallow && !self.workspace_watch_enabled() {
             return;
         }
         let key = (folder.clone(), shallow);
@@ -296,7 +299,7 @@ impl App {
                 continue;
             };
             // 后台启动期间可能已在配置中关闭递归监视。
-            if !shallow && !watch_enabled(&self.config, &folder) {
+            if !shallow && !self.workspace_watch_enabled() {
                 continue;
             }
             let watched = |w: &Watcher| w.root() == folder;

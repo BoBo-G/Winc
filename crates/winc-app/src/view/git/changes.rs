@@ -14,7 +14,7 @@ use winc_i18n::t;
 
 use crate::app::{ChangeTarget, fold_column};
 use crate::icons::Direction;
-use crate::view::diff::hunk_shade;
+use crate::view::diff::{draw_word_mark, hunk_shade};
 use crate::view::editor::{LineStyle, draw_glyph_run};
 use crate::view::*;
 
@@ -232,8 +232,7 @@ pub(in crate::view) fn draw_change_popup(app: &mut App, frame: &mut Frame<'_>) {
             for range in &line.words {
                 let x0 = axis.x(layout.x_of(range.start));
                 let x1 = axis.x(layout.x_of(range.end));
-                let word = Rect::new(x0, row.y + 2.0, (x1 - x0).max(2.0), lh - 4.0);
-                frame.rect_clipped(word, 3.0, removed.word, clip);
+                draw_word_mark(frame, (x0, x1), (row.y, lh), removed.word, clip);
             }
             let style = LineStyle {
                 tokens: &line.tokens,

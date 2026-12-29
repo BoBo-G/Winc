@@ -244,6 +244,7 @@ impl App {
             .is_none_or(|(cached, _)| *cached != key)
         {
             let card = DiagnosticCard::collect(doc, key.line, key.span.clone())?;
+            self.lsp_note_pointer_card(None);
             *cache.borrow_mut() = Some((key, card));
         }
         Ref::filter_map(cache.borrow(), |cached| {
@@ -274,7 +275,13 @@ impl App {
     /// 指针是否在上一帧绘制的指针卡片上，包括卡片与诊断之间的空隙。
     pub(super) fn lsp_in_pointer_card(&self) -> bool {
         let (x, y) = self.mouse();
-        (self.lsp.card.zone.get()).is_some_and(|zone| zone.contains(x, y))
+        self.lsp_pointer_zone()
+            .is_some_and(|zone| zone.contains(x, y))
+    }
+
+    /// 上一帧同一条诊断的卡片范围。说明或快速修复稍后到达时沿用卡片所在的一侧。
+    pub(crate) fn lsp_pointer_zone(&self) -> Option<Rect> {
+        self.lsp.card.zone.get()
     }
 
     /// 复制第 `slot` 张诊断卡片中各条诊断的说明、来源与编号。

@@ -99,6 +99,8 @@ struct List {
     incomplete: bool,
     /// 是否已包含语言服务器的应答结果。
     has_lsp: bool,
+    /// 任一服务器对触发字符给出完整的空应答，后续输入标识符时需要普通补全。
+    retry_after_trigger: bool,
     /// 候选按服务器给出的顺序字段排列。
     items: Vec<CompletionItem>,
     /// 给出各候选的服务器及其位置编码，或代码插件，与候选按相同顺序保存。
@@ -306,11 +308,14 @@ impl App {
                     .active()
                     .is_some_and(|doc| growth(doc, list, cursor).is_some())
             {
-                // 先按新前缀筛选，只有服务器结果不完整或尚无 LSP 结果时才安排后台刷新。
-                let refresh = edited && list.incomplete;
-                let need_lsp = !list.has_lsp
+                let refresh = if !list.has_lsp
                     && !self.lsp.completion.skip_lsp
-                    && self.lsp_any(|caps| caps.completion.is_some());
+                    && self.lsp_any(|caps| caps.completion.is_some())
+                {
+                    Some(CompletionTrigger::Invoked)
+                } else {
+                    list.refresh_after_input(cursor)
+                };
                 if keep_lsp {
                     self.lsp.completion.due = None;
                 } else {
@@ -320,12 +325,8 @@ impl App {
                     self.lsp.completion.plugin.reset_selection_moved();
                 }
                 self.show_completion_rows(cursor);
-                if (refresh || need_lsp) && !keep_lsp {
-                    let kind = match need_lsp {
-                        true => CompletionTrigger::Invoked,
-                        false => CompletionTrigger::Incomplete,
-                    };
-                    self.lsp.completion.due = Some((now + DEBOUNCE, kind));
+                if !keep_lsp && let Some(trigger) = refresh {
+                    self.lsp.completion.due = Some((now + DEBOUNCE, trigger));
                 }
             } else if chain_ok {
                 if !keep_lsp {
@@ -508,7 +509,12 @@ impl App {
             self.open_snippet_completion(cursor, cursor);
             return;
         }
-        let keep = self.lsp.completion.list.as_ref().is_none_or(|l| !l.has_lsp);
+        let keep = self
+            .lsp
+            .completion
+            .list
+            .as_ref()
+            .is_none_or(|l| !l.has_lsp || l.retry_after_trigger);
         let snapshot = self
             .editor
             .active()
@@ -571,7 +577,7 @@ impl App {
     /// 合并各服务器的候选（按服务器在文档中的顺序给出）并保存，再把匹配项交给现有补全列表。
     ///
     /// 候选中的范围换算为第一个服务器的位置编码；无法换算的候选舍去。
-    pub(in crate::app) fn lsp_completion_result(
+    pub(super) fn lsp_completion_result(
         &mut self,
         lists: Vec<(ServerKey, PositionEncoding, Completion)>,
     ) {
@@ -590,9 +596,11 @@ impl App {
             return;
         };
         let mut incomplete = false;
+        let mut empty_reply = false;
         let mut items = Vec::new();
         for (key, from, completion) in lists {
             incomplete |= completion.incomplete;
+            empty_reply |= !completion.incomplete && completion.items.is_empty();
             let source = Source::Server(Rc::new(key), from);
             let usable = completion
                 .items
@@ -615,23 +623,17 @@ impl App {
         let selected = self.selected_completion_row_at(cursor);
         self.clear_completion_doc();
         self.lsp.completion.serial += 1;
+        let triggered = self.lsp.completion.trigger_character;
         let mut list = List {
-            cursor,
-            text,
             encoding,
             incomplete,
             has_lsp: true,
+            retry_after_trigger: triggered && empty_reply,
             resolved: vec![false; items.len()],
             items,
             sources,
             filters,
-            starts: Vec::new(),
-            filter_starts: Vec::new(),
-            serial: self.lsp.completion.serial,
-            snippets: Vec::new(),
-            snippet_generation: 0,
-            manifest: Vec::new(),
-            trigger_character: self.lsp.completion.trigger_character,
+            ..List::empty(cursor, text, self.lsp.completion.serial, triggered)
         };
         index_filter_starts(&mut list);
         let Some(list) = self.hold_for_transform(list, selected.clone()) else {

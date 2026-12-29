@@ -26,7 +26,7 @@ pub(super) fn mask(text: &str) -> Cow<'_, str> {
     let mut out: Option<Vec<u8>> = None;
     let mut i = 0;
     while let Some(at) = bytes[i..].iter().position(|&b| b == b'\\').map(|at| i + at) {
-        let found = (!escaped(bytes, at) && !inside(&skip, at))
+        let found = (!super::syntax::escaped(&text[..at]) && !inside(&skip, at))
             .then(|| span(text, at, &skip))
             .flatten();
         let Some((open, close)) = found else {
@@ -243,7 +243,7 @@ fn span(text: &str, at: usize, skip: &[Range<usize>]) -> Option<(Range<usize>, R
     let mut from = start;
     loop {
         let found = from + text[from..end].find(close.as_str())?;
-        if escaped(text.as_bytes(), found) || inside(skip, found) {
+        if super::syntax::escaped(&text[..found]) || inside(skip, found) {
             from = found + 1;
             continue;
         }
@@ -292,17 +292,6 @@ fn verbatim(text: &str) -> Vec<Range<usize>> {
 fn inside(skip: &[Range<usize>], at: usize) -> bool {
     let k = skip.partition_point(|r| r.start <= at);
     k > 0 && skip[k - 1].contains(&at)
-}
-
-/// `at` 处的 `\` 是否被转义。
-fn escaped(bytes: &[u8], at: usize) -> bool {
-    bytes[..at]
-        .iter()
-        .rev()
-        .take_while(|&&b| b == b'\\')
-        .count()
-        % 2
-        == 1
 }
 
 #[cfg(test)]

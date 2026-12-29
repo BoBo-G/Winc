@@ -4,6 +4,47 @@ use std::collections::BTreeMap;
 
 use super::*;
 
+/// 「收藏」一组在 [`BranchList::toggled`] 中的记法：默认展开，收起后记入。
+pub(crate) fn favorites_key() -> (bool, String) {
+    (true, "\0favorites".to_owned())
+}
+
+/// 「最近」（`recent` 为真）或「本地」一组在 [`BranchList::toggled`] 中的记法：记作本地的一项，
+/// 路径以分支名中不会出现的空字符开头，不与目录的路径相同。
+pub fn locals_key(recent: bool) -> (bool, String) {
+    let name = if recent { "\0recent" } else { "\0local" };
+    (false, name.to_owned())
+}
+
+/// 排列分支选择器时用到的内容。
+pub struct BranchList<'a> {
+    /// 全部分支。
+    pub branches: &'a [Branch],
+    /// 最近切换到过的分支名，最近的在前。
+    pub recent: &'a [String],
+    /// 当前仓库收藏的分支 `(是否远程, 分支名)`，在对应分组内置顶显示。
+    pub favorites: &'a [(bool, String)],
+    /// [`needle`] 处理过的查询。
+    pub query: &'a [char],
+    /// 原样的查询文字，新建分支时用作名字。
+    pub text: &'a str,
+    /// 改变过默认展开状态的目录：（是否远程，目录路径）；远程分支一组的路径是空的。标签一组
+    /// 记作本地、路径为空的一项：本地分支的目录路径不会为空。
+    pub toggled: &'a HashSet<(bool, String)>,
+    /// 各个标签的名字，最近创建的在前。
+    pub tags: &'a [String],
+}
+
+/// 选择器和日志按同一套默认值排出分支行，仅记录手动翻转过的节点。
+pub(in crate::app::git) fn toggle_folder(
+    folders: &mut HashSet<(bool, String)>,
+    key: (bool, String),
+) {
+    if !folders.remove(&key) {
+        folders.insert(key);
+    }
+}
+
 /// 排出分支选择器的各行。
 pub fn branch_rows(list: &BranchList<'_>) -> Vec<BranchRow> {
     branch_rows_for_base(list, None)
@@ -22,8 +63,8 @@ pub(super) fn branch_rows_for_base(list: &BranchList<'_>, base: Option<usize>) -
     } else {
         Vec::new()
     };
-    // 「最近」「本地」两组默认展开，点标题行收起；搜索时都展开。
-    let shown = |recent: bool| searching || !list.toggled.contains(&locals_key(recent));
+    // 「最近」「本地」两组默认展开，点标题行收起；搜索时默认展开，折叠只对本次筛选有效。
+    let shown = |recent: bool| !list.toggled.contains(&locals_key(recent));
     if !latest.is_empty() {
         let open = shown(true);
         rows.push(BranchRow::Locals {
@@ -65,7 +106,7 @@ pub(super) fn branch_rows_for_base(list: &BranchList<'_>, base: Option<usize>) -
         .collect();
     let fav_count = local_favs.len() + remote_favs.len();
     if fav_count > 0 {
-        let open = searching || !list.toggled.contains(&favorites_key());
+        let open = !list.toggled.contains(&favorites_key());
         rows.push(BranchRow::Favorites {
             count: fav_count,
             open,
@@ -140,7 +181,7 @@ pub(super) fn branch_rows_for_base(list: &BranchList<'_>, base: Option<usize>) -
     let remote = items(true);
     if !remote.is_empty() {
         let flipped = list.toggled.contains(&(true, String::new()));
-        let open = searching || (base.is_some_and(|i| branches[i].remote) != flipped);
+        let open = (searching || base.is_some_and(|i| branches[i].remote)) != flipped;
         rows.push(BranchRow::Remotes {
             count: remote.len(),
             open,
@@ -158,7 +199,7 @@ pub(super) fn branch_rows_for_base(list: &BranchList<'_>, base: Option<usize>) -
         .map(|(index, _)| index)
         .collect();
     if !tags.is_empty() {
-        let open = searching || list.toggled.contains(&(false, String::new()));
+        let open = searching != list.toggled.contains(&(false, String::new()));
         rows.push(BranchRow::Tags {
             count: tags.len(),
             open,
@@ -259,7 +300,7 @@ impl Tree<'_> {
                 .base
                 .is_some_and(|base| sub.iter().any(|&(index, _)| index == base));
             let flipped = self.toggled.contains(&(self.remote, path.clone()));
-            let open = self.searching || inside != flipped;
+            let open = (self.searching || inside) != flipped;
             rows.push(BranchRow::Folder {
                 remote: self.remote,
                 path: path.clone(),

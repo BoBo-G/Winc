@@ -124,6 +124,18 @@ impl App {
         if !removed {
             return false;
         }
+        // 作废这次搜索，旧的单行替换回调不能把已移除的文件带回结果。
+        if !self.searches_open_only()
+            || self.panels.global.engine.mask_root.as_deref() == Some(path)
+        {
+            self.files_changed_under_results();
+        }
+        if self.search_dialog.engine.mask_root.as_deref() == Some(path) {
+            self.search_dialog.engine.clear();
+            if self.search_dialog.open || self.docked_search_shown() {
+                self.search_dialog_changed(true);
+            }
+        }
         // 其中的仓库不再属于这个窗口；正在看的是其中之一时换到剩下的第一个。
         self.git.repositories.retain(|repo| !repo.starts_with(path));
         if (self.git.root.as_deref()).is_some_and(|root| root.starts_with(path)) {
@@ -219,6 +231,13 @@ impl App {
         }
     }
 
+    pub(in crate::app) fn has_extra_folders(&self) -> bool {
+        self.editor
+            .workspace
+            .as_ref()
+            .is_some_and(|ws| !ws.extra_folders().is_empty())
+    }
+
     /// 返回附加的目录。
     pub(in crate::app) fn extra_folders(&self) -> Vec<PathBuf> {
         (self.editor.workspace.as_ref()).map_or_else(Vec::new, |ws| ws.extra_folders().to_vec())
@@ -265,7 +284,7 @@ impl App {
             .and_then(|file| super::project::project_folders(file).ok())
             .filter(|project| project.root == session.folder);
         if let Some(project) = project {
-            self.load_project(&project);
+            self.apply_project(&project);
             return;
         }
         let mut skipped = Vec::new();
@@ -335,6 +354,7 @@ impl App {
             for extra in self.extra_folders() {
                 self.detach_folder(&extra);
             }
+            self.set_project_watch(None);
             self.folders_changed();
             return;
         }

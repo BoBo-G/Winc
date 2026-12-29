@@ -232,7 +232,7 @@ impl App {
             return;
         }
         let path = self.editor.document_path(path);
-        if self.is_folder(&path) || !self.may_be_file(&path) {
+        if self.ignores_recent_remote(&path) || self.is_folder(&path) || !self.may_be_file(&path) {
             return;
         }
         (self.history.pending_recent).retain(|(file, _)| *file != path);
@@ -1082,28 +1082,30 @@ impl App {
 
     /// 新建未命名文档并切换到该文档。
     pub(in crate::app) fn new_file(&mut self) {
+        let opener = self.editor.active().map(|doc| doc.id);
         self.editor.new_untitled();
-        // 新建的未命名文件使用设置的默认语言（`editor.defaultLanguage`）。
-        if let Some(language) = self.default_language() {
-            self.editor.choose_active_language(language);
+        if let Some(id) = opener {
+            self.editor.set_tab_opener(id);
         }
-        self.set_focus(Focus::Editor);
-        self.relayout();
-        self.request_redraw();
+        self.focus_new_file(None);
     }
 
+    /// 将插件输出或恢复的文字放入新文档，保留未保存状态，标签仍放在同组末尾。
     pub(in crate::app) fn new_file_with_text(
         &mut self,
         text: String,
         language: Option<&'static winc_syntax::Language>,
     ) {
-        let id = self.editor.allocate_id();
-        let mut doc = winc_editor::Document::empty(id);
+        let mut doc = self.editor.untitled_document();
         doc.replace_text_range(0..0, text, Selection::point(0));
         if let Some(rope) = doc.text().rope() {
             doc.line_ending = winc_core::text::LineEnding::detect(rope);
         }
         self.editor.insert_document(doc);
+        self.focus_new_file(language);
+    }
+
+    fn focus_new_file(&mut self, language: Option<&'static winc_syntax::Language>) {
         if let Some(language) = language.or_else(|| self.default_language()) {
             self.editor.choose_active_language(language);
         }
@@ -1307,7 +1309,11 @@ impl App {
                 continue;
             }
             self.deleted_told.remove(&id);
-            if candidate && doc.can_save_quietly() && !self.is_formatting(id) {
+            if candidate
+                && doc.can_save_quietly()
+                && !self.is_formatting(id)
+                && !self.start_auto_save_code_actions(id)
+            {
                 self.write_document_with(id, None, true, true);
             }
         }
@@ -1340,7 +1346,7 @@ impl App {
     /// 文件树和 `⌘P` 的文件表已经保持最新。没有可靠的监视时，重读文件树，并让
     /// `⌘P` 的文件表在下次使用时于后台重新遍历。
     pub(in crate::app) fn check_disk(&mut self) {
-        self.check_remote();
+        self.check_remote(None);
         self.sync_documents(|_| true);
         let reading = self.git_rediscover();
         self.restart_exited_watcher();

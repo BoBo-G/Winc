@@ -9,7 +9,7 @@ use vte::{Params, Perform};
 use super::{Dcs, Emulator, MAX_LINK_BYTES, Pos, Redraw, status};
 use crate::protocol::{
     Attrs, Color, CommandMark, CursorShape, Event, Marks, Modes, Style, Underline,
-    is_remote_open_path,
+    is_remote_open_path, is_remote_open_url,
 };
 
 /// Kitty 键盘协议支持的标志位，只包含第 1 级「消除歧义」。
@@ -46,6 +46,10 @@ const MAX_LINK: usize = 2048;
 /// Linux 的 `PATH_MAX` 为 4096 字节，百分号编码后不超过 3 倍，连同其他字段不到 13 KiB；
 /// 超出上限的请求不是集成脚本发出的。
 const MAX_OPEN: usize = 32 << 10;
+/// 远端 `$BROWSER` 网址打开请求的 OSC 内容上限（字节，8 KiB）。
+///
+/// 允许的网址上限为 2048 字节，百分号编码后不超过 3 倍，连同头部不到 7 KiB。
+const MAX_OPEN_URL: usize = 8 << 10;
 
 /// CSI 序列的参数，每个参数只取第一个子参数。
 ///
@@ -439,6 +443,7 @@ impl Perform for Emulator {
                 self.notify(title, body);
             }
             b"777" if params.get(1) == Some(&&b"winc-open"[..]) => self.shell_open(params),
+            b"777" if params.get(1) == Some(&&b"winc-open-url"[..]) => self.shell_open_url(params),
             b"10" | b"11" | b"12" if params.get(1) == Some(&&b"?"[..]) => {
                 let Some(theme) = self.theme else {
                     return;
@@ -818,6 +823,28 @@ impl Emulator {
                 line,
                 col,
             });
+        }
+    }
+
+    /// 记录远端 `$BROWSER` 助手的打开网址请求（`OSC 777;winc-open-url;nonce=…;网址`）。
+    ///
+    /// 使用与命令块独立的随机数，且只接受合法协议和长度的网址。
+    fn shell_open_url(&mut self, params: &[&[u8]]) {
+        let [_, _, nonce, encoded] = params else {
+            return;
+        };
+        if params.iter().map(|part| part.len()).sum::<usize>() + params.len() - 1 > MAX_OPEN_URL
+            || !self.browser_nonce.as_ref().is_some_and(|expected| {
+                !expected.is_empty() && nonce.strip_prefix(b"nonce=") == Some(expected.as_bytes())
+            })
+        {
+            return;
+        }
+        let Ok(url) = String::from_utf8(percent_decode(encoded)) else {
+            return;
+        };
+        if is_remote_open_url(&url) {
+            self.events.push(Event::OpenUrl(url));
         }
     }
 

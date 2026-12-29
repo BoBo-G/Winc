@@ -1,4 +1,4 @@
-//! 辅助进程的单元测试：覆盖历史回答分条、粘贴的收发判断、行的编码长度和待写入的字节。
+//! 辅助进程的单元测试：覆盖事件顺序、历史回答分条、粘贴、行的编码长度和待写入的字节。
 
 use super::*;
 
@@ -7,6 +7,26 @@ fn line(text: &str) -> Line {
         text: text.into(),
         ..Line::default()
     }
+}
+
+#[test]
+fn the_last_open_request_precedes_the_exit_notification() {
+    let mut tab = Tab::new(Terminal::new(80, 24, 0), None, false, None);
+    tab.term.set_browser_nonce("test".into());
+    tab.term
+        .feed(b"\x1b]777;winc-open-url;nonce=test;https://example.org/\x07");
+    tab.exit = Some((0, None));
+
+    let mut messages = Vec::new();
+    tab.collect_events(1, &mut messages);
+    tab.collect_events(1, &mut messages);
+    assert!(matches!(
+        messages.as_slice(),
+        [
+            FromHelper::Event { tab: 1, event: Event::OpenUrl(url) },
+            FromHelper::Exited { tab: 1, code: 0, signal: None },
+        ] if url == "https://example.org/"
+    ));
 }
 
 /// 分条按行数累加字节数，行号跟着走，`more` 只在最后一段为 `false`。

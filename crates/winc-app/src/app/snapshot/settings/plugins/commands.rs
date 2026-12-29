@@ -52,23 +52,34 @@ fn finish(app: &mut App, stdout: &str) {
 #[test]
 fn replace_selection_is_one_undo_step_and_drops_output_when_the_document_changes() {
     let dir = search_folder("plugin-replace-selection");
-    let path = dir.join("transform.txt");
+    let path = dir.join("transform.md");
     winc_backend::fs::write(&path, "a cafe z").unwrap();
     let mut app = app_with(&path, false);
-    enable(
+    enable_with(
         &mut app,
         &dir,
-        r#"[
-        {"id":"transform","title":"Transform","command":"tool","in":"background",
-         "stdin":"selection","output":"replaceSelection","save":"file"}
-    ]"#,
+        r#"{
+            "commands":[{"id":"transform","title":"Transform","command":"tool","in":"background",
+                         "stdin":"selection","output":"replaceSelection","save":"file"}],
+            "menus":[{"command":"commands.transform","where":["selection"]}]
+        }"#,
     );
 
     let selection = winc_core::Selection::new(2, 6);
     app.editor.active_mut().unwrap().selection = selection;
     app.run(winc_editor::Command::Insert("café".to_owned()));
+    app.set_preview_mode(winc_editor::PreviewMode::Preview);
     app.editor.active_mut().unwrap().selection = selection;
-    assert!(app.run_plugin_command(0));
+    let target = MenuTarget::markdown(&app, None).unwrap();
+    let transform = MenuCommand::PluginContribution(0);
+    app.open_context_menu(target.clone(), (10.0, 10.0));
+    app.editor.active_mut().unwrap().selection = winc_core::Selection::new(0, 1);
+    app.run_menu_command(transform);
+    assert!(app.plugin_runtime.command_runs.background.is_empty());
+
+    app.editor.active_mut().unwrap().selection = selection;
+    app.open_context_menu(target, (10.0, 10.0));
+    app.run_menu_command(transform);
     assert_eq!(winc_backend::fs::read_to_string(&path).unwrap(), "a café z");
     assert_eq!(
         app.plugin_runtime.command_runs.background[0].command.input,

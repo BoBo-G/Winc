@@ -12,12 +12,11 @@ use winc_i18n::t;
 use super::{Extension, Output, clean};
 
 /// VS Code 语言标识与 Winc 语言标识不同的内置语言。
-const ALIASES: [(&str, &str); 20] = [
+const ALIASES: [(&str, &str); 19] = [
     ("bat", "batch"),
     ("shellscript", "shell"),
     ("javascriptreact", "javascript"),
     ("typescriptreact", "tsx"),
-    ("jsonc", "json"),
     ("json5", "json"),
     ("snippets", "json"),
     ("tex", "latex"),
