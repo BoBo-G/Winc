@@ -76,6 +76,8 @@ pub enum RowAction {
 pub const PANEL_FIELD: f32 = BUTTON_SMALL;
 /// 输入框里开关、按钮的高度（逻辑像素）。
 const PANEL_TOGGLE_H: f32 = PANEL_FIELD - 4.0;
+/// 输入框内按钮与边缘的距离。
+const CONTROL_INSET: f32 = (PANEL_FIELD - PANEL_TOGGLE_H) / 2.0;
 /// 输入框之间的纵向间距（逻辑像素），与侧栏其他视图相同。
 const PANEL_GAP: f32 = SIDEBAR_GAP;
 /// 搜索面板的左对齐线（相对面板左边缘，逻辑像素）：输入框里的文字、结果统计的文字、文件行的
@@ -89,6 +91,41 @@ pub const PANEL_LEFT: f32 = 32.0;
 pub const PANEL_TEXT: f32 = PANEL_LEFT + 18.0;
 /// 「展开替换」箭头和文件行箭头的中心（相对面板左边缘，逻辑像素）。
 pub const PANEL_CHEVRON: f32 = 20.0;
+
+/// 侧栏和编辑器查找条共用同一组框内按钮。多行输入时按钮留在第一行。
+pub(crate) fn search_prefix(field: Rect) -> (Rect, Rect) {
+    let expand = Rect::new(
+        field.x + CONTROL_INSET,
+        field.y + CONTROL_INSET,
+        PANEL_TOGGLE_H,
+        PANEL_TOGGLE_H,
+    );
+    let history = Rect::new(expand.right() + 1.0, expand.y, expand.w, expand.h);
+    (expand, history)
+}
+
+/// 一排按钮占用的宽度，含左右留边。
+pub(crate) const fn search_buttons_width(count: usize) -> f32 {
+    count as f32 * (PANEL_TOGGLE_H + BUTTON_GAP) - BUTTON_GAP + 2.0 * CONTROL_INSET
+}
+
+/// 从输入框右端向左排布一组图标。
+pub(crate) fn search_buttons<const N: usize>(field: Rect) -> [Rect; N] {
+    std::array::from_fn(|i| {
+        let offset = (N - 1 - i) as f32 * (PANEL_TOGGLE_H + BUTTON_GAP);
+        Rect::new(
+            field.right() - CONTROL_INSET - PANEL_TOGGLE_H - offset,
+            field.y + CONTROL_INSET,
+            PANEL_TOGGLE_H,
+            PANEL_TOGGLE_H,
+        )
+    })
+}
+
+pub(crate) fn search_text_area(field: Rect, history: Rect, right: f32) -> Rect {
+    let x = history.right() + 4.0;
+    Rect::new(x, field.y, (right - 4.0 - x).max(0.0), field.h)
+}
 
 /// 侧栏搜索面板的布局。
 ///
@@ -169,28 +206,8 @@ impl PanelParts {
         let mut y = header.bottom() + SIDEBAR_FIRST;
 
         let query = Rect::new(left, y, width, heights.0);
-        let inset = (PANEL_FIELD - PANEL_TOGGLE_H) / 2.0;
-        // 展开箭头、历史按钮与右侧开关统一留在第一行，多行增高时保持水平对齐。
-        let expand = Rect::new(left + inset, y + inset, 20.0, PANEL_TOGGLE_H);
-        let history = Rect::new(
-            expand.right() + 1.0,
-            y + inset,
-            PANEL_TOGGLE_H,
-            PANEL_TOGGLE_H,
-        );
-        // 开关、「过滤」在输入框内靠右，从右往左排：都是正方形，彼此相隔 `BUTTON_GAP`。
-        let toggle = |right: f32, y: f32| {
-            Rect::new(
-                right - PANEL_TOGGLE_H,
-                y + inset,
-                PANEL_TOGGLE_H,
-                PANEL_TOGGLE_H,
-            )
-        };
-        let details = toggle(query.right() - inset, y);
-        let regex_toggle = toggle(details.x - BUTTON_GAP, y);
-        let word_toggle = toggle(regex_toggle.x - BUTTON_GAP, y);
-        let case_toggle = toggle(word_toggle.x - BUTTON_GAP, y);
+        let (expand, history) = search_prefix(query);
+        let [case_toggle, word_toggle, regex_toggle, details] = search_buttons(query);
         y = query.bottom();
 
         // 计算展开比例为 `share` 的一段：返回露出的部分，并把 `y` 移到其下沿；
@@ -207,7 +224,8 @@ impl PanelParts {
             let (area, shift) = band(&mut y, replace_shown, PANEL_GAP + heights.1);
             let top = area.y + shift + PANEL_GAP;
             let field = Rect::new(left, top, width, heights.1);
-            (field, toggle(field.right() - inset, top), area)
+            let [all] = search_buttons(field);
+            (field, all, area)
         } else {
             Default::default()
         };
@@ -217,17 +235,16 @@ impl PanelParts {
                 let (area, shift) = band(&mut y, details_shown, 2.0 * row);
                 let include = Rect::new(left, area.y + shift + PANEL_GAP, width, PANEL_FIELD);
                 let exclude = Rect::new(left, include.bottom() + PANEL_GAP, width, PANEL_FIELD);
-                let (mut open, mut ignored) = (
-                    toggle(include.right() - inset, include.y),
-                    toggle(exclude.right() - inset, exclude.y),
-                );
+                let [mut mask, mut open] = search_buttons(include);
+                let [mut ignored] = search_buttons(exclude);
                 if !folder {
-                    // 留在原处、宽度为 0：输入框的文字区域照常以它的左边缘为界。
-                    (open.x, open.w, ignored.x, ignored.w) =
-                        (open.right(), 0.0, ignored.right(), 0.0);
+                    // 未打开目录时只保留掩码开关，移到最右侧。
+                    mask = open;
+                    open.x = open.right();
+                    open.w = 0.0;
+                    ignored.x = ignored.right();
+                    ignored.w = 0.0;
                 }
-                let gap = if folder { BUTTON_GAP } else { 0.0 };
-                let mask = toggle(open.x - gap, include.y);
                 (include, exclude, area, (open, ignored, mask))
             } else {
                 Default::default()
@@ -294,13 +311,18 @@ impl PanelParts {
 
     /// 返回查找输入框中放文字的区域：左侧让出展开替换箭头与搜索历史按钮，右侧让出开关。
     pub fn query_text_area(&self) -> Rect {
-        let x = self.history.right() + 4.0;
-        Rect::new(
-            x,
-            self.query.y,
-            (self.case_toggle.x - 4.0 - x).max(0.0),
-            self.query.h,
-        )
+        search_text_area(self.query, self.history, self.case_toggle.x)
+    }
+
+    /// 替换框收起时也按展开后的宽度折行，展开首帧就能算出正确高度。
+    pub fn replace_text_area(&self) -> Rect {
+        let field = if self.replace.h > 0.0 {
+            self.replace
+        } else {
+            self.query
+        };
+        let [all] = search_buttons(field);
+        Self::text_area(field, all.x)
     }
 
     /// 返回输入框中放文字的区域：从 `PANEL_LEFT` 处的左对齐线开始（左侧让出展开替换的箭头），

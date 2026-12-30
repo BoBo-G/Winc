@@ -13,8 +13,7 @@ impl CommitState {
     /// 检查项与 [`App::git_commit`] 相同。提交按钮据此置灰，悬停提示显示原因。冲突标记按状态中读取
     /// 的结果判断：编辑器中刚移除、尚未保存时按钮仍置灰，按下后先保存再重新检查。
     ///
-    /// `others` 是其他仓库里随之提交的文件数：勾选式下勾上的（见 [`App::other_checked_count`]），
-    /// 暂存区视图中暂存的（见 [`App::other_staged_count`]）；不为 0 时当前仓库没有内容也可以提交。
+    /// `others` 是其他仓库里随之提交的文件数（见 [`App::other_commit_counts`]）。
     pub fn blocker(&self, status: &Status, others: usize) -> Option<String> {
         if self.busy {
             return None;
@@ -55,8 +54,8 @@ impl CommitState {
         None
     }
 
-    /// 把正在写的提交信息记到位置 `root` 名下。什么都没写（只有没改过的模板）时清掉记录。
-    pub(in crate::app) fn keep_draft(&mut self, root: PathBuf) {
+    /// 收起当前草稿，`None` 表示一并提交时的共用草稿。空白或未改动的模板不记。
+    pub(in crate::app::git) fn keep_draft(&mut self, root: Option<PathBuf>) {
         let text = self.draft_text();
         if self.unwritten_text(&text) {
             self.drafts.remove(&root);
@@ -65,10 +64,14 @@ impl CommitState {
         }
     }
 
-    /// 位置 `root` 名下记着的提交信息就是已经提交的 `message` 时清掉。
-    pub(in crate::app::git) fn forget_draft(&mut self, root: &Path, message: &str) {
-        if (self.drafts.get(root)).is_some_and(|text| text.trim() == message) {
-            self.drafts.remove(root);
+    /// 只清掉未改动的旧草稿，`None` 表示共用草稿。
+    pub(super) fn forget_draft(&mut self, key: Option<PathBuf>, message: &str) {
+        if self
+            .drafts
+            .get(&key)
+            .is_some_and(|text| text.trim() == message)
+        {
+            self.drafts.remove(&key);
         }
     }
 
@@ -89,9 +92,16 @@ impl CommitState {
         }
     }
 
-    /// 填回位置 `root` 名下记着的提交信息。
-    pub(in crate::app) fn restore_draft(&mut self, root: &Path) {
-        if let Some(text) = self.drafts.remove(root) {
+    /// 初次一并提交时沿用当前输入；回到单仓库时即使没有草稿也要清掉共用信息。
+    pub(in crate::app::git) fn restore_draft(&mut self, root: Option<PathBuf>) {
+        let text = match self.drafts.remove(&root) {
+            Some(text) => text,
+            None if root.is_none() => return,
+            None => String::new(),
+        };
+        if self.amend || self.into.is_some() {
+            self.draft = Some(text);
+        } else if !text.is_empty() || !self.prefill_untouched() {
             self.message.set_text(&text);
         }
     }
@@ -104,6 +114,15 @@ impl CommitState {
         } else {
             self.picked(entry)
         }
+    }
+
+    /// 当前仓库选入提交的文件数。暂存区还会纳入已解决的冲突；暂存全部的兜底另算。
+    pub(crate) fn current_commit_count(&self, status: &Status) -> usize {
+        status
+            .entries
+            .iter()
+            .filter(|e| self.checked(e) || (self.staging && e.conflicted()))
+            .count()
     }
 
     /// 文件进入提交的程度：`Some(true)` 全部改动，`Some(false)` 只有一部分，`None` 不进入提交。
@@ -473,6 +492,8 @@ type HunkIds = Vec<(u64, Range<usize>)>;
 pub(crate) enum CommitScope {
     /// 暂存区中 `n` 个文件的内容。
     Staged(usize),
+    /// 其他仓库有暂存内容参与本次提交；文件和仓库的数量均含实际提交的当前仓库。
+    StagedIn { files: usize, repositories: usize },
     /// 没有暂存任何内容：先暂存全部更改（含未跟踪的文件）再提交，共 `n` 个文件。
     All(usize),
     /// 没有可以提交的内容。

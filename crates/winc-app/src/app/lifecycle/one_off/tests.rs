@@ -12,17 +12,19 @@ fn reading_app() -> (App, DocumentId, mpsc::Sender<Piece>) {
     let index = app.editor.show_output(STDIN_TITLE, "");
     let id = app.editor.documents[index].id;
     let (send, receive) = mpsc::channel();
-    app.one_off.stdin = Some((id, receive));
+    app.one_off.stdin.insert(id, Input::new(receive));
     (app, id, send)
 }
 
 #[test]
 fn saving_stdin_while_reading_turns_the_tab_into_the_file() {
-    let dir = std::env::temp_dir().join(format!("winc-stdin-save-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
     let (mut app, id, send) = reading_app();
-    send.send(Piece::Text("one\n".to_owned())).unwrap();
-    app.poll_stdin();
+    app.config.files_trim_trailing_whitespace = Some(true);
+    app.config.files_insert_final_newline = Some(true);
+    send.send(Piece::Text("one ".to_owned())).unwrap();
+    app.poll_stdin(id);
 
     // 上级是普通文件，保存失败：仍是只读的输出标签，继续接收。
     let file = dir.join("file");
@@ -33,19 +35,17 @@ fn saving_stdin_while_reading_turns_the_tab_into_the_file() {
     assert_eq!(doc.title.as_deref(), Some(STDIN_TITLE));
     assert!(doc.unwritable_reason().is_some());
 
-    send.send(Piece::Text("two\n".to_owned())).unwrap();
-    app.poll_stdin();
+    send.send(Piece::Text("two".to_owned())).unwrap();
+    app.poll_stdin(id);
     let path = dir.join("out.txt");
     assert!(app.save_picked(id, path.clone()));
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "one two");
     let doc = app.editor.document(id).unwrap();
     assert_eq!(doc.name(), "out.txt");
     assert!(doc.unwritable_reason().is_none() && !doc.is_dirty());
     // 保存后不再接收：接收端已丢弃，后台线程下次发送时退出。
     assert!(!app.reading_stdin(id));
     assert!(send.send(Piece::Text("three\n".to_owned())).is_err());
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 返回放有 `files`（文件名与内容）的临时目录，目录名含 `name`。

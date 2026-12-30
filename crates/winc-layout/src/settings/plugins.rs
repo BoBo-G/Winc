@@ -648,7 +648,7 @@ impl Listed {
         }
         for setting in [Setting::PluginCheckUpdates, Setting::GithubToken] {
             let described = setting.description().is_some_and(|text| named(&text));
-            if whole || named(setting.label()) || described {
+            if whole || named(setting.label()) || setting.key().is_some_and(&named) || described {
                 rows.push(setting);
             }
         }
@@ -792,7 +792,7 @@ pub fn plugin_detail_lines(row: Rect, text: &str, measure: impl FnMut(&str) -> f
 }
 
 impl Setting {
-    /// 是否为放在组标题右侧的文字按钮。
+    /// 是否为放在组标题右侧的按钮。
     pub fn heading_action(self) -> bool {
         matches!(
             self,
@@ -820,6 +820,21 @@ pub(super) fn take_heading_action(
     let room = line.w / 2.0;
     let mut rows: Vec<SettingRow> = (taken.into_iter().rev())
         .map(|setting| {
+            if matches!(setting, Setting::PluginResetAll(_)) {
+                let side = BUTTON_SMALL.min(line.w).min(line.h);
+                let row = Rect::new(
+                    line.right() - side,
+                    line.y + (line.h - side) / 2.0,
+                    side,
+                    side,
+                );
+                line.w -= side;
+                return SettingRow {
+                    setting,
+                    row,
+                    control: row,
+                };
+            }
             let w = if setting == Setting::CommunityRefresh {
                 SETTINGS_TITLE.min(line.w)
             } else {

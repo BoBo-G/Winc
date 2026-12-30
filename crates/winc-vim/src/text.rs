@@ -311,11 +311,6 @@ impl<'a, T: Lines> Scan<'a, T> {
         self.text.line_start(self.line) + self.col
     }
 
-    /// 返回当前行的字符数。
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-
     /// 是否位于最后一行。
     pub(crate) fn on_last_line(&self) -> bool {
         self.line + 1 >= self.lines

@@ -257,6 +257,8 @@ pub struct Job {
     pub program: PathBuf,
     /// 参数，最后一个是主文件名。
     pub args: Vec<OsString>,
+    /// 另外设置的环境变量。
+    pub env: Vec<(String, String)>,
     /// 工作目录：主文件所在的目录。
     pub dir: PathBuf,
     /// 编译出的 PDF。
@@ -335,6 +337,15 @@ fn own_rc_files() -> Vec<PathBuf> {
         .collect()
 }
 
+/// 使 `latexmk` 不读取项目中 `latexmkrc` 的参数，系统级和用户自己的配置文件另行传入。
+pub fn skip_project_rc() -> Vec<OsString> {
+    let mut args = vec!["-norc".into()];
+    for file in own_rc_files() {
+        args.extend(["-r".into(), file.into_os_string()]);
+    }
+    args
+}
+
 /// 返回编译 `root` 的命令；`rc` 是主文件所在目录中的 `latexmkrc`，没有时为 `None`。
 ///
 /// 用户同意过的 `latexmkrc` 由 `latexmk` 读取，其中设了 `$pdf_mode` 时不指定引擎。没有同意的
@@ -364,10 +375,7 @@ pub fn job(
             let chosen = rc.and_then(|rc| pdf_mode(rc.text));
             let reads_rc = rc.is_none_or(|rc| rc.run);
             if !reads_rc {
-                args.push("-norc".into());
-                for file in own_rc_files() {
-                    args.extend(["-r".into(), file.into_os_string()]);
-                }
+                args.extend(skip_project_rc());
             }
             if !(reads_rc && chosen.is_some()) {
                 args.push(
@@ -420,6 +428,7 @@ pub fn job(
         root: root.to_path_buf(),
         program,
         args,
+        env: Vec::new(),
         dir,
         pdf: out.join(format!("{stem}.pdf")),
         synctex: out.join(format!("{stem}.synctex.gz")),
@@ -559,6 +568,7 @@ pub fn compile(
     // `tectonic` 的进度和带文件名的错误在标准错误里。
     command
         .args(&job.args)
+        .envs(job.env.iter().map(|(name, value)| (name, value)))
         .current_dir(&job.dir)
         .stderr(std::process::Stdio::piped());
     let reader = std::sync::Mutex::new(Reader::default());
@@ -659,6 +669,24 @@ pub fn compile(
         problems,
         failure,
     })
+}
+
+/// 读取 `job` 由其他程序写出的产物，不编译。
+#[allow(
+    clippy::disallowed_methods,
+    reason = "编译只在本机进行，见 `compiles_here`"
+)]
+pub fn read_output(job: &Job) -> Compiled {
+    let log = std::fs::read(&job.log).unwrap_or_default();
+    let mut problems = problems(&String::from_utf8_lossy(&log), &job.dir);
+    for problem in &mut problems {
+        problem.file.get_or_insert_with(|| job.root.clone());
+    }
+    Compiled {
+        pdf: job.pdf.exists(),
+        problems,
+        failure: None,
+    }
 }
 
 /// 读出编译日志 `log` 中的错误，文件按工作目录 `dir` 解析。

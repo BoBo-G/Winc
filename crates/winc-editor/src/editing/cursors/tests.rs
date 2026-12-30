@@ -147,6 +147,31 @@ fn line_commands_run_once_per_group_of_lines() {
 }
 
 #[test]
+fn copying_folded_lines_keeps_each_block_through_undo_and_redo() {
+    for down in [false, true] {
+        let mut d = doc("a:\n    x\nend\n\nb:\n    y\nend", &[0]);
+        d.fold_lines(0, 1);
+        d.fold_lines(4, 5);
+        // 第一组选到块后的可见行行尾，第二组选到可见行行首，复制的最后一行仍被折叠。
+        let a = Selection::new(0, d.text.line_end(2));
+        let b = Selection::new(d.text.line_start(4), d.text.line_start(6));
+        d.set_selections(vec![a, b], 0);
+
+        run(&mut d, Command::CopyLines { down });
+        let folded = [(0, 1), (3, 4), (7, 8), (9, 10)];
+        assert_eq!(d.folded(), folded);
+        assert_eq!(
+            d.row_of(d.text.line_of(d.selection.head)),
+            if down { 3 } else { 1 }
+        );
+        run(&mut d, Command::Undo);
+        assert_eq!(d.folded(), [(0, 1), (4, 5)]);
+        run(&mut d, Command::Redo);
+        assert_eq!(d.folded(), folded);
+    }
+}
+
+#[test]
 fn cursors_are_capped_at_the_limit() {
     // 两万行全选后 `⇧⌥I`：只保留 [`MAX_CURSORS`] 个，记下舍弃过，取出后清除。
     let content = "x\n".repeat(20_000);

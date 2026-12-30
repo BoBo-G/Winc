@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// 语言服务器或调试功能的启用方式。未设置时按可用的服务自动决定。
+pub fn tool_mode_label(mode: Option<bool>) -> &'static str {
+    match mode {
+        None => t!("settings-tool-auto"),
+        Some(true) => t!("settings-tool-on"),
+        Some(false) => t!("settings-tool-off"),
+    }
+}
+
 /// 返回「背景显示方式」中选项 `choice` 的名字。
 pub fn background_fit_label(choice: winc_config::BackgroundFit) -> &'static str {
     use winc_config::BackgroundFit::{Fill, Fit, Stretch, Tile};
@@ -10,6 +19,17 @@ pub fn background_fit_label(choice: winc_config::BackgroundFit) -> &'static str 
         Fit => t!("settings-background-fit-fit"),
         Stretch => t!("settings-background-fit-stretch"),
         Tile => t!("settings-background-fit-tile"),
+    }
+}
+
+/// Markdown 默认视图。未指定时沿用上次手动选择的视图。
+pub fn markdown_view_label(view: Option<winc_config::MarkdownView>) -> &'static str {
+    use winc_config::MarkdownView;
+    match view {
+        None => t!("settings-markdown-view-last"),
+        Some(MarkdownView::Code) => t!("settings-markdown-view-code"),
+        Some(MarkdownView::Split) => t!("preview-mode-split"),
+        Some(MarkdownView::Preview) => t!("preview-mode-preview"),
     }
 }
 

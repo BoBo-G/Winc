@@ -312,10 +312,7 @@ pub(in crate::view) fn draw_files_title(
         let at = (button.x + button.w / 2.0, button.y + button.h / 2.0);
         let ink = ink(TitlePart::FoldAll);
         // 图标是点击以后的样子，同搜索结果的标题行。
-        match open {
-            Some(true) => icons::collapse_all(frame, at, ink, area),
-            _ => icons::expand_all(frame, at, ink, area),
-        }
+        icons::fold_all(frame, at, open != Some(true), ink, area);
     }
     FilesTitle { layout, fold }
 }

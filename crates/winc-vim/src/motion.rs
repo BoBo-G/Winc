@@ -12,7 +12,7 @@ use winc_core::Lines;
 use crate::command::{Motion, Operator};
 use crate::host::Host;
 use crate::parser::Movement;
-use crate::text::{self, Scan};
+use crate::text;
 
 /// 逐步移动的动作单次执行的步数上限；次数更大时按该值执行。
 ///
@@ -601,46 +601,85 @@ fn display<H: Host>(env: &Env<'_, H>, motion: Motion) -> Option<Moved> {
 
 /// 执行行内查找 `find`；`repeating` 表示由 `;` 或 `,` 触发。
 fn find_char<H: Host>(env: &Env<'_, H>, find: Find, repeating: bool) -> Option<Moved> {
-    let text = env.host.text();
-    let forward = matches!(find.motion, Motion::FindForward | Motion::TillForward);
-    let till = matches!(find.motion, Motion::TillForward | Motion::TillBackward);
-    let count = env.times();
-    let mut scan = Scan::new(text, env.from);
-    let line = scan.line;
     // 重复 `t`、`T` 且次数为 1 时，紧邻光标的匹配不算，光标因此总会移动。
-    let mut stop = !(repeating && till && count == 1);
-    let mut col = scan.col;
-    let mut budget = MAX_FIND;
-    for _ in 0..count.min(MAX_STEPS) {
-        loop {
-            budget = budget.checked_sub(1)?;
-            if forward {
-                col += 1;
-                if col >= scan.len() {
-                    return None;
-                }
-            } else {
-                col = col.checked_sub(1)?;
-            }
-            if scan.char_at(col) == Some(find.target) && stop {
-                break;
-            }
-            stop = true;
-        }
-    }
-    scan.set(line, col);
-    if till {
-        if forward {
-            scan.dec();
-        } else {
-            scan.inc();
-        }
-    }
-    let pos = winc_core::movement::snap_to_grapheme(text, scan.pos());
-    let span = if forward {
+    let skip = repeating && env.times() == 1;
+    let pos = find.target(env.host.text(), env.from, env.steps(), skip, 1)?;
+    let span = if find.forward() {
         Span::Inclusive
     } else {
         Span::Exclusive
     };
     Some(Moved::new(pos, span))
+}
+
+impl Find {
+    /// 是否向后文查找。
+    fn forward(self) -> bool {
+        matches!(self.motion, Motion::FindForward | Motion::TillForward)
+    }
+
+    /// 返回从位置 `at` 起第 `count` 处匹配对应的光标位置，最多检查 `lines` 行。
+    ///
+    /// 行尾的换行符算作行的最后一个字符，每行最多检查 [`MAX_FIND`] 个字符。`skip` 为真时
+    /// `t`、`T` 不算紧邻光标的匹配。
+    pub(crate) fn target(
+        self,
+        text: &impl Lines,
+        at: usize,
+        count: usize,
+        skip: bool,
+        lines: usize,
+    ) -> Option<usize> {
+        let forward = self.forward();
+        let till = matches!(self.motion, Motion::TillForward | Motion::TillBackward);
+        let step = |pos: usize, forward: bool| {
+            if forward {
+                winc_core::movement::next_grapheme(text, pos)
+            } else {
+                winc_core::movement::prev_grapheme(text, pos)
+            }
+        };
+        let beside = step(at, forward);
+        let skipped = skip && till && beside != at && text.char_at(beside) == Some(self.target);
+        let mut left = count.max(1).saturating_add(usize::from(skipped));
+        let mut nth = |&(c, _): &(char, usize)| {
+            left -= usize::from(c == self.target);
+            left == 0
+        };
+        let mut line = text.line_of(at);
+        for _ in 0..lines {
+            let start = text.line_start(line);
+            let content = text.line_content(line);
+            let len = content.slice().len_chars();
+            let ending = (line + 1 < text.line_count()).then_some(('\n', start + len));
+            let found = if forward {
+                let col = (at + 1).saturating_sub(start).min(len);
+                (content.slice().chars_at(col).zip(start + col..))
+                    .chain(ending.filter(|(_, pos)| *pos > at))
+                    .take(MAX_FIND)
+                    .find(&mut nth)
+            } else {
+                let col = (at - start).min(len);
+                (ending.filter(|(_, pos)| *pos < at).into_iter())
+                    .chain(
+                        (content.slice().chars_at(col).reversed()).zip((start..start + col).rev()),
+                    )
+                    .take(MAX_FIND)
+                    .find(&mut nth)
+            };
+            if let Some((_, pos)) = found {
+                return Some(if till {
+                    step(pos, !forward)
+                } else {
+                    winc_core::movement::snap_to_grapheme(text, pos)
+                });
+            }
+            line = if forward {
+                Some(line + 1).filter(|line| *line < text.line_count())?
+            } else {
+                line.checked_sub(1)?
+            };
+        }
+        None
+    }
 }

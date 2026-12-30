@@ -1,5 +1,4 @@
-//! 公式的排版：把 [`math::parse`] 解析出的树排成一块（宽、基线上方的高、下方的深和要画的
-//! 项）。
+//! 公式的排版：把公式树 [`Node`] 排成一块（宽、基线上方的高、下方的深和要画的项）。
 //!
 //! 按 TeX 的排版规则简化：符号按类别（普通、运算、关系……）在中间留不同宽的空，上下标、
 //! 分式按「数学轴」（减号的高度）定位置，括号、根号按内容的墨迹高度变高。字用数学字体
@@ -8,7 +7,7 @@
 //! 坐标和尺寸都是逻辑像素。
 
 use cpui_render::{Color, FontKind, Rect, Stroke};
-use winc_preview::markdown::math::{self, Accent, Arrow, Class, Font, Grid, Node};
+use winc_preview::markdown::math::{Accent, Arrow, Class, Font, Grid, Node};
 
 use super::{Cx, Item};
 
@@ -107,19 +106,28 @@ impl MathBox {
         self.items
             .extend(other.items.iter().map(|item| item.moved(x, y, 0)));
     }
+
+    /// 横线沿中心线描边，避免不足一个物理像素时矩形的上下边取整到同一位置。
+    fn bar(&mut self, x: f32, y: f32, w: f32, t: f32, color: Color) {
+        if w > 0.0 {
+            // 圆头各占半个线宽。
+            let inset = t.min(w) / 2.0;
+            let line = Stroke::Line(x + inset, y, x + w - inset, y);
+            self.items.push(Item::path(vec![line], t, color));
+        }
+    }
 }
 
 impl Cx<'_, '_> {
-    /// 排公式 `tex`：正文字号 `size`，`display` 为真时是单独成行的（大运算符更大，上下限放在
+    /// 排公式 `node`：正文字号 `size`，`display` 为真时是单独成行的（大运算符更大，上下限放在
     /// 正上下方）。
-    pub(crate) fn math(&mut self, tex: &str, size: f32, display: bool, color: Color) -> MathBox {
-        let node = math::parse(tex);
+    pub(crate) fn math(&mut self, node: &Node, size: f32, display: bool, color: Color) -> MathBox {
         let level = if display { Level::Display } else { Level::Text };
         let mut m = Math {
             cx: self,
             size: size * SCALE,
         };
-        m.node(&node, Env { level, color }).b
+        m.node(node, Env { level, color }).b
     }
 }
 
@@ -370,14 +378,9 @@ impl Math<'_, '_, '_> {
         out.put(d, (w - dw) / 2.0, v);
         out.w = w;
         if bar {
-            out.items.push(Item::Fill {
-                rect: Rect::new(pad / 2.0, -axis - t / 2.0, w - pad, t),
-                color: env.color,
-                radius: 0.0,
-            });
+            out.bar(pad / 2.0, -axis, w - pad, t, env.color);
             out.asc = out.asc.max(axis + t);
-        }
-        if !bar {
+        } else {
             // `\binom`：两边加圆括号。
             let target = self.fence_height(&out, level);
             let env = Env { level, ..env };
@@ -606,7 +609,7 @@ impl Math<'_, '_, '_> {
         if !big {
             return Laid::new(self.glyphs(text, Font::Roman, env), Class::Op);
         }
-        let integral = matches!(text, "∫" | "∬" | "∭" | "∮" | "∯");
+        let integral = matches!(text, "∫" | "∬" | "∭" | "⨌" | "∮" | "∯" | "∰");
         let factor = match (env.level == Level::Display, integral) {
             (true, true) => 2.0,
             (true, false) => 1.45,
@@ -667,20 +670,12 @@ impl Math<'_, '_, '_> {
             Accent::Bar => {
                 let w = if single { s * 0.45 } else { bw };
                 let x = if single { cx - w / 2.0 } else { 0.0 };
-                out.items.push(Item::Fill {
-                    rect: Rect::new(x, top - t, w, t),
-                    color,
-                    radius: 0.0,
-                });
+                out.bar(x, top - t / 2.0, w, t, color);
                 out.asc = out.asc.max(-top + t);
             }
             Accent::Underline => {
                 let y = desc + s * 0.1;
-                out.items.push(Item::Fill {
-                    rect: Rect::new(0.0, y, bw, t),
-                    color,
-                    radius: 0.0,
-                });
+                out.bar(0.0, y + t / 2.0, bw, t, color);
                 out.desc = out.desc.max(y + t);
             }
             Accent::Hat | Accent::Check => {

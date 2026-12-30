@@ -54,6 +54,49 @@ fn use_reindent(app: &mut App, dir: &Path) {
 }
 
 #[test]
+fn helix_formats_disjoint_lines_in_one_undo_step() {
+    use winc_core::Selection;
+
+    let dir = format_folder("format-helix");
+    let path = dir.join("src/main.rs");
+    let original = "a0\na1\na2";
+    std::fs::write(&path, original).unwrap();
+    std::fs::create_dir_all(dir.join(".winc")).unwrap();
+    std::fs::write(
+        dir.join(".winc/config.json"),
+        r#"{"format":{"onSave":true}}"#,
+    )
+    .unwrap();
+    let mut app = app_with(&dir, false);
+    app.open_path(&path);
+    app.config
+        .format_commands
+        .insert("rust".to_owned(), "sed p".to_owned());
+    app.config.vim_enabled = Some(true);
+    app.config.vim_helix = Some(true);
+    app.vim_apply_config();
+    let points = vec![Selection::point(0), Selection::point(6)];
+    app.editor
+        .active_mut()
+        .unwrap()
+        .set_selections(points.clone(), 1);
+    assert!(app.vim_press(winc_vim::Key::char('=')));
+    let id = app.editor.active().unwrap().id;
+    app.format_then_save(id);
+    app.wait_formatting();
+    app.wait_for_save(id);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "a0\na0\na1\na2\na2"
+    );
+    assert_eq!(text(&app), "a0\na0\na1\na2\na2");
+    assert!(app.vim_press(winc_vim::Key::char('u')));
+    assert_eq!(text(&app), original);
+    assert_eq!(app.editor.active().unwrap().selections(), (points, 1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn edits_made_while_formatting_win() {
     let dir = format_folder("format-stale");
     let mut app = app_with(&dir, false);

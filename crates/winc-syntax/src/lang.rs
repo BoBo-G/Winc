@@ -165,6 +165,12 @@ impl Language {
         }
     }
 
+    /// 仅按内置文件名规则能否识别为此语言，不考虑用户和插件的文件类型关联。
+    pub fn matches_builtin_path(&self, path: &str) -> bool {
+        let (parent, name) = split_path(path);
+        builtin(parent, name).is_some_and(|language| language.id == self.id)
+    }
+
     /// 是否与 `other` 是同一种语言，或者同属一组相关的语言（`RELATED`）。
     pub fn is_related(&self, other: &Language) -> bool {
         self.id == other.id
@@ -573,9 +579,7 @@ impl FileAssociations {
 
     /// 按用户设置、窗口设置、内置规则的顺序识别路径或文件名。都认不出时再看首行。
     pub fn detect(&self, path: &str, first_line: &str) -> &'static Language {
-        let (parent, file_name) = path
-            .rsplit_once(std::path::is_separator)
-            .unwrap_or(("", path));
+        let (parent, file_name) = split_path(path);
         self.user_language(path, file_name)
             .or_else(|| self.files.get(file_name).copied())
             .or_else(|| builtin(parent, file_name))
@@ -645,6 +649,11 @@ fn lowercase_extension(extension: &str) -> Cow<'_, str> {
 /// 都认不出时返回纯文本的规则。
 pub fn detect(file_name: &str) -> &'static Language {
     detect_with_first_line(file_name, "")
+}
+
+fn split_path(path: &str) -> (&str, &str) {
+    path.rsplit_once(std::path::is_separator)
+        .unwrap_or(("", path))
 }
 
 /// 按内置规则识别文件名 `file_name`；认不出时返回 `None`。

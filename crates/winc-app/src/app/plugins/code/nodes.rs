@@ -3,7 +3,7 @@
 use crate::app::plugins::pages::ButtonImage;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use winc_config::Json;
@@ -18,9 +18,9 @@ pub(in crate::app::plugins) use media::{decode, image_mime, valid_key};
 use super::messages::{MAX_TEXT, clip, openable, plain, valid_id};
 use crate::app::plugins::pages::controls::{HIGH, InputKeys, InputKind};
 use crate::app::plugins::pages::{
-    LinkTarget, MAX_CODE_INPUTS, MAX_CONTROLS, MAX_DEPTH, MAX_FIELD_TEXT, MAX_INPUTS, MAX_METADATA,
-    MAX_NODES, MAX_PAGE_CELLS, MAX_PAGE_TEXT, MAX_TREE_ITEMS, NodeKind, PageNode, RichText, Span,
-    SpanColor, SpanStyle, Tone,
+    CodeDocument, LinkTarget, MAX_CODE_INPUTS, MAX_CONTROLS, MAX_DEPTH, MAX_FIELD_TEXT, MAX_INPUTS,
+    MAX_METADATA, MAX_NODES, MAX_PAGE_CELLS, MAX_PAGE_TEXT, MAX_TREE_ITEMS, NodeKind, PageNode,
+    RichText, Span, SpanColor, SpanStyle, Tone,
 };
 use winc_theme::ANSI_KEYS;
 
@@ -36,6 +36,12 @@ pub(super) const MAX_SPANS: usize = 10_000;
 pub(super) const MAX_TOOLTIP: usize = 500;
 /// 代码块的语言标识最多保留的字符数。
 pub(super) const MAX_LANGUAGE: usize = 32;
+/// 代码框所属文档的路径和解释器路径最多的字节数，更长的被忽略。
+const MAX_DOCUMENT_PATH: usize = 4096;
+/// 代码框所属文档的行首文字与诊断代码每项最多的字节数，更长的被忽略。
+const MAX_DOCUMENT_RULE: usize = 64;
+/// 代码框所属文档的行首文字与诊断代码各自最多的项数。
+const MAX_DOCUMENT_RULES: usize = 32;
 /// 列表最多的项数，更长的列表被忽略。
 pub(super) const MAX_LIST_ITEMS: usize = 100;
 /// 标签组最多的子节点数，更多的子节点被略去。
@@ -413,6 +419,33 @@ fn flag(item: &Json, key: &str) -> bool {
     item.get(key).and_then(Json::as_bool) == Some(true)
 }
 
+/// 读取代码框所属的文档 `document`，没有合法的相对路径时为 `None`。
+fn code_document(item: &Json) -> Option<Arc<CodeDocument>> {
+    let document = item.get("document")?;
+    let text = |key| {
+        (document.get(key).and_then(Json::as_str))
+            .filter(|text| !text.is_empty() && text.len() <= MAX_DOCUMENT_PATH)
+            .filter(|text| !text.contains(char::is_control))
+    };
+    let list = |key| {
+        let items = document.get(key).and_then(Json::as_array).into_iter();
+        (items.flatten().filter_map(Json::as_str))
+            .filter(|text| !text.is_empty() && text.len() <= MAX_DOCUMENT_RULE)
+            .take(MAX_DOCUMENT_RULES)
+            .map(str::to_owned)
+            .collect()
+    };
+    let path = text("path").filter(|path| {
+        (Path::new(path).components()).all(|part| matches!(part, Component::Normal(_)))
+    })?;
+    Some(Arc::new(CodeDocument {
+        path: path.to_owned(),
+        skip: list("skipLines"),
+        ignore: list("ignoreCodes"),
+        python: text("python").map(str::to_owned),
+    }))
+}
+
 /// 读取 `item` 的色调字段 `tone`，没有或名称未知时为 `None`。
 fn tone(item: &Json) -> Option<Tone> {
     item.get("tone")
@@ -481,6 +514,7 @@ fn kind(item: &Json, id: Option<&str>, reader: &mut Reader) -> Option<NodeKind> 
             Some(NodeKind::Input {
                 kind: InputKind::Text,
                 language: Some(language.into()),
+                document: code_document(item),
                 caption: controls::caption(item),
                 value: Arc::new(source.to_owned()),
                 placeholder: String::new(),
@@ -579,6 +613,7 @@ fn kind(item: &Json, id: Option<&str>, reader: &mut Reader) -> Option<NodeKind> 
             Some(NodeKind::Input {
                 kind,
                 language: None,
+                document: None,
                 caption: controls::caption(item),
                 value: Arc::new(super::messages::input_text(field("value"), multiline)),
                 placeholder: plain(field("placeholder"), MAX_TEXT, false),

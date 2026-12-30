@@ -3,6 +3,9 @@
 //! ```text
 //! cargo xtask samples          生成测试样本到 target/samples/
 //! cargo xtask bench [次数]      构建 release，测启动、内存、滚动，对照预算（默认启动测 20 次）
+//! cargo xtask bench --startup 文件 [次数] [--app 路径 | --fresh-app 路径]
+//!                              只测指定文件的首帧分布（默认 100 次）。指定可信的 macOS 应用包
+//!                              则不重新构建。--app 直接执行，--fresh-app 每次测新副本和同副本重开
 //! cargo xtask app [--target 目标] [--no-build]
 //!                              构建 release，组成临时签名的 macOS 应用 winc.app；目标是
 //!                              aarch64-apple-darwin 或 x86_64-apple-darwin，默认本机的架构
@@ -81,6 +84,9 @@ fn main() -> ExitCode {
         Some("tidy") => dev::tidy().map(|()| true),
         Some("vim-fixtures") => vim::fixtures(&args[1..]),
         Some("syntax") => syntax::run(&args[1..]),
+        Some("bench") if args.get(1).is_some_and(|s| s == "--startup") => {
+            bench::startup(&args[2..]).map(|()| true)
+        }
         Some("bench") => {
             // 至少测一次，否则没有样本可排序、无法取出中位数。
             let runs = args

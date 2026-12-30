@@ -61,6 +61,23 @@ pub fn register(target: Target, connection: Connection) -> std::sync::Weak<Conne
     let connection = Arc::new(connection);
     let registered = Arc::downgrade(&connection);
     let mut connections = CONNECTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+    // Unix 上同一 SSH 主机及其容器可能共用一条底层连接。只在登记时归组，
+    // 读取时无需查表。断开的旧连接不能耗尽重连后的预算。
+    if cfg!(unix)
+        && let Some(host) = connection.link.ssh_host.get()
+        && let Some(peer) = connections.iter().flatten().find_map(|(other, peer)| {
+            (other != &target
+                && peer.link.ssh_host.get() == Some(host)
+                && !peer.link.closed()
+                && !peer.link.stalled.load(Ordering::Relaxed))
+            .then_some(peer)
+        })
+    {
+        let _ = connection
+            .link
+            .reads
+            .set(Arc::clone(peer.link.reads.get_or_init(Default::default)));
+    }
     forward::stop_forwards(Some(&target));
     let replaced = connections
         .get_or_insert_with(HashMap::new)
@@ -126,19 +143,42 @@ fn probe_ssh() {
             .map(|(target, connection)| (target.clone(), Arc::clone(connection)))
             .collect()
     };
+    probe_hosts(hosts);
+}
+
+fn probe_hosts(hosts: Vec<(Target, Arc<Connection>)>) {
     let deadline = Instant::now() + PROBE;
     let probes: Vec<_> = hosts
         .into_iter()
         .filter_map(|(target, connection)| {
-            let (id, heard) = connection.link.ping(deadline)?;
-            Some((target, connection, id, heard))
+            let sent = Arc::new(std::sync::OnceLock::new());
+            let (id, heard) = connection
+                .link
+                .ping_observed(deadline, Some(Arc::clone(&sent)))?;
+            Some((target, connection, id, heard, sent))
         })
         .collect();
     if probes.is_empty() {
         return;
     }
     thread::sleep(deadline.saturating_duration_since(Instant::now()));
-    for (target, connection, id, heard) in probes {
+    // 在同一截止时间采样。队列阻塞、写失败或截止时间后才刷出的帧不能判定网络中断。
+    let mut sent: Vec<_> = probes
+        .into_iter()
+        .filter_map(|(target, connection, id, heard, sent)| {
+            let at = sent.get().copied().filter(|&at| at <= deadline);
+            if let Some(at) = at {
+                Some((at, target, connection, id, heard))
+            } else {
+                connection.link.forget(id);
+                None
+            }
+        })
+        .collect();
+    // 每台主机从真正发出时起获得完整的应答时间，较早发出的不用等最后一台。
+    sent.sort_by_key(|probe| probe.0);
+    for (at, target, connection, id, heard) in sent {
+        thread::sleep((at + PROBE).saturating_duration_since(Instant::now()));
         if connection.link.forget(id) {
             disconnect_if(&target, Some((&connection, heard)));
         }

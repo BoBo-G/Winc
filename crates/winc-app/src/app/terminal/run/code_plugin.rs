@@ -11,7 +11,7 @@ use winc_pty::protocol::{Size, ToHelper};
 
 use super::super::python::TermPython;
 use super::super::{
-    DEFAULT_HEIGHT, DEFAULT_WIDTH, Dock, MIN_HEIGHT, MIN_WIDTH, Request, grid_slack,
+    DEFAULT_HEIGHT, DEFAULT_WIDTH, Dock, MIN_HEIGHT, MIN_WIDTH, Request, TerminalPanel, grid_slack,
 };
 use super::*;
 
@@ -27,6 +27,8 @@ pub(in crate::app) struct PluginTerminal {
     pub(in crate::app) title: String,
     /// 是否切到新标签并把焦点交给它。
     pub(in crate::app) show: bool,
+    /// 作为受管终端打开时插件的标识。
+    pub(in crate::app) managed: Option<String>,
 }
 
 /// 等用户 shell 的环境取到以后才能启动的终端：环境里缺的是用户 shell 的变量。
@@ -37,13 +39,11 @@ pub(in crate::app::terminal) struct EnvWait {
     extra: Vec<(String, String)>,
 }
 
-/// 设置环境变量 `key`，替换已有的同名变量。Windows 上变量名不区分大小写。
-fn set_env(env: &mut Env, key: Vec<u8>, value: Vec<u8>) {
-    env.retain(|(old, _)| match cfg!(windows) {
-        true => !old.eq_ignore_ascii_case(&key),
-        false => *old != key,
-    });
-    env.push((key, value));
+impl RunStart {
+    /// 后台终端不展开面板，受管终端在建好标签后才按所在位置显示。
+    pub(in crate::app::terminal) fn needs_panel(&self) -> bool {
+        !self.quiet && self.entry.managed.is_none()
+    }
 }
 
 /// Windows 的程序 `name` 是否为带目录的相对路径。
@@ -60,8 +60,7 @@ fn relative_program(name: &str) -> bool {
 impl App {
     /// 排入启动 `spec` 的请求，返回为新标签保留的编号。
     ///
-    /// `spec.show` 为真时显示终端面板：辅助进程在面板排好版以后才建标签，所以面板收起时也要先
-    /// 展开。为假时面板的展开状态和焦点都不变，标签建在面板里，用户之后可以在标签栏找到。
+    /// 普通终端在默认面板打开，受管终端沿用同一插件的标签位置。`spec.show` 为假时不切换焦点。
     /// `shell` 是用户的 shell 环境，程序在其中的 `PATH` 里查找；环境还没有取到时，终端在取到之后
     /// 才启动。
     ///
@@ -93,8 +92,7 @@ impl App {
             args: words.collect(),
             cwd: None,
             env: spec.env.clone(),
-            depends_on: Vec::new(),
-            depends_order: Default::default(),
+            ..RunConfig::default()
         };
         let launch = Launch {
             program: Some(config.command.clone().into_bytes()),
@@ -113,13 +111,9 @@ impl App {
         let instance = self.terminal.reserve_instance();
         let label = config.name.clone();
         let entry = RunEntry {
-            folder: spec.cwd,
-            config,
-            detected: false,
-            install: None,
-            plugin: None,
-            debug: false,
             code: true,
+            managed: spec.managed,
+            ..RunEntry::new(spec.cwd, config)
         };
         let start = RunStart {
             entry,
@@ -132,6 +126,7 @@ impl App {
             instance: Some(instance),
             quiet: !spec.show,
         };
+        let panel = start.needs_panel();
         // 环境没有取到时不能用不完整的环境启动：在后台取到以后再排入。
         match self.link.proxy.clone().filter(|_| !shell.is_ready()) {
             Some(proxy) => {
@@ -148,25 +143,25 @@ impl App {
                 self.terminal.run_queue.push(RunStart { env, ..start });
             }
         }
-        match spec.show {
-            true => self.reveal_run_panel(None, true),
-            false => self.start_hidden_terminal(),
-        }
+        self.start_plugin_terminal(panel);
         if let Some(error) = self.terminal.error.clone() {
             self.stop_plugin_terminal((id, instance));
             return Err(error.to_string());
         }
-        if spec.show {
-            self.focus_terminal_dock(Dock::Primary);
-        }
         Ok((id, instance))
     }
 
-    /// 启动辅助进程并让排队的终端建出标签，面板的展开状态和焦点不变。
-    fn start_hidden_terminal(&mut self) {
-        self.ensure_terminal_panel_group();
-        self.start_terminal();
-        self.sync_terminal();
+    /// 只有需要默认面板的终端才在启动前展开它。受管终端由 `show_plugin_terminal` 聚焦。
+    fn start_plugin_terminal(&mut self, panel: bool) {
+        if panel {
+            self.reveal_run_panel(None, true);
+            if self.terminal.error.is_none() {
+                self.focus_terminal_dock(Dock::Primary);
+            }
+        } else {
+            self.start_terminal();
+            self.sync_terminal();
+        }
     }
 
     /// 新建的标签使用的尺寸和网格放不下一整行的零头。
@@ -214,10 +209,15 @@ impl App {
             false,
         );
         for (key, value) in shell.vars_now().iter().flat_map(|vars| vars.iter()) {
-            set_env(&mut env, os_bytes(key), os_bytes(value));
+            set_env(&mut env, os_bytes(key), os_bytes(value), cfg!(windows));
         }
         for (key, value) in extra {
-            set_env(&mut env, key.into_bytes(), value.into_bytes());
+            set_env(
+                &mut env,
+                key.into_bytes(),
+                value.into_bytes(),
+                cfg!(windows),
+            );
         }
         env
     }
@@ -245,22 +245,15 @@ impl App {
             return true;
         }
         let (tab, instance) = handle;
-        let Some(at) = self.terminal.group_of(tab) else {
-            return false;
-        };
-        self.with_terminal_group(at, |app| {
-            let t = &mut app.terminal;
-            let Some(found) = t
-                .by_id(tab)
-                .filter(|found| found.instance == instance && found.ended.is_none())
-            else {
-                return;
-            };
+        let t = &mut self.terminal;
+        if let Some(found) = TerminalPanel::find_in_groups(&mut t.tabs, &mut t.groups, tab)
+            .filter(|found| found.instance == instance && found.ended.is_none())
+        {
             found.stopped = true;
             if let Some(client) = &t.client {
                 client.send(&ToHelper::Stop { tab });
             }
-        });
+        }
         false
     }
 
@@ -289,16 +282,10 @@ impl App {
     /// 向辅助进程要编号和实例号为 `handle` 的终端的全部内容，返回请求的编号。标签还没有建出来
     /// 或实例不匹配时返回 `None`。
     pub(in crate::app) fn request_plugin_output(&mut self, handle: (u16, u64)) -> Option<u32> {
-        let (tab, instance) = handle;
-        let at = self.terminal.group_of(tab)?;
-        let matches = self.with_terminal_group(at, |app| {
-            app.terminal
-                .by_id(tab)
-                .is_some_and(|found| found.instance == instance)
-        });
-        if !matches {
+        if !self.plugin_terminal_spawned(handle) {
             return None;
         }
+        let tab = handle.0;
         let t = &mut self.terminal;
         let client = t.client.as_ref()?;
         t.next_request = t.next_request.wrapping_add(1);
@@ -315,40 +302,26 @@ impl App {
 
     /// 编号和实例号为 `handle` 的终端是否已经交给辅助进程（含拆分出的窗格）。
     pub(in crate::app) fn plugin_terminal_spawned(&self, handle: (u16, u64)) -> bool {
-        let (tab, instance) = handle;
-        let Some(at) = self.terminal.group_of(tab) else {
-            return false;
-        };
-        let tabs = if at == self.terminal.group_at {
-            &self.terminal.tabs
-        } else {
-            &self.terminal.groups[at].tabs
-        };
-        tabs.iter()
-            .flat_map(crate::app::terminal::TermTab::panes)
-            .any(|found| found.id == tab && found.instance == instance)
+        self.terminal
+            .all_tabs()
+            .flat_map(TermTab::panes)
+            .any(|pane| (pane.id, pane.instance) == handle)
     }
 
-    /// 若 `handle` 仍在启动或环境等待队列中，改为前台显示并展开面板；返回是否命中队列。
+    /// 若 `handle` 仍在等待启动或环境变量，改为在前台显示。
     pub(in crate::app) fn reveal_queued_plugin_terminal(&mut self, handle: (u16, u64)) -> bool {
-        let mut found = false;
-        for start in &mut self.terminal.run_queue {
-            if start.matches_handle(handle) {
-                start.quiet = false;
-                found = true;
-            }
-        }
-        for wait in &mut self.terminal.env_wait {
-            if wait.start.matches_handle(handle) {
-                wait.start.quiet = false;
-                found = true;
-            }
-        }
-        if found {
-            self.reveal_run_panel(None, true);
-            self.focus_terminal_dock(Dock::Primary);
-        }
-        found
+        let t = &mut self.terminal;
+        let mut starts = t
+            .run_queue
+            .iter_mut()
+            .chain(t.env_wait.iter_mut().map(|wait| &mut wait.start));
+        let Some(start) = starts.find(|start| start.matches_handle(handle)) else {
+            return false;
+        };
+        start.quiet = false;
+        let panel = start.needs_panel();
+        self.start_plugin_terminal(panel);
+        true
     }
 
     /// 切到编号和实例号为 `handle` 的终端并把焦点交给它，所在的面板收起时先展开。
@@ -357,6 +330,7 @@ impl App {
             return;
         }
         let tab = handle.0;
+        self.unpark_terminal(tab);
         let Some(at) = self.terminal.group_of(tab) else {
             return;
         };

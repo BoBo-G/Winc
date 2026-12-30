@@ -79,7 +79,7 @@ impl App {
         if state.docs.is_empty() {
             return None;
         }
-        for doc in &self.editor.documents {
+        for doc in self.editor.every() {
             let Some(list) = state.docs.get_mut(&doc.id) else {
                 continue;
             };
@@ -97,9 +97,10 @@ impl App {
         let visible: Vec<_> = (self.editor.panes.others.iter())
             .filter_map(|pane| pane.active)
             .chain(self.editor.active().map(|doc| doc.id))
+            .chain(self.editor.hidden.iter().map(|doc| doc.id))
             .collect();
         let mut wanted = Vec::new();
-        for doc in &self.editor.documents {
+        for doc in self.editor.every() {
             let Some(list) = state.docs.get(&doc.id) else {
                 continue;
             };

@@ -6,10 +6,31 @@ use std::ops::ControlFlow;
 use std::sync::mpsc::Sender;
 use std::thread;
 
-use winc_backend::remote::Stopper;
 use winc_search::Scope;
 
 use super::*;
+
+#[derive(Clone)]
+pub(super) enum Dirty {
+    Text(Rope),
+    Indexed,
+}
+
+impl Dirty {
+    pub(super) fn search(
+        &self,
+        searcher: &Searcher<'_>,
+        budget: &Budget,
+    ) -> Option<Vec<LineMatch>> {
+        match self {
+            Self::Text(rope) => searcher.text(rope),
+            Self::Indexed => {
+                budget.mark_skipped();
+                None
+            }
+        }
+    }
+}
 
 impl ProjectSearch {
     /// 按当前的匹配器在后台搜索 `source` 中的文件，取代正在进行的搜索（旧的随之停止）。
@@ -19,7 +40,7 @@ impl ProjectSearch {
     pub(super) fn launch(
         &mut self,
         source: Source,
-        dirty: Arc<HashMap<PathBuf, Rope>>,
+        dirty: impl IntoIterator<Item = (PathBuf, Rope)>,
         refresh: Option<Refresh>,
     ) {
         let (Some(matcher), Some(wake), Some(query)) = (&self.matcher, &self.wake, &self.query)
@@ -28,15 +49,25 @@ impl ProjectSearch {
         };
         let (sender, receiver) = mpsc::channel();
         let run = Arc::new(Run::default());
-        let mut dirty_by_name: HashMap<OsString, Vec<(PathBuf, Rope)>> = HashMap::new();
-        for (path, rope) in dirty.iter() {
+        let dirty: HashMap<_, _> = dirty
+            .into_iter()
+            .map(|(path, rope)| (path, Dirty::Text(rope)))
+            .chain(
+                self.unsaved_large
+                    .iter()
+                    .cloned()
+                    .map(|path| (path, Dirty::Indexed)),
+            )
+            .collect();
+        let mut dirty_by_name: HashMap<OsString, Vec<(PathBuf, Dirty)>> = HashMap::new();
+        for (path, text) in &dirty {
             if !winc_backend::is_remote(path)
                 && let Some(name) = path.file_name()
             {
                 dirty_by_name
                     .entry(name.to_os_string())
                     .or_default()
-                    .push((crate::canonical_path(path), rope.clone()));
+                    .push((crate::canonical_path(path), text.clone()));
             }
         }
         // 界面保留完整的掩码；远端与本机一样，按选中根目录内的相对路径匹配。
@@ -45,6 +76,7 @@ impl ProjectSearch {
             query.include.clone_from(relative);
         }
         let walk = Walk {
+            sessions: self.sessions.clone(),
             root: self.root.clone(),
             extra: Arc::clone(&self.labelled),
             query,
@@ -84,8 +116,6 @@ pub(super) struct Run {
     pub(super) budget: Budget,
     /// 有远端主机上的搜索没能完成（连接中断、远端出错），结果不全。
     pub(super) remote_failed: AtomicBool,
-    /// 进行中的远端搜索各自的结束句柄；停止后放进来的立即结束。
-    remote: Mutex<Vec<Stopper>>,
 }
 
 impl Default for Run {
@@ -93,42 +123,22 @@ impl Default for Run {
         Self {
             budget: Budget::new(MAX_RESULTS),
             remote_failed: AtomicBool::new(false),
-            remote: Mutex::default(),
-        }
-    }
-}
-
-impl Run {
-    /// 让搜索尽快停止：本机的线程看到停止标志后退出，远端的搜索由服务进程结束。
-    pub(super) fn stop(&self) {
-        self.budget.stop();
-        let remote =
-            std::mem::take(&mut *self.remote.lock().unwrap_or_else(PoisonError::into_inner));
-        remote.iter().for_each(Stopper::stop);
-    }
-
-    /// 登记一个进行中的远端搜索；搜索已经停止时立即结束它。
-    pub(super) fn watch(&self, stopper: Stopper) {
-        let mut remote = self.remote.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.budget.stopped() {
-            stopper.stop();
-        } else {
-            remote.push(stopper);
         }
     }
 }
 
 /// 一次搜索的后台部分。
 pub(super) struct Walk {
+    pub(super) sessions: SearchSessions,
     pub(super) root: PathBuf,
     /// 一并搜索的附加目录：相对路径中的前缀和目录。
     pub(super) extra: Arc<[(String, PathBuf)]>,
     pub(super) query: Query,
     pub(super) matcher: Matcher,
     pub(super) source: Source,
-    pub(super) dirty: Arc<HashMap<PathBuf, Rope>>,
+    pub(super) dirty: HashMap<PathBuf, Dirty>,
     /// 本机未保存文档按文件名分组的规范路径与内容：先按文件名快速跳过无关文件，命中时再比对规范路径。
-    dirty_by_name: HashMap<OsString, Vec<(PathBuf, Rope)>>,
+    dirty_by_name: HashMap<OsString, Vec<(PathBuf, Dirty)>>,
     pub(super) run: Arc<Run>,
     wake: Arc<dyn Fn() + Send + Sync>,
     /// 上一次唤醒界面线程的时刻；为 `None`（第一批结果）时立即唤醒。
@@ -184,8 +194,10 @@ impl Walk {
             let paths = scope.paths(self.run.budget.stop_flag());
             winc_search::search_parallel(paths, &self.matcher, &self.run.budget, {
                 |searcher, path| {
-                    let found = match self.dirty_rope(path) {
-                        Some(rope) => searcher.text(rope).map(|matches| (matches, false)),
+                    let found = match self.dirty_text(path) {
+                        Some(text) => text
+                            .search(searcher, &self.run.budget)
+                            .map(|matches| (matches, false)),
                         None => searcher.file(path),
                     };
                     match found {
@@ -196,10 +208,6 @@ impl Walk {
                     }
                 }
             });
-            // 本机的部分达到上限而停止时，远端的部分也不必再找。
-            if self.run.budget.stopped() {
-                self.run.stop();
-            }
         });
 
         let _ = sender.send(Message::Done);
@@ -207,9 +215,9 @@ impl Walk {
     }
 
     /// 查找 `path` 对应的未保存文档内容：先按原路径直接查，未命中且存在同名未保存文档时再按规范路径查。
-    fn dirty_rope(&self, path: &Path) -> Option<&Rope> {
-        if let Some(rope) = self.dirty.get(path) {
-            return Some(rope);
+    fn dirty_text(&self, path: &Path) -> Option<&Dirty> {
+        if let Some(text) = self.dirty.get(path) {
+            return Some(text);
         }
         if self.dirty_by_name.is_empty() || winc_backend::is_remote(path) {
             return None;
@@ -218,10 +226,10 @@ impl Walk {
         let real = crate::canonical_path(path);
         candidates
             .iter()
-            .find_map(|(p, rope)| (*p == real).then_some(rope))
+            .find_map(|(p, text)| (*p == real).then_some(text))
     }
 
-    /// 按内存中的内容搜索未命名的文档，结果以 [`untitled_key`] 为键、以名字为相对路径；达到
+    /// 按内存中的内容搜索未命名的文档，结果以 [`untitled_key`] 为键、以名字为相对路径；超过
     /// 上限、或界面线程已不再接收时返回 `Break`。
     fn search_untitled(&self, untitled: &[Untitled], sender: &Sender<Message>) -> ControlFlow<()> {
         let searcher = Searcher::new(&self.matcher, &self.run.budget);
@@ -237,7 +245,7 @@ impl Walk {
         ControlFlow::Continue(())
     }
 
-    /// 记入一个文件的匹配并送给界面线程；达到上限、或界面线程已不再接收时返回 `Break`。
+    /// 记入一个文件的匹配并送给界面线程；超过上限、或界面线程已不再接收时返回 `Break`。
     pub(super) fn emit(
         &self,
         path: PathBuf,

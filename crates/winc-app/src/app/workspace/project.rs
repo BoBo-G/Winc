@@ -277,6 +277,13 @@ impl App {
         self.set_project_watch(project.watch);
     }
 
+    /// 在已打开项目主目录的窗口中载入项目并显示文件树。
+    pub(crate) fn open_project_here(&mut self, project: &ProjectFolders) {
+        self.apply_project(project);
+        self.folders_changed();
+        self.show_files();
+    }
+
     /// 只采用已保存的项目文件中的监视开关。编辑中暂时不是有效项目时保留原设置。
     pub(super) fn project_watch_saved(&mut self, file: &Path) {
         if let Ok((_, watch)) = read_project_with_watch(file) {

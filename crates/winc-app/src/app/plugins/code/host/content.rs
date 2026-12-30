@@ -14,6 +14,12 @@ pub(in crate::app::plugins::code) struct Content {
 }
 
 impl Process {
+    pub(super) fn staging(&self, doc: DocumentId) -> bool {
+        self.jobs
+            .iter()
+            .any(|job| job.stage.as_ref().is_some_and(|stage| stage.tab == doc))
+    }
+
     /// 页面关闭后使尚在读取的快照失效。
     pub(in crate::app::plugins::code) fn cancel_stage_read(&mut self, doc: DocumentId) {
         for job in &mut self.jobs {
@@ -74,11 +80,8 @@ impl App {
             return;
         };
         let code = &mut plugins.code;
-        if code.running.get(plugin).is_some_and(|p| {
-            p.jobs
-                .iter()
-                .any(|j| j.stage.as_ref().is_some_and(|s| s.tab == tab))
-        }) || code.saving.iter().any(|p| p.tab == tab)
+        if code.running.get(plugin).is_some_and(|p| p.staging(tab))
+            || code.saving.iter().any(|p| p.tab == tab)
             || self.editor.document(tab).is_none_or(|d| d.is_dirty())
         {
             return self.code_answer(plugin, id, method, Err(write_conflict()));

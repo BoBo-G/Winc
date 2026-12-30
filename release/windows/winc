@@ -2,8 +2,25 @@
 # Starts winc from a shell. WSL finds this script through the Windows Path; winc receives the
 # distribution so that absolute paths given here resolve inside it. --launcher lets winc.exe start its
 # window in the background, so the command returns instead of waiting for winc to exit.
-dir="$(dirname "$(dirname "$(realpath "$0")")")"
+script="$(realpath "$0" 2>/dev/null || readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
+dir="$(dirname "$(dirname "$script")")"
 if [ -n "$WSL_DISTRO_NAME" ]; then
+    # A directory known to the Linux shell need not be probed through the Windows share.
+    # Preserve options and file arguments, including paths with a line number.
+    if [ "$#" -eq 1 ] && [ -d "$1" ]; then
+        case "$1" in
+            -*) ;;
+            ..|../*|*/..|*/../*)
+                # Resolve parent components in Linux before the client collapses them
+                # lexically. A symlink's physical parent can differ from its shell path.
+                if folder="$(CDPATH= cd -P "$1" && pwd -P)"; then
+                    set -- "${folder%/}/"
+                fi
+                ;;
+            /*) set -- "${1%/}/" ;;
+            *) set -- "${PWD%/}/${1%/}/" ;;
+        esac
+    fi
     exec "$dir/winc.exe" --launcher --wsl "$WSL_DISTRO_NAME" "$@"
 fi
 exec "$dir/winc.exe" --launcher "$@"

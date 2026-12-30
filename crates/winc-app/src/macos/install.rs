@@ -30,12 +30,21 @@ pub struct Location {
     pub image: Option<PathBuf>,
 }
 
-/// 应用从磁盘映像运行，或被系统复制到随机位置运行时，返回原来的位置；其他情况（位于「应用
-/// 程序」文件夹或其他位置，或不是以 `.app` 包运行）返回 `None`。
-pub fn needs_install() -> Option<Location> {
-    let (bundle, translocated) = original_path(&bundle_path()?);
+/// 只在主线程读主程序包的路径。已安装的应用不必探测磁盘映像或启动后台任务。
+pub fn candidate_path() -> Option<PathBuf> {
+    let path = bundle_path()?;
+    (!installed(&path)).then_some(path)
+}
+
+fn installed(bundle: &Path) -> bool {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    if inside_applications(&bundle, home.as_deref()) {
+    inside_applications(bundle, home.as_deref())
+}
+
+/// 从磁盘映像运行，或被系统复制到随机位置运行时，返回原来的位置。
+pub fn needs_install(path: &Path) -> Option<Location> {
+    let (bundle, translocated) = original_path(path);
+    if translocated && installed(&bundle) {
         return None;
     }
     let image = volume_of(&bundle).filter(|volume| is_disk_image(volume));

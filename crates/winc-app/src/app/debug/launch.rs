@@ -1,5 +1,6 @@
 //! 调试适配器的启动：选择适配器、拼出启动参数，并在项目所在的主机上运行适配器。
 
+use std::collections::BTreeMap;
 use std::io;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -14,10 +15,10 @@ use super::DebugEntry;
 use crate::app::plugins::program_platform;
 use crate::app::{App, UserEvent};
 
-/// 插件提供的一个调试适配器。
+/// 插件或用户设置提供的一个调试适配器。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Adapter {
-    /// 清单中的声明。
+    /// 清单中的声明，或由用户命令生成的声明。
     pub declared: Arc<Debugger>,
     /// 代入设置后的命令，依次尝试。
     pub commands: Vec<String>,
@@ -40,11 +41,6 @@ impl Adapter {
             && self.commands == other.commands
             && self.bins == other.bins
             && self.env == other.env
-    }
-
-    /// 是否适用于标识为 `language` 的语言。
-    pub(super) fn debugs(&self, language: &str) -> bool {
-        self.languages.contains(&language)
     }
 
     /// 返回在目录 `folder` 所在的主机上安装适配器的命令，没有时为空。
@@ -71,7 +67,7 @@ impl Adapter {
 }
 
 /// 返回目录 `folder` 所在主机的系统，未知时为 `None`。Windows 主机的系统可以由路径得知。
-fn host_platform(folder: &Path) -> Option<Platform> {
+pub(super) fn host_platform(folder: &Path) -> Option<Platform> {
     program_platform(Some(folder)).or_else(|| on_windows(folder).then_some(Platform::Windows))
 }
 
@@ -136,12 +132,12 @@ fn expand(value: &mut Json, variables: &[(&str, String)]) {
     }
 }
 
-/// 检查 `value` 中是否引用了依赖当前文件的变量（`${file}` 或 `${fileDirname}`）。
-fn uses_file_variable(value: &Json) -> bool {
+/// 检查 `value` 中是否引用了 `variables` 中的变量。
+pub(super) fn uses(value: &Json, variables: &[&str]) -> bool {
     match value {
-        Json::String(text) => text.contains("${file}") || text.contains("${fileDirname}"),
-        Json::Array(items) => items.iter().any(uses_file_variable),
-        Json::Object(items) => items.values().any(uses_file_variable),
+        Json::String(text) => variables.iter().any(|name| text.contains(name)),
+        Json::Array(items) => items.iter().any(|item| uses(item, variables)),
+        Json::Object(items) => items.values().any(|item| uses(item, variables)),
         Json::Null | Json::Bool(_) | Json::Number(_) => false,
     }
 }
@@ -150,8 +146,13 @@ fn uses_file_variable(value: &Json) -> bool {
 /// 返回 `None`。
 ///
 /// 默认参数由 `adapter` 给出，配置中的同名参数优先。相对的 `program` 和 `cwd` 相对于配置所属的
-/// 目录，没有 `cwd` 时为该目录。
-pub(super) fn launch_arguments(adapter: &Adapter, entry: &DebugEntry) -> Option<String> {
+/// 目录，没有 `cwd` 时为该目录。`terminal` 是要并入的终端参数和终端的设备路径：列表接在同名列表
+/// 之前，其余的只补充缺少的参数。
+pub(super) fn launch_arguments(
+    adapter: &Adapter,
+    entry: &DebugEntry,
+    terminal: Option<(&BTreeMap<String, Json>, &str)>,
+) -> Option<String> {
     let folder = &entry.folder;
     let declared = &adapter.declared;
     let mut arguments = declared.common.clone();
@@ -159,7 +160,19 @@ pub(super) fn launch_arguments(adapter: &Adapter, entry: &DebugEntry) -> Option<
         arguments.extend(declared.arguments.clone());
     }
     arguments.extend(entry.config.arguments.clone());
-    if entry.target.is_none() && arguments.values().any(uses_file_variable) {
+    for (name, value) in terminal.iter().flat_map(|(added, _)| *added) {
+        match (arguments.get_mut(name), value) {
+            (Some(Json::Array(own)), Json::Array(items)) => {
+                own.splice(..0, items.iter().cloned());
+            }
+            (Some(_), _) => {}
+            (None, _) => {
+                arguments.insert(name.clone(), value.clone());
+            }
+        }
+    }
+    let of_file = |value: &Json| uses(value, &["${file}", "${fileDirname}"]);
+    if entry.target.is_none() && arguments.values().any(of_file) {
         return None;
     }
     let mut variables = vec![("${workspaceFolder}", host_text(folder))];
@@ -168,6 +181,7 @@ pub(super) fn launch_arguments(adapter: &Adapter, entry: &DebugEntry) -> Option<
         let dir = file.parent().unwrap_or(folder);
         variables.push(("${fileDirname}", host_text(dir)));
     }
+    variables.extend(terminal.map(|(_, path)| ("${terminal}", path.to_owned())));
     arguments
         .values_mut()
         .for_each(|value| expand(value, &variables));
@@ -377,7 +391,10 @@ fn resolve(
 impl App {
     /// 返回已安装的插件在目录 `folder` 中可用的适配器：官方插件的在其他插件之后，同类型的只取优先
     /// 的一个。
-    pub(super) fn installed_adapters(&self, folder: &Path) -> impl Iterator<Item = &Adapter> {
+    pub(in crate::app) fn installed_adapters(
+        &self,
+        folder: &Path,
+    ) -> impl Iterator<Item = &Adapter> {
         let platform = host_platform(folder);
         let plugins = self.contributions().into_iter();
         plugins.flat_map(move |found| found.debug_adapters(platform))
@@ -391,14 +408,57 @@ impl App {
             .map_or("", String::as_str)
     }
 
+    /// 按类型在当前主机可用的插件适配器中查找。
+    pub(in crate::app) fn installed_debug_adapter(
+        &self,
+        folder: &Path,
+        name: &str,
+    ) -> Option<&Adapter> {
+        self.installed_adapters(folder)
+            .find(|a| a.declared.name == name)
+    }
+
+    /// 用户为适配器 `name` 设置的命令只用于本机，不能传给远端主机。
+    fn local_debug_command(&self, folder: &Path, name: &str) -> Option<&str> {
+        let command = self.config.debug_adapters.get(name)?;
+        (LspPlace::of(folder) == LspPlace::Local).then_some(command)
+    }
+
+    /// 官方类型的命令只是覆盖项，协议、终端等参数仍须从官方插件取得。
+    pub(in crate::app) fn standalone_debug_command(
+        &self,
+        folder: &Path,
+        name: &str,
+    ) -> Option<&str> {
+        if crate::app::plugins::official_debuggers().any(|tool| tool.name == name) {
+            return None;
+        }
+        self.local_debug_command(folder, name)
+    }
+
+    /// 按调试配置中的类型查找适配器。保留插件声明的协议和参数，只有用户命令时按标准输入输出通信。
+    pub(super) fn resolve_debug_adapter(&self, folder: &Path, name: &str) -> Option<Adapter> {
+        if let Some(adapter) = self.installed_debug_adapter(folder, name) {
+            return Some(adapter.clone());
+        }
+        let command = self.standalone_debug_command(folder, name)?;
+        Some(Adapter {
+            declared: Arc::new(Debugger::stdio(name, command)),
+            commands: vec![command.to_owned()],
+            languages: Vec::new(),
+            official: false,
+            bins: None,
+            env: Vec::new(),
+            interpreter: Arc::default(),
+        })
+    }
+
     /// 返回代替配置 `entry` 的默认适配器的命令：配置中的 `adapter` 优先，其次是用户设置中的命令。
-    /// 用户设置中的命令只用于本机的目录。
     pub(super) fn custom_adapter(&self, entry: &DebugEntry) -> Option<String> {
         let config = &entry.config;
         config.command.clone().or_else(|| {
-            let local = LspPlace::of(&entry.folder) == LspPlace::Local;
-            let command = self.config.debug_adapters.get(&config.adapter);
-            command.filter(|_| local).cloned()
+            self.local_debug_command(&entry.folder, &config.adapter)
+                .map(str::to_owned)
         })
     }
 

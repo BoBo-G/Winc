@@ -228,6 +228,7 @@ impl App {
 
     /// 排除规则变化后重新列出文件树、快速打开的文件表和搜索结果。
     fn relist_excluded(&mut self) {
+        self.panels.tree.scans.cancel_fetches();
         self.rescan_tree(|_| {});
         self.picker_invalidate();
         if !self.panels.global.query.text().is_empty() {

@@ -1,6 +1,6 @@
 //! 读磁盘上的文件：按块读、解码并逐行匹配，不把整个文件读进内存。
 
-use std::io::Read;
+use std::io::{self, BufRead, BufReader, Read};
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -10,7 +10,9 @@ use memchr::{memchr_iter, memchr2_iter};
 use crate::file::{BINARY_SNIFF, LARGE_FILE, LINE_CAP, OPEN_LIMIT, looks_binary, visible_len};
 use crate::lines::{LineMatch, collect, for_each_line, joined_matches, joined_text};
 use crate::matcher::Matcher;
-use crate::text::{Encoding, UTF8_BOM, decode, file_encoding, unicode_escapes_view, utf16_text};
+use crate::text::{
+    Blocks, Decoded, Encoding, UTF8_BOM, decode, file_encoding, unicode_escapes_view, utf16_text,
+};
 
 /// 读文件时每块的大小（字节，256 KiB；测试中为 7 字节）。
 ///
@@ -35,11 +37,28 @@ pub fn search_file(
     limit: usize,
     cancel: &AtomicBool,
 ) -> Option<(Vec<LineMatch>, bool)> {
+    search_file_with_skip(matcher, buffer, path, limit, cancel, || {})
+}
+
+/// 与 [`search_file`] 相同。文件因大小限制而未能搜索时调用 `skipped`，二进制文件不计。
+pub(crate) fn search_file_with_skip(
+    matcher: &Matcher,
+    buffer: &mut Vec<u8>,
+    path: &Path,
+    limit: usize,
+    cancel: &AtomicBool,
+    skipped: impl FnOnce(),
+) -> Option<(Vec<LineMatch>, bool)> {
     let mut opened = winc_backend::fs::open(path, 0).ok()?;
     let size = opened.metadata.len;
     let large = size > LARGE_FILE;
-    // 大文件（按需从磁盘读取）不支持跨行查找，与文件内查找相同。
-    if size > OPEN_LIMIT || (large && matcher.is_multiline()) {
+    // 只读取二进制判定所需的前缀。无法排除是文本时，不能按「已搜完且无匹配」处理。
+    if exceeds_scan_limit(size, matcher.is_multiline()) {
+        buffer.resize(BINARY_SNIFF, 0);
+        let prefix = opened.reader().and_then(|mut file| file.read_exact(buffer));
+        if prefix.is_err() || !looks_binary(buffer) {
+            skipped();
+        }
         return None;
     }
 
@@ -58,17 +77,9 @@ pub fn search_file(
     let properties = !large && is_properties(path);
     if properties || matcher.is_multiline() {
         let mut bytes = std::mem::take(buffer);
-        bytes.try_reserve_exact(size as usize + 1).ok()?;
-        file.read_to_end(&mut bytes).ok()?;
-        let decoded = decode(&bytes);
-        let shown = if properties {
-            unicode_escapes_view(&decoded.text, decoded.encoding, None)
-        } else {
-            None
-        };
-        let text = shown
-            .as_ref()
-            .map_or(&*decoded.text, |(shown, ..)| shown.as_str());
+        read_whole(file, &mut bytes, size, skipped)?;
+        let decoded = decode_text(&bytes, properties);
+        let text = &decoded.text;
         let matches = if matcher.is_multiline() {
             let (text, starts) = joined_text(text);
             joined_matches(matcher, &text, &starts, limit)
@@ -121,9 +132,8 @@ pub fn search_file(
         // 不是 UTF-8：整个读入内存并识别编码，从头重新搜索（文件不超过 `LARGE_FILE`）。
         None if !large => {
             let mut bytes = Vec::new();
-            bytes.try_reserve_exact(size as usize + 1).ok()?;
             // 从头再读一遍。
-            opened.reader().ok()?.read_to_end(&mut bytes).ok()?;
+            read_whole(opened.reader().ok()?, &mut bytes, size, skipped)?;
             let decoded = decode(&bytes);
             let mut matches = Vec::new();
             let _ = for_each_line(&decoded.text, 0, true, |index, line| {
@@ -142,6 +152,141 @@ pub fn search_file(
     result
 }
 
+/// 已查过的文件长度不能约束持续追加的内容。整篇解码和编码回退都要在读取时复查，
+/// 包括已经读入的前缀。多取一个字节，不能把到达上限的前缀当作完整的查找结果。
+fn read_whole(
+    file: impl Read,
+    bytes: &mut Vec<u8>,
+    size: u64,
+    skipped: impl FnOnce(),
+) -> Option<()> {
+    let left = LARGE_FILE.checked_sub(bytes.len() as u64)?;
+    let reserve = size.saturating_sub(bytes.len() as u64).min(left) as usize;
+    bytes.try_reserve_exact(reserve + 1).ok()?;
+    file.take(left + 1).read_to_end(bytes).ok()?;
+    if bytes.len() as u64 > LARGE_FILE {
+        skipped();
+        return None;
+    }
+    Some(())
+}
+
+/// 跨行搜索需要整篇解码。逐行搜索可以分块读取，但仍受项目扫描的文件大小上限约束。
+fn exceeds_scan_limit(size: u64, multiline: bool) -> bool {
+    size > OPEN_LIMIT || (multiline && size > LARGE_FILE)
+}
+
+/// 整篇解码时，匹配和导出都使用编辑器中显示的文字。
+fn decode_text(bytes: &[u8], properties: bool) -> Decoded<'_> {
+    let mut decoded = decode(bytes);
+    if properties
+        && let Some((text, ..)) = unicode_escapes_view(&decoded.text, decoded.encoding, None)
+    {
+        decoded.text = text.into();
+    }
+    decoded
+}
+
+/// 从已打开的文件中依次读取指定行。每一项包含从 0 起的行号（升序且不重复）和对应的目标，
+/// 读到该行时将目标与去掉行尾的原文交给回调。编码和分行规则与搜索相同。
+///
+/// 大文件逐块读取，超过 [`LINE_CAP`] 的行只读到该长度。文件的行数不够时提前结束，`each` 返回
+/// `Break` 时停止。编码检测和分块读取时都会检查 `cancelled`。
+///
+/// # Errors
+///
+/// 取消或读取失败时返回对应的 `io::Error`。
+pub fn read_lines<T>(
+    path: &Path,
+    opened: winc_backend::fs::Opened,
+    wanted: impl Iterator<Item = (usize, T)>,
+    cancelled: &dyn Fn() -> bool,
+    mut each: impl FnMut(T, &str) -> ControlFlow<()>,
+) -> io::Result<()> {
+    let check = || check_cancelled(cancelled());
+    let mut wanted = wanted.peekable();
+    if wanted.peek().is_none() {
+        return Ok(());
+    }
+    check()?;
+    let size = opened.metadata.len;
+    if size > OPEN_LIMIT {
+        return Err(io::ErrorKind::FileTooLarge.into());
+    }
+    let handle = opened.into_handle();
+    let mut direct = Blocks {
+        file: &handle,
+        size,
+        at: 0,
+        check: &check,
+    };
+    if size <= LARGE_FILE {
+        let mut bytes = vec![0; size as usize];
+        for chunk in bytes.chunks_mut(CHUNK) {
+            direct.read_exact(chunk)?;
+        }
+        check()?;
+        let decoded = decode_text(&bytes, is_properties(path));
+        let _ = for_each_line(&decoded.text, 0, true, |index, line| {
+            if let Some((_, target)) = wanted.next_if(|(n, _)| *n == index) {
+                each(target, line)?;
+            }
+            match wanted.peek() {
+                Some(_) => ControlFlow::Continue(()),
+                None => ControlFlow::Break(()),
+            }
+        });
+        return Ok(());
+    }
+
+    let found = file_encoding(&handle, size, None, &check)?;
+    let mut decoded = found.reader(&handle, size, &check);
+    let source: &mut dyn Read = match &mut decoded {
+        Some(decoding) => decoding,
+        None => &mut direct,
+    };
+    let mut reader = BufReader::with_capacity(CHUNK, source);
+    // 与搜索一致，BOM 不占用第一行的长度上限。
+    if reader.fill_buf()?.starts_with(&UTF8_BOM) {
+        reader.consume(UTF8_BOM.len());
+    }
+    let (mut next, mut line) = (0, Vec::new());
+    for (index, target) in wanted {
+        while next < index {
+            if reader.skip_until(b'\n')? == 0 {
+                return Ok(());
+            }
+            next += 1;
+        }
+        line.clear();
+        if (&mut reader)
+            .take(LINE_CAP as u64)
+            .read_until(b'\n', &mut line)?
+            == 0
+        {
+            return Ok(());
+        }
+        let ended = line.pop_if(|b| *b == b'\n').is_some();
+        let shown = &line[..visible_len(&line, ended, LINE_CAP)];
+        if each(target, &String::from_utf8_lossy(shown)).is_break() {
+            return Ok(());
+        }
+        // 超长行未读到行尾，只有还要取后续行时才跳过余下的部分。
+        if ended {
+            next += 1;
+        }
+    }
+    Ok(())
+}
+
+fn check_cancelled(cancelled: bool) -> io::Result<()> {
+    if cancelled {
+        Err(io::Error::other("search cancelled"))
+    } else {
+        Ok(())
+    }
+}
+
 /// 按识别出的编码把大文件逐块解码后重新搜索；`first` 是按 UTF-8 搜过一遍的结果（UTF-16 的文件
 /// 没有），文件可直接按 UTF-8 读取时沿用它。
 fn search_decoded(
@@ -153,10 +298,7 @@ fn search_decoded(
     cancel: &AtomicBool,
     first: Option<(Vec<LineMatch>, bool)>,
 ) -> Option<(Vec<LineMatch>, bool)> {
-    let check = || match cancel.load(Relaxed) {
-        true => Err(std::io::Error::other("search cancelled")),
-        false => Ok(()),
-    };
+    let check = || check_cancelled(cancel.load(Relaxed));
     let found = file_encoding(file, size, None, &check).ok()?;
     let Some(mut reader) = found.reader(file, size, &check) else {
         return first.map(|(matches, lossy)| (matches, lossy || found.encoding == Encoding::Lossy));

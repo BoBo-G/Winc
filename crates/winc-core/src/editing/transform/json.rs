@@ -33,6 +33,15 @@ pub enum JsonError {
     Incomplete,
     /// 过深的嵌套：超过 [`JSON_MAX_DEPTH`] 层。
     TooDeep,
+    /// 展开后的文本超出当前平台单个字符串的容量。
+    OutputTooLarge,
+}
+
+/// 计数允许超出本机地址范围。实际分配前检查 Rust 字符串可表示的字节上限。
+fn output_size(bytes: u64) -> Result<usize, JsonError> {
+    isize::try_from(bytes)
+        .map(|n| n as usize)
+        .map_err(|_| JsonError::OutputTooLarge)
 }
 
 /// 返回把 `selection` 范围内的 JSON 按 `layout` 重新排版的事务；内容已是该排版时返回 `Ok(None)`。
@@ -51,34 +60,33 @@ pub fn reformat_json(
     line_ending: &str,
     whole_file: bool,
 ) -> Result<Option<Transaction>, JsonError> {
-    let found = if selection.is_empty() {
-        around_caret(
-            text,
-            selection.head,
-            layout,
-            indent_unit,
-            line_ending,
-            whole_file,
-        )?
+    let found = find::<true>(
+        text,
+        selection,
+        layout,
+        indent_unit,
+        line_ending,
+        whole_file,
+    )?;
+    // 过度展开时先验证完整范围。外层语法错误、最后只转换内层时，不生成外层结果。
+    let output = if found.output.deferred {
+        let style = Style::new(text, found.start, layout, indent_unit, line_ending);
+        let size = output_size(found.output.bytes)?;
+        drop(found.output);
+        let (output, _) = reformat::<true>(&found.source, &style, Some(size))
+            .map_err(|fault| fault.at(|at| found.start + found.source[..at].chars().count()))?;
+        output.text
     } else {
-        let source = text.substring(selection.from(), selection.to());
-        whole(
-            text,
-            selection.from(),
-            &source,
-            layout,
-            indent_unit,
-            line_ending,
-        )?
+        found.output.text
     };
-    if found.output == found.source {
+    if output == found.source {
         return Ok(None);
     }
-    let end = found.start + found.output.chars().count();
+    let end = found.start + output.chars().count();
     let change = Change {
         start: found.start,
         removed: found.source,
-        inserted: found.output,
+        inserted: output,
     };
     let after = Selection::new(found.start, end);
     Ok(Some(Transaction::new(
@@ -89,25 +97,79 @@ pub fn reformat_json(
     )))
 }
 
+/// 用与 [`reformat_json`] 相同的选区、语法和缩进规则计算候选字节数，不构造展开后的文本。
+///
+/// # Errors
+///
+/// JSON 不合法或找不到可转换的 JSON 时返回与实际转换相同的错误。
+pub fn json_output_bytes(
+    text: &impl Lines,
+    selection: Selection,
+    layout: JsonLayout,
+    indent_unit: &str,
+    line_ending: &str,
+    whole_file: bool,
+) -> Result<u64, JsonError> {
+    let found = find::<false>(
+        text,
+        selection,
+        layout,
+        indent_unit,
+        line_ending,
+        whole_file,
+    )?;
+    Ok(found.output.bytes)
+}
+
+fn find<const EMIT: bool>(
+    text: &impl Lines,
+    selection: Selection,
+    layout: JsonLayout,
+    indent_unit: &str,
+    line_ending: &str,
+    whole_file: bool,
+) -> Result<Found<EMIT>, JsonError> {
+    if selection.is_empty() {
+        around_caret::<EMIT>(
+            text,
+            selection.head,
+            layout,
+            indent_unit,
+            line_ending,
+            whole_file,
+        )
+    } else {
+        let source = text.substring(selection.from(), selection.to());
+        whole::<EMIT>(
+            text,
+            selection.from(),
+            source,
+            layout,
+            indent_unit,
+            line_ending,
+        )
+    }
+}
+
 /// 已排版的一段 JSON 及其原文。
-struct Found {
+struct Found<const EMIT: bool> {
     /// 起点（字符偏移）。
     start: usize,
     /// 原文。
     source: String,
     /// 排版后的文字。
-    output: String,
+    output: Output<EMIT>,
 }
 
 /// 把从 `start`（字符偏移）起的文字 `source` 整体当作一个 JSON 值排版，两端的空白不计入。
-fn whole(
+fn whole<const EMIT: bool>(
     text: &impl Lines,
     start: usize,
-    source: &str,
+    mut source: String,
     layout: JsonLayout,
     indent_unit: &str,
     line_ending: &str,
-) -> Result<Found, JsonError> {
+) -> Result<Found<EMIT>, JsonError> {
     let body = source.trim_start_matches(is_space);
     let lead = source.len() - body.len();
     let body = body.trim_end_matches(is_space);
@@ -117,15 +179,20 @@ fn whole(
     let start = start + source[..lead].chars().count();
     let style = Style::new(text, start, layout, indent_unit, line_ending);
     let to_pos = |at: usize| start + body[..at].chars().count();
-    let (output, end) = reformat(body, &style).map_err(|fault| fault.at(to_pos))?;
+    let (output, end) = reformat::<EMIT>(body, &style, None).map_err(|fault| fault.at(to_pos))?;
     if end < body.len() {
         // 一个值之后还有空白以外的内容。
         let extra = end + body[end..].len() - body[end..].trim_start_matches(is_space).len();
         return Err(JsonError::Invalid(to_pos(extra)));
     }
+    // 直接把取出的原文交给撤销记录，计数模式不复制原文。
+    source.truncate(lead + body.len());
+    if EMIT && lead != 0 {
+        source.drain(..lead);
+    }
     Ok(Found {
         start,
-        source: body.to_owned(),
+        source,
         output,
     })
 }
@@ -134,17 +201,17 @@ fn whole(
 ///
 /// `whole_file` 为真且整个文件是一个 JSON 值时，取整个文件；
 /// 否则取光标所在行中包住光标的最外层对象或数组。
-fn around_caret(
+fn around_caret<const EMIT: bool>(
     text: &impl Lines,
     caret: usize,
     layout: JsonLayout,
     indent_unit: &str,
     line_ending: &str,
     whole_file: bool,
-) -> Result<Found, JsonError> {
+) -> Result<Found<EMIT>, JsonError> {
     let file_error = if whole_file && looks_like_json(text) {
         let source = text.substring(0, text.end_pos());
-        match whole(text, 0, &source, layout, indent_unit, line_ending) {
+        match whole::<EMIT>(text, 0, source, layout, indent_unit, line_ending) {
             Ok(found) => return Ok(found),
             Err(error) => Some(error),
         }
@@ -170,11 +237,15 @@ fn around_caret(
         let start = line_start + source[..open].chars().count();
         let style = Style::new(text, start, layout, indent_unit, line_ending);
         let to_pos = |at: usize| start + source[open..open + at].chars().count();
-        match reformat(&source[open..], &style) {
+        match reformat::<EMIT>(&source[open..], &style, None) {
             Ok((output, end)) if open + end >= caret_byte => {
                 return Ok(Found {
                     start,
-                    source: source[open..open + end].to_owned(),
+                    source: if EMIT {
+                        source[open..open + end].to_owned()
+                    } else {
+                        String::new()
+                    },
                     output,
                 });
             }
@@ -296,14 +367,52 @@ impl Style {
         Style { pretty }
     }
 
-    /// 写入换行和第 `depth` 层的缩进；压缩时不写入。
-    fn line(&self, out: &mut String, depth: usize) {
+    /// 每行缩进在计数时只做乘加。写入时复用最长缩进的前缀。
+    fn line<const EMIT: bool>(&self, out: &mut Output<EMIT>, depth: usize) {
         if let Some(pretty) = &self.pretty {
+            let bytes = pretty.unit.len().saturating_mul(depth);
+            let width = pretty.newline.len() + pretty.base.len() + bytes;
+            if EMIT && !out.deferred && out.text.len().saturating_add(width) > out.defer_after {
+                out.deferred = true;
+                out.bytes = out.text.len() as u64;
+            }
             out.push_str(&pretty.newline);
             out.push_str(&pretty.base);
-            for _ in 0..depth {
-                out.push_str(&pretty.unit);
+            if EMIT && !out.deferred {
+                while out.indent.len() < bytes {
+                    out.indent.push_str(&pretty.unit);
+                }
+                out.text.push_str(&out.indent[..bytes]);
+            } else {
+                out.bytes = out.bytes.saturating_add(bytes as u64);
             }
+        }
+    }
+}
+
+/// 语法检查与实际排版共用同一个状态机。检查时保留计数，不分配输出或缩进。
+struct Output<const EMIT: bool> {
+    text: String,
+    indent: String,
+    bytes: u64,
+    defer_after: usize,
+    deferred: bool,
+}
+
+impl<const EMIT: bool> Output<EMIT> {
+    fn push_str(&mut self, value: &str) {
+        if EMIT && !self.deferred {
+            self.text.push_str(value);
+        } else {
+            self.bytes = self.bytes.saturating_add(value.len() as u64);
+        }
+    }
+
+    fn push(&mut self, ch: char) {
+        if EMIT && !self.deferred {
+            self.text.push(ch);
+        } else {
+            self.bytes = self.bytes.saturating_add(ch.len_utf8() as u64);
         }
     }
 }
@@ -349,9 +458,28 @@ enum Expect {
 /// 按 `style` 排版 `source` 开头的一个 JSON 值，返回排版结果和该值结束处的字节位置。
 ///
 /// 开头可以有空白；值之后的内容不检查。
-fn reformat(source: &str, style: &Style) -> Result<(String, usize), Fault> {
+fn reformat<const EMIT: bool>(
+    source: &str,
+    style: &Style,
+    validated_size: Option<usize>,
+) -> Result<(Output<EMIT>, usize), Fault> {
     let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
+    let mut out = Output {
+        text: String::with_capacity(if EMIT {
+            validated_size.unwrap_or(source.len())
+        } else {
+            0
+        }),
+        indent: String::new(),
+        bytes: 0,
+        // 只切换生成策略，不拒绝结果。普通输入直接排版，避免对成功路径再做一轮校验。
+        defer_after: if validated_size.is_some() {
+            usize::MAX
+        } else {
+            source.len().saturating_mul(4).max(1 << 20)
+        },
+        deferred: false,
+    };
     // 尚未闭合的容器各自的右括号。
     let mut closers: Vec<u8> = Vec::new();
     let mut expect = Expect::Value;

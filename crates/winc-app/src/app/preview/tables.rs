@@ -10,11 +10,12 @@ pub(crate) use filter::TableFilterPopover;
 pub(crate) use search::TableSearch;
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::mpsc;
 
-use cpui_render::Rect;
-use winc_editor::{DocumentId, TableRows};
-use winc_preview::table::{self, Area, Table};
+use cpui_render::{Direction, Font, Rect};
+use winc_editor::{DocumentId, TableRows, TableView};
+use winc_preview::table::{self, Area, Sheet, Table};
 use winit::keyboard::{Key, NamedKey};
 
 use crate::app::{App, Drag, Focus, UserEvent};
@@ -129,19 +130,13 @@ impl App {
 
     /// 当前标签是否显示着读好的表格，且 (`x`, `y`) 在表格上（编辑区，或分栏时的右边）。
     pub(crate) fn table_at(&self, x: f32, y: f32) -> bool {
-        let shown = self
-            .editor
-            .active()
-            .and_then(|d| d.table.as_deref())
-            .is_some_and(|v| v.table().is_some());
-        shown && self.preview.table_layout.area.contains(x, y)
+        self.active_sheet().is_some() && self.preview.table_layout.area.contains(x, y)
     }
 
     /// 返回当前标签中表格的滚动位置（逻辑像素），已限制在可滚动的范围内；没有表格时为零。
     pub(crate) fn table_scroll(&self) -> (f32, f64) {
         let (max_x, max_y) = self.preview.table_layout.max_scroll;
-        let view = self.editor.active().and_then(|doc| doc.table.as_deref());
-        view.map_or((0.0, 0.0), |view| {
+        self.active_table().map_or((0.0, 0.0), |view| {
             (
                 view.scroll.0.clamp(0.0, max_x),
                 view.scroll.1.clamp(0.0, max_y),
@@ -211,20 +206,27 @@ impl App {
     }
 
     /// 当前标签的表格（工作簿、SQLite，或只看预览、分栏时的 csv）。
-    pub(in crate::app) fn active_table(&self) -> Option<&winc_editor::TableView> {
+    pub(in crate::app) fn active_table(&self) -> Option<&TableView> {
         self.editor.active()?.table.as_deref()
     }
 
     /// 当前标签的表格（工作簿、SQLite，或只看预览、分栏时的 csv）。
-    fn active_table_mut(&mut self) -> Option<&mut winc_editor::TableView> {
+    fn active_table_mut(&mut self) -> Option<&mut TableView> {
         self.editor.active_mut()?.table.as_deref_mut()
     }
 
     /// 当前标签读好的表格中显示的那张工作表。
-    fn active_sheet(&self) -> Option<(std::sync::Arc<Table>, usize)> {
-        let view = self.editor.active()?.table.as_deref()?;
-        let table = view.table()?.clone();
-        (view.sheet < table.sheets.len()).then_some((table, view.sheet))
+    fn active_sheet(&self) -> Option<(&TableView, &Sheet)> {
+        let view = self.active_table()?;
+        Some((view, view.table()?.sheets.get(view.sheet)?))
+    }
+
+    /// 拖选必须对应本窗格上次绘制的工作表。切表、筛选或重新读取后，旧位置已不再有效。
+    fn displayed_table(&self) -> Option<(SheetKey, &TableView)> {
+        let doc = self.editor.active()?;
+        let view = doc.table.as_deref()?;
+        let key = sheet_key(doc.id, view);
+        (self.preview.table_layout.source == Some(key)).then_some((key, view))
     }
 
     /// 键盘作用于读好的表格（方向键、复制、全选）：焦点在编辑区，且编辑区只显示表格，或分栏时
@@ -240,17 +242,21 @@ impl App {
 
     /// 是否正在表格中拖着选单元格。
     pub(crate) fn table_dragging(&self) -> bool {
-        self.pointer.drag == Drag::TableCells
+        matches!(self.pointer.drag, Drag::Table { pane, sheet, card: false }
+            if pane == self.editor.panes.focused && Some(sheet) == self.preview.table_layout.source)
+    }
+
+    /// 当前表格可切换的工作表或数据表数量，尚未读好时为零。
+    pub(in crate::app) fn table_sheet_count(&self) -> usize {
+        self.active_table()
+            .and_then(TableView::table)
+            .map_or(0, |t| t.sheets.len())
     }
 
     /// 切换到当前表格的第 `sheet` 张工作表/数据表，并将底部标签滚入可见区域。
     pub(crate) fn select_table_sheet(&mut self, sheet: usize) {
         self.preview.table_layout.filter_popover = None;
-        let len = self
-            .active_table()
-            .and_then(|v| v.table())
-            .map_or(0, |t| t.sheets.len());
-        if sheet >= len {
+        if sheet >= self.table_sheet_count() {
             return;
         }
         let Some(view) = self.active_table_mut() else {
@@ -260,7 +266,6 @@ impl App {
             view.sheet = sheet;
             view.scroll = (0.0, 0.0);
             view.selection = ((0, 0), (0, 0));
-            view.card_scroll = 0.0;
             view.rebuild_visible_rows();
         }
         // 只露出一部分的标签被选中后完整滚入可见范围。
@@ -271,7 +276,7 @@ impl App {
     /// 处理在表格上的单击，返回是否点中了表格。
     ///
     /// 底部的工作表标签换工作表；单元格、行号、列名选中该格、整行、整列，按着 `⇧` 时从原来
-    /// 的起点扩大到该处；按在单元格上可以拖着选。点在当前格的卡片上不改选区。
+    /// 的起点扩大到该处。格内和卡片内可拖选原文，跨格拖动时改为选择矩形区域。
     pub(crate) fn click_table(&mut self, x: f32, y: f32) -> bool {
         if self.preview.table_layout.clear_filters_btn.contains(x, y) {
             self.clear_table_filters();
@@ -299,9 +304,6 @@ impl App {
             self.toggle_table_filter(column);
             return true;
         }
-        if self.preview.table_layout.card.contains(x, y) {
-            return true;
-        }
         if let Some(sheet) = self
             .preview
             .table_layout
@@ -312,13 +314,24 @@ impl App {
             self.select_table_sheet(sheet);
             return true;
         }
-        let Some(view) = self.editor.active().and_then(|d| d.table.as_deref()) else {
+        let Some((sheet, view)) = self.displayed_table() else {
             return false;
         };
-        let Some(hit) = self.preview.table_layout.hit(x, y, view.scroll, false) else {
+        let layout = &self.preview.table_layout;
+        let pane = self.editor.panes.focused;
+        if layout.card.contains(x, y) {
+            self.pointer.drag = Drag::Table {
+                pane,
+                sheet,
+                card: true,
+            };
+            self.select_table_text(x, y, false);
+            return true;
+        }
+        let Some(hit) = layout.hit(x, y, false) else {
             return false;
         };
-        let (rows, columns) = self.preview.table_layout.size;
+        let (rows, columns) = layout.size;
         let (last_row, last_column) = (rows - 1, columns - 1);
         let extend = self.pointer.modifiers.shift_key();
         let (anchor, head) = match hit {
@@ -330,21 +343,75 @@ impl App {
         let start = view.selection.0;
         self.set_table_selection(if extend { start } else { anchor }, head, false);
         if matches!(hit, TableHit::Cell(..)) {
-            self.pointer.drag = Drag::TableCells;
+            self.pointer.drag = Drag::Table {
+                pane,
+                sheet,
+                card: false,
+            };
+            if !extend {
+                self.select_table_text(x, y, false);
+            }
         }
         true
     }
 
-    /// 拖着选单元格时鼠标移到 (`x`, `y`)：当前格跟到鼠标下的那一格（移出表格时取最近的一格）。
-    pub(crate) fn drag_table(&mut self, x: f32, y: f32) {
-        let Some(view) = self.editor.active().and_then(|d| d.table.as_deref()) else {
+    /// 在当前格或它的卡片上按下、拖动，按绘制时的文字起点和字节范围定位。
+    fn select_table_text(&mut self, x: f32, y: f32, extend: bool) {
+        let Some((view, sheet)) = self.active_sheet() else {
             return;
         };
-        let anchor = view.selection.0;
-        if let Some(TableHit::Cell(row, column)) =
-            self.preview.table_layout.hit(x, y, view.scroll, true)
+        let card = matches!(self.pointer.drag, Drag::Table { card: true, .. });
+        let area = view.cell_area(view.selection.1);
+        let cell = (area.top, area.left);
+        let text = sheet.cell(view.sheet_row(cell.0), cell.1);
+        let layout = &self.preview.table_layout;
+        let Some((left, bytes, line)) = layout.text_line(cell, card, (x, y), extend, text) else {
+            return;
+        };
+        let font = Font::ui(self.fonts.ui);
+        let head = bytes.start
+            + self
+                .fonts()
+                .index_at(font, line, Direction::of(line), x - left)
+                .min(bytes.len());
+        let anchor = match (extend, view.text_selection) {
+            (true, Some((from, _, _))) => from,
+            (true, None) => return,
+            (false, _) => head,
+        };
+        let selected = Some((anchor, head, card));
+        if view.text_selection != selected
+            && let Some(view) = self.active_table_mut()
         {
-            self.set_table_selection(anchor, (row, column), false);
+            view.text_selection = selected;
+            self.request_redraw();
+        }
+    }
+
+    /// 拖动离开起始格后只按行列选取，即使移回起始格也不再拖选文字。
+    pub(crate) fn drag_table(&mut self, x: f32, y: f32) {
+        let Drag::Table { pane, sheet, card } = self.pointer.drag else {
+            return;
+        };
+        let Some((_, view)) = self
+            .displayed_table()
+            .filter(|(key, _)| pane == self.editor.panes.focused && sheet == *key)
+        else {
+            self.end_pointer_drag();
+            return;
+        };
+        if card {
+            return self.select_table_text(x, y, true);
+        }
+        if let Some(TableHit::Cell(row, column)) = self.preview.table_layout.hit(x, y, true) {
+            if view.text_selection.is_some()
+                && view.cell_area(view.selection.0).contains(row, column)
+            {
+                return self.select_table_text(x, y, true);
+            }
+            if view.selection.1 != (row, column) {
+                self.set_table_selection(view.selection.0, (row, column), false);
+            }
         }
     }
 
@@ -352,33 +419,20 @@ impl App {
     ///
     /// 只选一格且落在合并区域中时，选中的是区域的左上角（卡片显示该格的文字）。
     fn set_table_selection(&mut self, anchor: (usize, usize), head: (usize, usize), reveal: bool) {
-        let filtered = self
-            .editor
-            .active()
-            .and_then(|d| d.table.as_deref())
-            .is_some_and(|v| v.is_filtered_or_sorted());
-        let merged = if filtered {
-            None
-        } else {
-            self.active_sheet()
-                .and_then(|(table, sheet)| table.sheets[sheet].merge_at(head.0, head.1))
-        };
-        let (anchor, head) = match merged {
-            Some(m) if anchor == head => ((m.top, m.left), (m.top, m.left)),
-            _ => (anchor, head),
-        };
-        let Some(scroll) = self
-            .editor
-            .active()
-            .and_then(|d| d.table.as_deref())
-            .map(|v| v.scroll)
-        else {
+        let Some(view) = self.active_table() else {
             return;
         };
-        let scroll = if reveal {
-            self.preview.table_layout.reveal(head, scroll)
+        let (anchor, head) = if anchor == head {
+            let area = view.cell_area(head);
+            let cell = (area.top, area.left);
+            (cell, cell)
         } else {
-            scroll
+            (anchor, head)
+        };
+        let scroll = if reveal {
+            self.preview.table_layout.reveal(head, view.scroll)
+        } else {
+            view.scroll
         };
         let Some(view) = self.active_table_mut() else {
             return;
@@ -388,6 +442,7 @@ impl App {
             view.card_closed = false;
         }
         view.selection = (anchor, head);
+        view.text_selection = None;
         view.scroll = scroll;
         self.caret_follow_table(head);
         self.request_redraw();
@@ -395,16 +450,12 @@ impl App {
 
     /// 处理焦点在表格上时的按键，返回是否处理了：方向键移动当前格（按着 `⇧` 扩大选区，按着
     /// `⌘`（其他平台 `Ctrl`）到表格边缘），Tab、回车向右、向下（按着 `⇧` 向左、向上），翻页键
-    /// 按一屏移动，Home、End 到行首、行尾，Esc 只留当前格（只有一格时收起它的卡片）。
+    /// 按一屏移动，Home、End 到行首、行尾。Esc 取消格内选字、多格选区或收起卡片。
     pub(crate) fn table_key(&mut self, key: &Key, cmd: bool) -> bool {
         if !self.table_focused() || (!cmd && self.table_yields_typing(key)) {
             return false;
         }
-        let Some((table, sheet)) = self.active_sheet() else {
-            return false;
-        };
-        let sheet = &table.sheets[sheet];
-        let Some(view) = self.editor.active().and_then(|d| d.table.as_deref()) else {
+        let Some((view, sheet)) = self.active_sheet() else {
             return false;
         };
         let (rows, columns) = (view.display_row_count(sheet), sheet.columns);
@@ -414,13 +465,7 @@ impl App {
         let (anchor, head) = view.selection;
         let shift = self.pointer.modifiers.shift_key();
         // 从合并区域中移出时从区域的边上走：向右从最右一列的下一列开始，依此类推。
-        let merge = if view.is_filtered_or_sorted() {
-            Area::spanning(head, head)
-        } else {
-            sheet
-                .merge_at(head.0, head.1)
-                .unwrap_or(Area::spanning(head, head))
-        };
+        let merge = view.cell_area(head);
         let page = ((self.preview.table_layout.body.h / self.preview.table_layout.row_h.max(1.0))
             as usize)
             .saturating_sub(1)
@@ -457,11 +502,14 @@ impl App {
             Key::Named(NamedKey::PageDown) => ((row + page).min(rows - 1), column),
             Key::Named(NamedKey::Home) => (row, 0),
             Key::Named(NamedKey::End) => (row, columns - 1),
-            // 选了多格时只留当前格；只有一格时收起它的卡片。
+            // 先取消格内选字，再收起卡片。选了多格时只留当前格。
             Key::Named(NamedKey::Escape) => {
                 if anchor == head {
                     if let Some(view) = self.active_table_mut() {
-                        view.card_closed = true;
+                        if view.selected_bytes().is_none() {
+                            view.card_closed = true;
+                        }
+                        view.text_selection = None;
                     }
                     self.request_redraw();
                 } else {
@@ -478,34 +526,29 @@ impl App {
 
     /// 选中整张表。
     pub(crate) fn table_select_all(&mut self) {
-        let (rows, columns) = self
-            .active_sheet()
-            .zip(self.editor.active().and_then(|d| d.table.as_deref()))
-            .map(|((table, sheet), view)| {
-                let s = &table.sheets[sheet];
-                (view.display_row_count(s), s.columns)
-            })
-            .unwrap_or_default();
+        let Some((view, sheet)) = self.active_sheet() else {
+            return;
+        };
+        let (rows, columns) = (view.display_row_count(sheet), sheet.columns);
         if rows > 0 && columns > 0 {
             self.set_table_selection((0, 0), (rows - 1, columns - 1), false);
         }
     }
 
-    /// 复制选中的单元格：一格时是它的文字，多格时一行一行、格与格之间用制表符分开（粘贴到
+    /// 优先复制格内选中的文字。否则一格复制全文，多格按行复制、格与格之间用制表符分开（粘贴到
     /// 表格软件中仍是这些格）。
     pub(crate) fn copy_table(&mut self) {
-        let Some((table, sheet)) = self.active_sheet() else {
+        let Some((view, sheet)) = self.active_sheet() else {
             return;
         };
-        let Some(view) = self.editor.active().and_then(|d| d.table.as_deref()) else {
-            return;
-        };
-        let sheet = &table.sheets[sheet];
         let total_rows = view.display_row_count(sheet);
         if total_rows == 0 || sheet.columns == 0 {
             return;
         }
-        let text = if let Some(visible) = &view.visible_rows {
+        let text = if let Some(bytes) = view.selected_bytes() {
+            let area = view.cell_area(view.selection.1);
+            sheet.cell(view.sheet_row(area.top), area.left)[bytes].to_owned()
+        } else if let Some(visible) = &view.visible_rows {
             let area = Area::spanning(view.selection.0, view.selection.1);
             let top = area.top.min(visible.len().saturating_sub(1));
             let bottom = area.bottom.min(visible.len().saturating_sub(1));
@@ -534,6 +577,8 @@ pub(crate) struct TableLayout {
     pub(crate) bar_max: f32,
     /// 横向、纵向的最大滚动距离（逻辑像素）。
     pub(crate) max_scroll: (f32, f64),
+    /// 绘制时采用的滚动距离，纵向已对齐像素（逻辑像素）。
+    pub(crate) scroll: (f32, f64),
     /// 表格所在的区域：编辑区，或分栏时的右边。
     pub(crate) area: Rect,
     /// 当前格的卡片；没有显示时宽高为 0。
@@ -554,8 +599,18 @@ pub(crate) struct TableLayout {
     pub(crate) size: (usize, usize),
     /// 列宽缓存：（文档，表格的 `Arc` 指针地址，工作表序号）以及各列的宽度。
     pub(crate) widths: Option<((DocumentId, usize, usize), Vec<f32>)>,
-    /// 卡片文字的换行结果缓存：[`CardKey`] 以及换好的各行。
-    pub(crate) card_lines: Option<(CardKey, Vec<String>)>,
+    /// 此窗格上次绘制文字时的工作表和可见行版本。
+    source: Option<SheetKey>,
+    /// 可见单元格的文字位置，不为整张表保存字形位置。
+    pub(crate) cells: Vec<CellLine>,
+    /// 普通格按显示行、列有序，合并格追加在末尾。
+    pub(crate) regular_cells: usize,
+    /// 卡片第一行的矩形，已扣除滚动距离。
+    pub(crate) card_first: Rect,
+    /// 与卡片文字裁剪区相交的行，拖选到边缘时只取这些行。
+    pub(crate) card_visible: Range<usize>,
+    /// 卡片各显示行在原文中的字节范围。
+    pub(crate) card_lines: Option<(CardKey, Vec<Range<usize>>)>,
     /// 分栏时键盘是否作用于表格：点击表格后为真，点击其他位置或输入文字时为假。
     pub(crate) focused: bool,
     /// 上次与左侧文字同步时的状态，见 [`split::Synced`]；变化时才再同步。
@@ -581,16 +636,102 @@ pub(crate) enum TableHit {
     Corner,
 }
 
-/// 卡片换行结果的缓存键：文档、表格的 `Arc` 指针地址、工作表序号、单元格（行，列）、
-/// 文字宽度和字号（`f32` 的位）。
-pub(crate) type CardKey = (DocumentId, usize, usize, (usize, usize), u32, u32);
+/// 文档、已读表格版本、工作表序号和可见行映射版本。
+pub(in crate::app) type SheetKey = (DocumentId, u64, usize, u64);
+
+fn sheet_key(id: DocumentId, view: &TableView) -> SheetKey {
+    (id, view.revision, view.sheet, view.generation)
+}
+
+/// 当前工作表中卡片换行结果的缓存键：单元格（行，列）、文字宽度和字号（`f32` 的位）。
+pub(crate) type CardKey = ((usize, usize), u32, u32);
+
+/// 单元格显示的第一行，按显示行列标识。合成的省略号不属于原文。
+#[derive(Debug)]
+pub(crate) struct CellLine {
+    pub(crate) cell: (usize, usize),
+    pub(crate) bounds: Rect,
+    pub(crate) end: usize,
+    /// 仅截短过的文字保留绘制用的字符串。双向排版时省略号可能出现在左侧。
+    pub(crate) fitted: Option<String>,
+}
+
+impl CellLine {
+    /// 行尾也是合法的选字起点，从右往左拖动时可从最后一个字之后按下。
+    fn contains(&self, x: f32, y: f32) -> bool {
+        let r = self.bounds;
+        self.end > 0 && (r.x..=r.right()).contains(&x) && (r.y..r.bottom()).contains(&y)
+    }
+}
 
 impl TableLayout {
+    /// 每个窗格保留自己的布局。读入新版本或切换工作表后，不能继续使用旧原文的换行位置。
+    pub(crate) fn begin_sheet(&mut self, id: DocumentId, view: &TableView) {
+        let key = sheet_key(id, view);
+        if self.source != Some(key) {
+            self.source = Some(key);
+            self.card_lines = None;
+        }
+        self.cells.clear();
+    }
+
+    /// 查找可见单元格的显示文字。合并格只记录左上角。
+    pub(crate) fn cell_line(&self, cell: (usize, usize)) -> Option<&CellLine> {
+        let (regular, merged) = self.cells.split_at(self.regular_cells);
+        match regular.binary_search_by_key(&cell, |line| line.cell) {
+            Ok(i) => Some(&regular[i]),
+            Err(_) => merged.iter().find(|line| line.cell == cell),
+        }
+    }
+
+    /// 指针是否位于单元格的可选文字或完整文字卡片内。
+    pub(crate) fn over_text(&self, x: f32, y: f32) -> bool {
+        if self.card.contains(x, y) {
+            return true;
+        }
+        if !self.body.contains(x, y) {
+            return false;
+        }
+        let (regular, merged) = self.cells.split_at(self.regular_cells);
+        let row = regular.partition_point(|line| line.bounds.bottom() <= y);
+        regular[row..]
+            .iter()
+            .take_while(|line| line.bounds.y <= y)
+            .chain(merged)
+            .any(|line| line.contains(x, y))
+    }
+
+    /// 指针所在行的左边缘、原文字节范围和绘制文字（可能带有合成的省略号）。
+    fn text_line<'a>(
+        &'a self,
+        cell: (usize, usize),
+        card: bool,
+        (x, y): (f32, f32),
+        extend: bool,
+        text: &'a str,
+    ) -> Option<(f32, Range<usize>, &'a str)> {
+        if !card {
+            let line = self.cell_line(cell)?;
+            if !extend && !line.contains(x, y) {
+                return None;
+            }
+            let shown = line.fitted.as_deref().unwrap_or(text.get(..line.end)?);
+            return Some((line.bounds.x, 0..line.end, shown));
+        }
+        let (key, lines) = self.card_lines.as_ref()?;
+        let visible = &self.card_visible;
+        if self.card.h <= 0.0 || key.0 != cell || visible.is_empty() {
+            return None;
+        }
+        let row = ((y - self.card_first.y) / self.card_first.h) as usize;
+        let bytes = &lines[row.clamp(visible.start, visible.end - 1)];
+        Some((self.card_first.x, bytes.clone(), text.get(bytes.clone())?))
+    }
+
     /// 返回窗口坐标 (`x`, `y`)（逻辑像素）处的单元格、行号或列名。
     ///
-    /// `scroll` 是表格的滚动位置（逻辑像素）；点不在表格上时返回 `None`，`clamp` 时表格之外的
-    /// 点算作最近的一格（拖选时鼠标移出表格）。
-    pub(crate) fn hit(&self, x: f32, y: f32, scroll: (f32, f64), clamp: bool) -> Option<TableHit> {
+    /// 点不在表格上时返回 `None`，`clamp` 时表格之外的点算作最近的一格（拖选时鼠标移出表格）。
+    pub(crate) fn hit(&self, x: f32, y: f32, clamp: bool) -> Option<TableHit> {
         let (rows, columns) = self.size;
         if rows == 0 || columns == 0 || self.row_h <= 0.0 {
             return None;
@@ -604,13 +745,13 @@ impl TableLayout {
         if !clamp && !in_header && !in_numbers && !self.body.contains(x, y) {
             return None;
         }
-        let cx = (x - self.body.x + scroll.0).max(0.0);
+        let cx = (x - self.body.x + self.scroll.0).max(0.0);
         let column = self
             .edges
             .partition_point(|&edge| edge <= cx)
             .saturating_sub(1)
             .min(columns - 1);
-        let down = f64::from(y - self.body.y) + scroll.1;
+        let down = f64::from(y - self.body.y) + self.scroll.1;
         let row = ((down / f64::from(self.row_h)).max(0.0) as usize).min(rows - 1);
         Some(match () {
             () if clamp => TableHit::Cell(row, column),

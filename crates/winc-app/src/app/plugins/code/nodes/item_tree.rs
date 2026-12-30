@@ -39,6 +39,7 @@ pub(super) fn read(item: &Json, reader: &mut Reader<'_>) -> Option<ItemTree> {
         items: items.items.into(),
         icons: items.icons.into(),
         selected,
+        scroll_x: flag(item, "scrollX"),
     })
 }
 

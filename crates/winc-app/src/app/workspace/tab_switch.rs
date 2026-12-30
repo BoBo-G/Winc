@@ -128,6 +128,7 @@ impl App {
             (false, _) => n - 1,
         };
         let held = self.pointer.modifiers - ModifiersState::SHIFT;
+        self.clear_tab_number_hints();
         self.tab_switch.list = Some(SwitchList {
             rows,
             selected,

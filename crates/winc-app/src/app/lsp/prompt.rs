@@ -193,7 +193,7 @@ impl App {
     pub(in crate::app) fn lsp_module_changed(&mut self) {
         if self.lsp_enabled() {
             self.link.shared.lsp.borrow_mut().forget_exited();
-            let ids: Vec<_> = self.editor.documents.iter().map(|doc| doc.id).collect();
+            let ids: Vec<_> = self.editor.every().map(|doc| doc.id).collect();
             for id in ids {
                 self.probe_lsp(id, false);
             }

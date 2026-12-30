@@ -12,22 +12,48 @@ pub(super) fn passes_file(args: &[String]) -> bool {
     (1..args.len()).any(|at| is_passed_file(args, at))
 }
 
+/// 声明了原地改写的命令只能以副本为准。标准输出可能包含任意长度的进度报告。
+pub(super) fn writes_in_place(args: &[String]) -> bool {
+    args.iter()
+        .enumerate()
+        .skip(1)
+        .take_while(|(_, arg)| arg.as_str() != "--")
+        .any(|(at, arg)| match arg.as_str() {
+            "--write" | "--in-place" | "--fix" => true,
+            // -w 80 和 -i 2 也常表示宽度或缩进，不能因此丢弃工具的正文输出。
+            "-w" | "-i" => args
+                .get(at + 1)
+                .is_none_or(|next| next == command::FILE || next.starts_with('-')),
+            _ => false,
+        })
+}
+
 /// 第 `at` 个参数（从 1 起）是否为要处理的文件 `{file}`。
 pub(super) fn is_passed_file(args: &[String], at: usize) -> bool {
-    // 原地改写的开关不带值，其后的 `{file}` 是要处理的文件。
-    const WRITE_SWITCHES: [&str; 5] = ["-w", "-i", "--write", "--in-place", "--fix"];
-    // 这些工具没有以文件名为值的选项，选项之后的 `{file}` 也是要处理的文件。
-    let no_value = |program: &String| {
-        let stem = Path::new(program).file_stem();
-        stem.is_some_and(|name| name == "gofmt" || name == "gofumpt")
-    };
+    if args[at] != command::FILE {
+        return false;
+    }
     let prev = args[at - 1].as_str();
-    args[at] == command::FILE
-        && (!prev.starts_with('-')
-            || prev == "--"
-            || prev.contains('=')
-            || WRITE_SWITCHES.contains(&prev)
-            || no_value(&args[0]))
+    if !prev.starts_with('-') || prev.contains('=') || args[1..at].iter().any(|arg| arg == "--") {
+        return true;
+    }
+    // 写入开关可能和文件名隔着别的选项。预设中传给标准输入的路径提示仍须保留真名。
+    if matches!(
+        prev,
+        "--stdin-filename"
+            | "--stdin-filepath"
+            | "--stdin-file-path"
+            | "--assume-filename"
+            | "--stdinpath"
+            | "-filename"
+    ) {
+        return false;
+    }
+    // gofmt 和 gofumpt 没有以文件名为值的选项。
+    writes_in_place(args)
+        || Path::new(&args[0])
+            .file_stem()
+            .is_some_and(|name| name == "gofmt" || name == "gofumpt")
 }
 
 /// 命令处理的临时副本，丢弃时删除。
@@ -47,7 +73,7 @@ impl Snapshot {
         if !passes_file(&plan.args) || winc_backend::is_remote(&plan.file) {
             return Ok(None);
         }
-        let file = temp::TempFile::create(&plan.file, text).map_err(|e| temp_file_failed(&e))?;
+        let file = temp::TempFile::create(plan, text).map_err(|e| temp_file_failed(&e))?;
         let before = text.to_owned();
         Ok(Some(Snapshot { file, before }))
     }
@@ -73,8 +99,8 @@ impl Snapshot {
     /// # Errors
     ///
     /// 副本读不出来时返回原因。
-    pub fn rewritten(&self) -> Result<Option<Vec<u8>>, FormatError> {
-        let after = self.file.read().map_err(|e| temp_file_failed(&e))?;
+    pub fn rewritten(&self, tool: &str) -> Result<Option<Vec<u8>>, FormatError> {
+        let after = self.file.read(tool)?;
         Ok((after != self.before.as_bytes()).then_some(after))
     }
 }

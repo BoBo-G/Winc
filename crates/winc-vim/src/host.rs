@@ -3,11 +3,14 @@
 //! Vim 层自身不保存文本。命令求值得到的修改以 [`Change`] 的形式交给宿主应用；插入模式中的
 //! 输入（[`Input`]）由宿主按自己的规则执行（自动缩进、括号补全），Vim 层只记录并重放。
 
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use winc_core::{Change, Lines, Selection};
 
 use crate::command::Focusing;
+
+/// 映射等待后续按键的默认时间（毫秒），与 Vim 的 `timeoutlen` 默认值一致。
+pub const DEFAULT_MAPPING_TIMEOUT: u32 = 1000;
 
 /// 插入模式中的一次输入，由宿主执行。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +58,8 @@ pub enum Message {
     NotFound,
     /// 模式中有无法转换的写法；值为该写法在模式中的字符偏移。
     BadPattern(usize),
+    /// 宿主没有当前文本中函数与类型的范围。
+    NoSymbols,
     /// 还没有查找过，无法重复上一次查找。
     NoSearch,
     /// 标记没有设置；值为标记名。
@@ -216,6 +221,15 @@ pub enum AppCommand {
     Help,
 }
 
+/// 由宿主给出范围的代码结构。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Symbols {
+    /// 函数与方法。
+    Function,
+    /// 类、结构体、接口等类型，以及 Rust 的 `impl` 块。
+    Type,
+}
+
 /// 滚动之后一行在窗口中的位置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
@@ -331,6 +345,22 @@ pub trait Host {
     /// 结束最近一次 [`Host::begin_group`] 开始的分组。
     fn end_group(&mut self);
 
+    /// 之后的修改另起一个撤销单元，在分组期间也是如此。
+    fn break_undo(&mut self);
+
+    /// 记下分组期间此刻的各选区：当前撤销单元已有修改时重做之后回到这些选区，否则撤销下一个
+    /// 撤销单元之后回到这些选区。
+    fn note_selections(&mut self, keep_empty: bool);
+
+    /// 下一次撤销是否要保留空选区。
+    fn undo_keeps_empty(&self) -> bool;
+
+    /// 返回文本中各个 `kind` 的起止位置，次序不限。没有可用的结果时返回 `None`。
+    fn symbols(&self, kind: Symbols) -> Option<Vec<(usize, usize)>> {
+        let _ = kind;
+        None
+    }
+
     /// 是否不能修改文本。
     fn read_only(&self) -> bool {
         false
@@ -415,9 +445,9 @@ pub trait Host {
         false
     }
 
-    /// 格式化第 `first` 至 `last` 行；返回是否已执行。
-    fn format_lines(&mut self, first: usize, last: usize) -> bool {
-        let _ = (first, last);
+    /// 格式化按位置排列、互不相邻的各组行（含首尾行）；返回是否已执行。
+    fn format_lines(&mut self, groups: Vec<(usize, usize)>) -> bool {
+        let _ = groups;
         false
     }
 
@@ -456,6 +486,14 @@ pub trait Host {
         let _ = (query, from, forward);
         None
     }
+
+    /// 在 `range` 内依次查找最近一次 [`Host::prepare_query`] 编译的模式。把每次匹配的字符
+    /// 起止位置交给 `visit`，直到它返回 `Break`。查找中断时返回 `None`，不使用部分结果。
+    fn visit_matches(
+        &self,
+        range: Range<usize>,
+        visit: impl FnMut(usize, usize) -> ControlFlow<()>,
+    ) -> Option<()>;
 
     /// 返回标记 `name` 的位置；标记随编辑移动，没有设置时返回 `None`。
     fn mark(&self, name: char) -> Option<usize> {
@@ -505,6 +543,11 @@ pub trait Host {
     /// 返回光标与窗口上下边缘之间保留的行数。
     fn scroll_margin(&self) -> usize {
         0
+    }
+
+    /// 宿主配置的映射等待时间（毫秒）。`:set timeoutlen` 的临时设置优先。
+    fn mapping_timeout(&self) -> u32 {
+        DEFAULT_MAPPING_TIMEOUT
     }
 
     /// 对第 `line` 行所在的折叠执行 `fold`；返回是否有变化。

@@ -42,11 +42,11 @@ fn submodule_repo(name: &str) -> Option<SubmoduleRepo> {
     std::fs::write(origin.join("a.txt"), "one\n").unwrap();
     git_in(&origin, &["add", "a.txt"]);
     git_in(&origin, &["commit", "-q", "-m", "one"]);
-    let old = output(&origin, &["rev-parse", "HEAD"]);
+    let old = git_output(&origin, &["rev-parse", "HEAD"]);
     std::fs::write(origin.join("a.txt"), "two\n").unwrap();
     git_in(&origin, &["add", "a.txt"]);
     git_in(&origin, &["commit", "-q", "-m", "two"]);
-    let new = output(&origin, &["rev-parse", "HEAD"]);
+    let new = git_output(&origin, &["rev-parse", "HEAD"]);
     std::fs::write(parent.join("p.txt"), "p\n").unwrap();
     git_in(&parent, &["add", "p.txt"]);
     git_in(&parent, &["commit", "-q", "-m", "parent"]);
@@ -78,26 +78,14 @@ fn submodule_repo(name: &str) -> Option<SubmoduleRepo> {
     })
 }
 
-/// 在 `dir` 中运行 `git args`，返回标准输出（去掉末尾换行）。
-fn output(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new(git_program())
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "git {args:?}");
-    String::from_utf8_lossy(&out.stdout).trim_end().to_owned()
-}
-
 /// 子模块工作区当前检出的提交号。
 fn submodule_head(sub: &Path) -> String {
-    output(sub, &["rev-parse", "HEAD"])
+    git_output(sub, &["rev-parse", "HEAD"])
 }
 
 /// 父仓库暂存区中记录的 gitlink 提交号。
 fn staged_gitlink(parent: &Path) -> String {
-    let staged = output(parent, &["ls-files", "--stage", "--", "sub"]);
+    let staged = git_output(parent, &["ls-files", "--stage", "--", "sub"]);
     staged
         .split_whitespace()
         .nth(1)

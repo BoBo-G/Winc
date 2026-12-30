@@ -45,9 +45,16 @@ pub(super) fn draw(
         spec,
         (area, clip, scale),
         |r, item| match item {
-            Paint::Page { picture: is } => {
+            Paint::Page {
+                picture: is,
+                background,
+            } => {
                 picture = is;
-                let paper = if is { p.editor_bg } else { PAPER };
+                let paper = match background {
+                    _ if is => p.editor_bg,
+                    Some(color) => color.color(&p),
+                    None => PAPER,
+                };
                 frame.rect_clipped(r.inset(-1., -1.), 0., p.border, clip);
                 frame.rect_clipped(r, 0., paper, clip);
             }

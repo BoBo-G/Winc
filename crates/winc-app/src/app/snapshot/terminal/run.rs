@@ -22,9 +22,16 @@ fn app_with_configs(name: &str) -> (App, std::path::PathBuf) {
     (app, dir)
 }
 
-/// 运行当前配置并建好标签。
+/// 运行当前配置，待确认时保留提示框。
 fn run_current(app: &mut App) {
     app.run_current_config();
+    app.relayout();
+}
+
+fn confirm_run(app: &mut App) {
+    use winit::keyboard::{Key, NamedKey};
+
+    assert!(app.alert_key(&Key::Named(NamedKey::Enter), false));
     app.relayout();
 }
 
@@ -40,6 +47,7 @@ fn running_opens_a_tab_and_replaces_it_after_exit() {
     let log = app.attach_recording_helper(&dir);
     app.focus = Focus::Editor;
     run_current(&mut app);
+    confirm_run(&mut app);
     assert_eq!(app.focus, Focus::Editor);
     assert!(app.terminal.primary.open);
     assert_eq!(app.terminal.tabs.len(), 1, "不多开默认的 shell 标签");
@@ -84,6 +92,82 @@ fn running_opens_a_tab_and_replaces_it_after_exit() {
     // 还连着辅助进程：只替换了标签，没有因为关掉最后一个标签而断开。
     assert!(app.terminal_connected());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 文件内容只能通过进程环境传递。确认时文件被替换，本次仍使用已展示的快照，重跑再确认。
+#[test]
+fn env_file_is_bound_to_the_approved_run() {
+    use winit::keyboard::{Key, NamedKey};
+
+    let (mut app, dir) = app_with_configs("run-env-file");
+    let log = app.attach_recording_helper(&dir);
+    let config = r#"{"configurations": [
+        {"name":"api","command":"go run .","cwd":"src","envFile":"../.env","env":{"PORT":"8080"}}
+    ]}"#;
+    std::fs::write(dir.join(".winc/run.json"), config).unwrap();
+    let file = dir.join(".env");
+    std::fs::write(&file, "export TOKEN='$(secret)#42' # comment\nPORT=80\n").unwrap();
+    run_current(&mut app);
+    let detail = &app.overlays.alert.as_ref().unwrap().detail;
+    assert!(detail.contains("TOKEN") && !detail.contains("secret"));
+    std::fs::write(&file, "TOKEN=replaced\n").unwrap();
+    confirm_run(&mut app);
+    let sent = app.sent_to_helper(&log);
+    let Some(ToHelper::Spawn { args, env, .. }) =
+        sent.iter().find(|m| matches!(m, ToHelper::Spawn { .. }))
+    else {
+        panic!("未启动已确认的配置");
+    };
+    assert!(env.contains(&(b"TOKEN".to_vec(), b"$(secret)#42".to_vec())));
+    assert!(env.contains(&(b"PORT".to_vec(), b"8080".to_vec())));
+    assert!(
+        args.iter()
+            .all(|arg| !String::from_utf8_lossy(arg).contains("secret"))
+    );
+    assert!(
+        app.state
+            .approved_commands()
+            .iter()
+            .all(|(_, value)| !value.contains("secret"))
+    );
+    app.restart_terminal_tab();
+    assert!(app.overlays.alert.is_some());
+    assert!(app.alert_key(&Key::Named(NamedKey::Escape), false));
+
+    // 旧标签的目标被删除，不能重跑列表里的另一条命令。
+    std::fs::write(
+        dir.join(".winc/run.json"),
+        r#"{"configurations":[{"name":"web","command":"npm run dev"}]}"#,
+    )
+    .unwrap();
+    app.restart_terminal_tab();
+    assert!(app.overlays.alert.is_none());
+    assert_eq!(spawned(&app.sent_to_helper(&log)), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 依赖命令有副作用，必须在它执行前发现后续阶段的环境文件错误，包括经符号链接越界。
+#[test]
+fn invalid_env_file_prevents_starting_dependencies() {
+    let (mut app, dir) = app_with_configs("run-env-invalid");
+    app.attach_idle_helper();
+    let config = r#"{"configurations": [
+        {"name":"api","command":"serve","dependsOn":"prepare","envFile":".env"},
+        {"name":"prepare","command":"prepare"}
+    ]}"#;
+    std::fs::write(dir.join(".winc/run.json"), config).unwrap();
+    let file = dir.join(".env");
+    std::fs::write(&file, "TOKEN=\"unterminated\n").unwrap();
+    run_current(&mut app);
+    assert!(app.overlays.alert.is_none() && app.terminal.tabs.is_empty());
+    let other = sample_folder("run-env-outside");
+    std::fs::write(other.join(".env"), "TOKEN=outside\n").unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink(other.join(".env"), &file).unwrap();
+    run_current(&mut app);
+    assert!(app.overlays.alert.is_none() && app.terminal.tabs.is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(other).unwrap();
 }
 
 /// 同意运行后记下配置的内容，只对内容相同的配置有效。
@@ -156,8 +240,10 @@ fn switching_terminal_tabs_syncs_selected_run_config() {
 
     // 分别启动 api 和 web，让 web 退出而 api 保持运行。
     run_current(&mut app);
+    confirm_run(&mut app);
     app.select_run_config(1);
     run_current(&mut app);
+    confirm_run(&mut app);
     assert_eq!(app.terminal.tabs.len(), 2);
     let web_id = app.terminal.tabs[1].id;
     app.terminal_message(FromHelper::Exited {

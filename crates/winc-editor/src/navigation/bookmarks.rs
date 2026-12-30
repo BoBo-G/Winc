@@ -141,6 +141,20 @@ impl Bookmarks {
         self.lines.retain(|&l| l < line_count);
         self.breakpoints.retain(|&l| l < line_count);
     }
+
+    /// 整体替换的快照交换时按原行号映射书签和断点。映射保持顺序，整行删除时移除标记。
+    pub(crate) fn remap(&mut self, line: impl Fn(usize) -> Option<usize>) {
+        for lines in [&mut self.lines, &mut self.breakpoints] {
+            lines.retain_mut(|item| {
+                let Some(mapped) = line(*item) else {
+                    return false;
+                };
+                *item = mapped;
+                true
+            });
+            lines.dedup();
+        }
+    }
 }
 
 /// 在从小到大排列的 `lines` 中切换 `line`：没有则加入，已有则移除，返回切换后是否在其中。

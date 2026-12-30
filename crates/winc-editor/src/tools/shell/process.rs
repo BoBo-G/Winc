@@ -25,11 +25,11 @@ pub(crate) const MAX_OUTPUT: usize = 64 << 20;
 
 /// 程序的运行结果：退出状态和捕获的输出。
 #[derive(Debug)]
-pub(crate) struct Output {
+pub(crate) struct Output<T = Vec<u8>> {
     /// 程序的退出状态。
     pub status: ExitStatus,
-    /// 标准输出的内容（字节）。
-    pub stdout: Vec<u8>,
+    /// 标准输出的内容或流式处理后的结果。
+    pub stdout: T,
     /// 标准错误的内容（字节）；调用方没有把它设为 `Stdio::piped()` 时为空。
     pub stderr: Vec<u8>,
 }
@@ -129,24 +129,54 @@ pub(crate) fn run_limited(
     })
 }
 
-/// 流式写入子进程标准输入的回调。
-pub(crate) type StdinWriter = Box<dyn FnOnce(&mut dyn Write) + Send>;
-/// 流式消费子进程标准输出的回调。
-pub(crate) type StdoutSink = Box<dyn FnMut(&[u8]) -> io::Result<()> + Send>;
-
-/// 和 [`run`] 相同，但标准输入由 `stdin_writer` 流式写入、标准输出直接交给 `stdout_sink`
-/// 消费，不把全文加载进内存。仅在本机运行，标准错误仍按 [`MAX_OUTPUT`] 捕获。
+/// 在本机运行以标准输入为数据源的命令，另行返回输入写入结果。
 ///
 /// # Errors
 ///
-/// 同 [`run`]；`stdout_sink` 返回错误时终止进程组并返回 [`RunError::Spawn`]。
-pub(crate) fn run_streaming(
+/// 同 [`run_streaming`]。
+pub(crate) fn run_checked(
     command: &mut Command,
-    stdin_writer: Option<StdinWriter>,
-    stdout_sink: StdoutSink,
+    input: Vec<u8>,
     timeout: Duration,
     cancel: &Cancel,
-) -> Result<(ExitStatus, Vec<u8>), RunError> {
+) -> Result<(Output, io::Result<()>), RunError> {
+    let write: StdinWriter = Box::new(move |stdin| {
+        stdin.write_all(&input)?;
+        stdin.flush()
+    });
+    run_streaming(
+        command,
+        Some(write),
+        Vec::new(),
+        |out, data| {
+            if data.len() > MAX_OUTPUT - out.len() {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            out.extend_from_slice(data);
+            Ok(())
+        },
+        timeout,
+        cancel,
+    )
+}
+
+/// 流式写入子进程标准输入的回调。
+pub(crate) type StdinWriter = Box<dyn FnOnce(&mut dyn Write) -> io::Result<()> + Send>;
+
+/// 本机命令的标准输入由 `stdin_writer` 写入，标准输出由 `consume` 逐段处理。
+/// 标准错误按 [`MAX_OUTPUT`] 捕获。输入写入结果单独返回，便于优先报告工具自身的错误。
+///
+/// # Errors
+///
+/// 同 [`run`]。`consume` 返回错误时终止进程组。
+pub(crate) fn run_streaming<T: Send + 'static>(
+    command: &mut Command,
+    stdin_writer: Option<StdinWriter>,
+    mut stdout: T,
+    mut consume: impl FnMut(&mut T, &[u8]) -> io::Result<()> + Send + 'static,
+    timeout: Duration,
+    cancel: &Cancel,
+) -> Result<(Output<T>, io::Result<()>), RunError> {
     command
         .stdin(if stdin_writer.is_some() {
             Stdio::piped()
@@ -157,33 +187,44 @@ pub(crate) fn run_streaming(
     let (mut child, registration) = spawn(command, cancel)?;
     let group = &registration.group;
     let deadline = Instant::now() + timeout;
-    if let (Some(mut stdin), Some(write_fn)) = (child.stdin.take(), stdin_writer) {
+    let receipt = stdin_writer.map(|write| {
+        let stdin = child.stdin.take();
+        let (sender, receipt) = mpsc::channel();
         thread::spawn(move || {
-            write_fn(&mut stdin);
+            if let Some(mut stdin) = stdin {
+                // 先交回写入结果，再关闭管道。工具读到输入末尾时，结果已可取。
+                let _ = sender.send(write(&mut stdin));
+            }
         });
-    }
-
-    let (sender, stdout) = mpsc::channel();
-    if let Some(pipe) = child.stdout.take() {
-        let pipe = Pipe::new(pipe, group);
-        thread::spawn(move || {
-            let _ = sender.send(pipe.consume(stdout_sink));
-        });
-    } else {
-        let _ = sender.send(Ok(()));
-    }
+        receipt
+    });
+    let pipe = child.stdout.take().map(|pipe| Pipe::new(pipe, group));
+    let (sender, result) = mpsc::channel();
+    thread::spawn(move || {
+        let read = pipe
+            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
+            .and_then(|pipe| pipe.consume(|chunk| consume(&mut stdout, chunk)));
+        let _ = sender.send((stdout, read));
+    });
     let stderr = pipe::capture(child.stderr.take(), group, None, Some(MAX_OUTPUT));
-    let (status, stdout_res, stderr) = registration.finish(child, deadline, Some(stdout), stderr);
-    if !matches!(status, Err(RunError::Cancelled | RunError::TooLarge))
-        && let Some(Err(err)) = stdout_res
-    {
-        return Err(if err.kind() == io::ErrorKind::FileTooLarge {
-            RunError::TooLarge
-        } else {
-            RunError::Spawn(err)
-        });
-    }
-    Ok((status?, stderr))
+    let (status, result, stderr) = registration.finish(child, deadline, Some(result), stderr);
+    let status = status?;
+    let (stdout, read) = result.ok_or(RunError::Timeout)?;
+    read.map_err(RunError::Spawn)?;
+    // 工具退出时仍未确认写完的输入按失败处理，避免等待继承了管道的后台进程。
+    let written = receipt.map_or(Ok(()), |receipt| {
+        receipt
+            .try_recv()
+            .unwrap_or_else(|_| Err(io::ErrorKind::BrokenPipe.into()))
+    });
+    Ok((
+        Output {
+            status,
+            stdout,
+            stderr,
+        },
+        written,
+    ))
 }
 
 /// 交给程序的标准输入。

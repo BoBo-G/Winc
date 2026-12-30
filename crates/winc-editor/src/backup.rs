@@ -2,7 +2,8 @@
 //!
 //! 每个目录（没有打开目录时为「空窗口」）的备份放在一个子目录里，每个文档一个文件：第一行是
 //! `MAGIC` 前缀加一行 JSON 头（对应的文件、磁盘文件的修改时间、选区、标签序号、保存用的编码、
-//! 行尾和选择的语言），其后是文档的全部内容（UTF-8）。同一目录被两个 winc 实例打开时，只有
+//! 行尾和选择的语言），其后是普通文档的完整 UTF-8 正文（版本 1），或大文件的增量记录（版本 2）。
+//! 同一目录被两个 winc 实例打开时，只有
 //! 先启动的实例读取、写入、删除该目录的备份，即同一时刻只允许一个实例处理同一目录
 //! （[`Backups::lock`]）。
 
@@ -23,10 +24,12 @@ use winc_config::Json;
 use winc_core::Selection;
 use winc_core::text::LineEnding;
 
-use crate::{Document, Editor, Encoding, LoadedFile, Opened};
+use crate::document::large::recovery::{Delta, MAX_BODY};
+use crate::{Content, Document, Editor, Encoding, LoadedFile, Opened};
 
-/// 备份文件第一行的前缀，用于识别文件是否由 winc 写出，以及格式版本（当前为 1）。
+/// 两种正文使用不同版本，旧程序不会把增量片段误读成完整的文本。
 const MAGIC: &str = "winc-backup 1 ";
+const INCREMENTAL: &str = "winc-backup 2 ";
 /// 第一行（[`MAGIC`] 加 JSON 头）最多读多少字节（64 KiB）：头里只有路径和几个数，读到该长度
 /// 还没有换行的不是备份，不必把整个文件读进来。
 const HEADER_LIMIT: u64 = 64 << 10;
@@ -70,12 +73,17 @@ pub struct Snapshot {
     /// 第一行的 JSON 头（不含 [`MAGIC`] 前缀和换行符）。
     header: String,
     /// 取快照时的文档内容。
-    rope: Rope,
+    body: Body,
+}
+
+enum Body {
+    Text(Rope),
+    Incremental(Delta),
 }
 
 /// 从磁盘读回的备份文件的头；正文要用时才读（[`Backup::text`]）。
 ///
-/// 备份不限大小：启动时把所有备份的正文一起读进来，几份大的未保存内容加起来就是启动时的内存
+/// 普通备份不限大小：启动时把所有备份的正文一起读进来，几份大的未保存内容加起来就是启动时的内存
 /// 峰值。恢复时逐个读取，每恢复一个就释放它的正文，峰值只是最大的备份占用的内存。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Backup {
@@ -85,6 +93,8 @@ pub struct Backup {
     pub path: Option<PathBuf>,
     /// 正文在文件里从第几个字节开始（第一行之后）。
     body: u64,
+    /// 增量备份头的校验值。加载任务读正文时复核，不能拼接不同快照的头和片段表。
+    incremental: Option<u64>,
     /// 写备份时磁盘文件的修改时间。
     pub mtime: Option<Stamp>,
     /// 备份时的选区，恢复后光标回到原处。
@@ -201,15 +211,32 @@ impl Backups {
         }
     }
 
-    /// 是否需要备份 `doc`：有未保存的修改、可编辑、不是输出标签，且内容整份在内存里（不是按需
-    /// 从磁盘读的大文件 `LargeText`：它的原文在磁盘上，退出时仍然询问是否保存）。
-    ///
-    /// 不限大小：大的文档也整份备份，只是备份间隔更长（winc-app 的 `backup_delay`）；写入时按块
-    /// 流式写出，不另外复制整个文档。
-    ///
-    /// 正在预览的 SVG 仍然备份：预览只是暂时只读，内容仍然是用户未保存的修改。
+    /// 文档是否依赖原文件做增量备份。即使暂时超出预算或有冲突，旧备份也应保留。
+    pub fn incremental(doc: &Document) -> bool {
+        matches!(doc.text(), Content::Large(text) if text.supports_incremental())
+            && doc
+                .path
+                .as_deref()
+                .is_some_and(|path| path.is_absolute() && !winc_backend::is_remote(path))
+    }
+
+    /// 是否需要备份。普通文档备份完整正文，大文件限于可验证原文件的有界增量。
+    /// 每帧都可能调用，只检查内存中的状态，不读取原文件或遍历片段表。
     pub fn wanted(doc: &Document) -> bool {
-        doc.was_dirty() && doc.text_editable() && doc.title.is_none() && doc.text().rope().is_some()
+        doc.was_dirty()
+            && doc.text_editable()
+            && doc.title.is_none()
+            && doc.recovery.is_none()
+            && match doc.text() {
+                Content::Rope(_) => true,
+                Content::Large(text) => {
+                    Self::incremental(doc)
+                        && !doc.in_provisional()
+                        && !doc.in_conflict()
+                        && !doc.is_deleted_on_disk()
+                        && text.within_recovery_budget(doc)
+                }
+            }
     }
 
     /// 取 `doc` 当前内容的快照；`tab` 是文档当前的标签序号（从 0 起）。
@@ -221,7 +248,10 @@ impl Backups {
         }
         // 临时编辑（就地重命名）期间备份开始前的内容，光标换算到其中：临时修改在结束时撤回或另行
         // 记录。
-        let rope = doc.rope_before_provisional()?;
+        let body = match doc.text() {
+            Content::Rope(_) => Body::Text(doc.rope_before_provisional()?),
+            Content::Large(text) => Body::Incremental(text.delta(doc)?),
+        };
         let selection = doc.selection_before_provisional();
 
         let mut fields = vec![
@@ -264,7 +294,7 @@ impl Backups {
         Some(Snapshot {
             file: self.file_for(doc, untitled),
             header,
-            rope,
+            body,
         })
     }
 
@@ -297,12 +327,46 @@ impl Backups {
 }
 
 impl Backup {
-    /// 读出备份的正文。
+    /// 增量备份必须连同原文件恢复，见 [`Editor::restore_pending_backup`]。
+    pub fn is_incremental(&self) -> bool {
+        self.incremental.is_some()
+    }
+
+    /// 后台加载时再次读取同一快照，限制包括头和校验值在内的总字节数。
+    pub(crate) fn read_incremental(&self) -> Option<Vec<u8>> {
+        let header = self.incremental?;
+        let mut file = fs::File::open(&self.file).ok()?;
+        let len = file.metadata().ok()?.len().checked_sub(self.body)?;
+        if len > MAX_BODY as u64 {
+            return None;
+        }
+        let mut first = vec![0; self.body as usize];
+        file.read_exact(&mut first).ok()?;
+        let mut hash = winc_core::hash::Fnv::new();
+        hash.write(&first);
+        if hash.finish() != header {
+            return None;
+        }
+        let mut body = vec![0; len as usize];
+        file.read_exact(&mut body).ok()?;
+        let (payload, check) = body.split_last_chunk::<8>()?;
+        hash.write(payload);
+        if hash.finish() != u64::from_le_bytes(*check) || file.read(&mut [0]).ok()? != 0 {
+            return None;
+        }
+        body.truncate(body.len() - 8);
+        Some(body)
+    }
+
+    /// 读出普通备份的正文。
     ///
     /// # Errors
     ///
-    /// 文件读不了，或正文不是 UTF-8 文本时返回对应的 `std::io::Error`。
+    /// 增量备份返回 `InvalidData`。文件读不了或正文不是 UTF-8 时返回对应的 I/O 错误。
     pub fn text(&self) -> io::Result<String> {
+        if self.is_incremental() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         let mut file = fs::File::open(&self.file)?;
         let len = file.metadata()?.len().saturating_sub(self.body);
         file.seek(io::SeekFrom::Start(self.body))?;
@@ -366,19 +430,31 @@ impl Snapshot {
             .file
             .with_extension(format!("{:x}-{n:x}.tmp", std::process::id()));
 
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // 备份可能来自只有本人可读的文件，不让其他用户读到。
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        // 只清理本次成功创建的临时文件，不能删除已存在的同名文件。
+        let file = options.open(&tmp)?;
         let result = (|| {
-            let mut options = fs::OpenOptions::new();
-            options.write(true).create_new(true);
-            // 备份可能来自只有本人可读的文件，不让其他用户读到。
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-            let file = options.open(&tmp)?;
             let mut out = io::BufWriter::with_capacity(1 << 20, file);
-            out.write_all(MAGIC.as_bytes())?;
-            out.write_all(self.header.as_bytes())?;
-            out.write_all(b"\n")?;
-            for chunk in self.rope.chunks() {
-                out.write_all(chunk.as_bytes())?;
+            let magic = match &self.body {
+                Body::Text(_) => MAGIC,
+                Body::Incremental(_) => INCREMENTAL,
+            };
+            let first = format!("{magic}{}\n", self.header);
+            if first.len() as u64 > HEADER_LIMIT {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            out.write_all(first.as_bytes())?;
+            match &self.body {
+                Body::Text(rope) => {
+                    for chunk in rope.chunks() {
+                        out.write_all(chunk.as_bytes())?;
+                    }
+                }
+                Body::Incremental(delta) => delta.write(&mut out, first.as_bytes())?,
             }
             let file = out.into_inner().map_err(io::IntoInnerError::into_error)?;
             // 只保证内容先于改名落盘（`winc_config::files::sync_file`），不等磁盘清空写缓存：
@@ -430,7 +506,44 @@ pub fn untitled_name() -> String {
     format!("untitled-{now:x}-{:x}-{n:x}", std::process::id())
 }
 
+impl Document {
+    /// 加载任务将尝试恢复此标签的增量备份。此时不能另行编辑首段或清理备份。
+    pub fn recovery_pending(&self) -> bool {
+        self.recovery.is_some() && self.is_pending()
+    }
+
+    /// 已加载，但原文件或增量备份未通过校验。备份仍保留在磁盘。
+    pub fn recovery_failed(&self) -> bool {
+        self.recovery.is_some() && !self.is_pending()
+    }
+}
+
 impl Editor {
+    /// 把增量备份挂接到未读标签。备份记录的是原文档路径，不在前台解析路径或读正文。
+    /// 由 [`crate::LoadJob::run`] 在后台随索引一并恢复，失败见 [`Document::recovery_failed`]。
+    pub fn restore_pending_backup(&mut self, backup: &Backup) -> Option<usize> {
+        let path = backup.path.as_deref()?;
+        if !backup.is_incremental()
+            || backup.conflict
+            || backup.mtime.is_none()
+            || !backup
+                .encoding
+                .is_some_and(crate::encoding::large_reopen_encoding)
+            || backup.line_ending.is_none()
+            || !path.is_absolute()
+            || winc_backend::is_remote(path)
+        {
+            return None;
+        }
+        let index = self.pending_at(path.to_path_buf(), None);
+        let doc = &mut self.documents[index];
+        if !doc.is_pending() || doc.recovery.is_some() {
+            return None;
+        }
+        doc.recovery = Some(std::sync::Arc::new(backup.clone()));
+        Some(self.bring(index))
+    }
+
     /// 按恢复后的正文设置书签、断点和折叠，保留恢复期间新设的标记。未读取的标签在读取时取用。
     pub fn restore_annotations(&mut self, bookmarks: crate::BookmarkMap, folds: crate::FoldMap) {
         self.bookmarks = bookmarks;
@@ -453,8 +566,15 @@ impl Editor {
     /// 对应的文件已打开时恢复到该标签；没有打开但磁盘上存在时先打开它；磁盘上已不存在时创建一个
     /// 只带路径的标签；未命名的备份新建一个标签。冲突指备份之后磁盘上的文件被其他程序修改过。
     /// 文件无法打开或只读时内容放进新的未命名标签；备份的正文读不出来时返回 `None`，备份文件
-    /// 保留不变。读磁盘就在调用的线程上进行，见 [`Editor::restore_backup_with`]。
+    /// 保留不变。增量备份校验失败时也返回 `None`，只交付磁盘原文或错误占位标签。
+    /// 读磁盘就在调用的线程上进行，异步恢复见 [`Editor::restore_backup_with`] 和
+    /// [`Editor::restore_pending_backup`]。
     pub fn restore_backup(&mut self, backup: &Backup) -> Option<(usize, bool)> {
+        if backup.is_incremental() {
+            let index = self.restore_pending_backup(backup)?;
+            return (self.load(index) && !self.documents[index].recovery_failed())
+                .then_some((index, false));
+        }
         // 读完这一个备份就恢复、释放，不和其他备份的内容同时留在内存里。
         let read = backup.read().ok()?;
         Some(self.restore_backup_with(backup, read))
@@ -482,6 +602,8 @@ impl Editor {
                         opened,
                         encoding,
                         new: false,
+                        recovery: None,
+                        recovered: false,
                     });
                 }
                 // 读好之后文件换了位置（规范化的路径变了）时标签仍未读取：就地读。
@@ -507,43 +629,51 @@ impl Editor {
                 doc.restore_draft(&text, backup.selection, backup.conflict)
             };
             if let Some(conflict) = restored {
-                restore_format(doc, backup, self.file_associations.as_deref());
+                self.restore_format(index, backup);
                 return (index, conflict);
             }
         }
 
         let index = self.new_untitled();
-        let doc = &mut self.documents[index];
-        doc.restore_draft(&text, backup.selection, false);
-        restore_format(doc, backup, self.file_associations.as_deref());
+        self.documents[index].restore_draft(&text, backup.selection, false);
+        self.restore_format(index, backup);
         (index, false)
     }
-}
 
-/// 把备份记下的编码、行尾和语言设回 `doc`。
-///
-/// 文档不能按记下的编码保存时保留文档自己的编码。
-fn restore_format(
-    doc: &mut Document,
-    backup: &Backup,
-    associations: Option<&winc_syntax::FileAssociations>,
-) {
-    if let Some(encoding) = backup.encoding {
-        // 只看预览期间文档暂时只读，设置编码时临时解除。
-        let editable = doc.text_editable();
-        let readonly = std::mem::replace(&mut doc.readonly, !editable);
-        doc.set_save_encoding(encoding);
-        doc.readonly = readonly;
+    pub(super) fn finish_incremental_recovery(&mut self, index: usize, backup: &Backup) {
+        use winc_core::text::Lines;
+        let doc = &mut self.documents[index];
+        doc.history.mark_unsaved();
+        doc.recovered_incremental = true;
+        doc.selection = backup.selection.clamped(doc.text().end_pos());
+        self.restore_format(index, backup);
     }
-    if let Some(line_ending) = backup.line_ending {
-        doc.line_ending = line_ending;
-    }
-    if let Some(id) = backup.language.as_deref() {
-        let language = associations.map_or_else(|| winc_syntax::by_id(id), |types| types.by_id(id));
-        if let Some(language) = language {
-            doc.choose_window_language(language, associations);
-        } else {
-            doc.restored_language = backup.language.clone();
+
+    /// 恢复编码和行尾，再以备份中选定的语言确定 Markdown 草稿的初始视图。
+    fn restore_format(&mut self, index: usize, backup: &Backup) {
+        let doc = &mut self.documents[index];
+        let associations = self.file_associations.as_deref();
+        if let Some(encoding) = backup.encoding {
+            // 只看预览期间文档暂时只读，设置编码时临时解除。
+            let editable = doc.text_editable();
+            let readonly = std::mem::replace(&mut doc.readonly, !editable);
+            doc.set_save_encoding(encoding);
+            doc.readonly = readonly;
+        }
+        if let Some(line_ending) = backup.line_ending {
+            doc.line_ending = line_ending;
+        }
+        if let Some(id) = backup.language.as_deref() {
+            let language =
+                associations.map_or_else(|| winc_syntax::by_id(id), |types| types.by_id(id));
+            if let Some(language) = language {
+                doc.choose_window_language(language, associations);
+            } else {
+                doc.restored_language = backup.language.clone();
+            }
+        }
+        if doc.preview_kind() == Some(crate::PreviewKind::Markdown) {
+            self.apply_default_preview(index);
         }
     }
 }
@@ -555,7 +685,11 @@ fn read_header(file: &Path) -> Option<Backup> {
         .read_until(b'\n', &mut first)
         .ok()?;
     let line = std::str::from_utf8(first.strip_suffix(b"\n")?).ok()?;
-    let header = Json::parse(line.strip_prefix(MAGIC)?)?;
+    let (json, incremental) = match line.strip_prefix(INCREMENTAL) {
+        Some(json) => (json, Some(winc_core::hash::fnv(first.iter().copied()))),
+        None => (line.strip_prefix(MAGIC)?, None),
+    };
+    let header = Json::parse(json)?;
     let header = header.as_object()?;
 
     let count = |key: &str| -> Option<usize> {
@@ -585,6 +719,7 @@ fn read_header(file: &Path) -> Option<Backup> {
             .get("path")
             .and_then(winc_config::files::read_tab_path),
         body: first.len() as u64,
+        incremental,
         mtime,
         selection: Selection::new(count("anchor")?, count("head")?),
         tab: count("tab").unwrap_or(usize::MAX),

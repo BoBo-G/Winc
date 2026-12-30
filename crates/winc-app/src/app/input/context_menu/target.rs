@@ -11,15 +11,16 @@ pub enum MenuTarget {
         std::sync::Arc<[(Option<crate::app::plugins::file_pages::FilePage>, String)]>,
         Option<usize>,
     ),
-    /// 页面文字所在的标签和可选的输入框内容版本。
-    PageCopy(DocumentId, Option<u64>),
+    /// 页面文字所在的标签、可选的输入框内容版本和页面附加的菜单项（标识和文字）。
+    PageCopy(DocumentId, Option<u64>, std::sync::Arc<[(String, String)]>),
     /// 插件页面上右键点中的图片。
     PageImage(DocumentId, crate::app::plugins::pages::MediaSource),
-    /// 插件页面下拉菜单的标签、标识、打开时的选项、可选分组名和选中项。
+    /// 插件页面下拉菜单的标签、标识、打开时的选项、可选分组名、可选备注和选中项。
     PageSelect(
         DocumentId,
         String,
         std::sync::Arc<[String]>,
+        Option<std::sync::Arc<[Option<String>]>>,
         Option<std::sync::Arc<[Option<String>]>>,
         Option<u16>,
     ),
@@ -84,6 +85,10 @@ pub enum MenuTarget {
     Recent(PathBuf, bool),
     /// 设置的格式化页中格式化工具（修复工具）一组下面的「添加语言…」。
     AddLanguage(Task),
+    /// 调试页的「添加语言…」。
+    AddDebugLanguage,
+    /// 为指定语言选择调试器。
+    DebugLanguage(&'static str),
     /// 设置的格式化页中的「排除的语言」。
     SkipOnSave,
     /// 设置的外观页中的「语言」。
@@ -104,6 +109,8 @@ pub enum MenuTarget {
     StartupView,
     /// 设置的 Git 页中的「拉取方式」。
     PullMode,
+    /// 高级设置中语言服务器或调试功能的启用方式。
+    ToolMode(Setting),
     /// 设置的 Git 页中的「接口协议」。
     AiProtocol,
     /// 设置页的「日志位置」。
@@ -132,6 +139,8 @@ pub enum MenuTarget {
     CommitPrompt,
     /// 设置的外观页中的「背景显示方式」。
     BackgroundFit,
+    /// 设置中「Markdown 默认视图」的选项菜单。
+    MarkdownDefaultView,
     /// 设置中「Markdown 预览正文宽度」的选项菜单。
     TextWidth,
     /// 选择分栏时预览所在的一侧。
@@ -273,8 +282,8 @@ pub enum MenuTarget {
     LogFile(usize, PathBuf),
     /// 终端标签栏上的一个标签（编号），第二项为真时是竖向列表中拆分出的一个终端。
     TerminalTab(u16, bool),
-    /// 右键点着的终端编号和命令块编号，菜单打开后不随当前焦点改变。
-    Terminal(u16, Option<u32>),
+    /// 右键点着的终端编号、命令块编号和链接目标，菜单打开后不随当前焦点或滚动改变。
+    Terminal(u16, Option<u32>, Option<crate::app::terminal::link::Target>),
     /// 全局搜索结果里的一行：文件的路径和该文件中第几处匹配（`None` 是文件行），和
     /// `GlobalSearch::selected` 的记法相同。
     SearchResult(PathBuf, Option<usize>),

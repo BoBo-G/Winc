@@ -43,6 +43,8 @@ fn reopened_encodings_return_after_a_restart() {
     let mut next = App::for_test(editor, Config::default());
     next.backup.root = Some(root.clone());
     next.adopt_restored(restored);
+    next.load_at_launch(Vec::new(), None);
+    next.poll_loads();
     let pending: Vec<_> = (next.editor.documents.iter())
         .map(winc_editor::Document::is_pending)
         .collect();

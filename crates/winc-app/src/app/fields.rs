@@ -28,6 +28,9 @@ impl App {
         if !edits || self.focused_field().is_none() {
             return false;
         }
+        if self.vim_field_action(action) {
+            return true;
+        }
         match action {
             Copy | TerminalCopy => self.copy_field(false),
             Cut => {
@@ -118,6 +121,15 @@ impl App {
         }
     }
 
+    /// 键入、输入法上屏或粘贴。需要整段校验的输入框先检查原文，避免单行截断或过滤后误写。
+    pub(super) fn insert_field_text(&mut self, text: &str) {
+        match self.focus {
+            Focus::PageField => self.insert_page_field_text(text),
+            Focus::Setting if self.editing_stepper() => self.insert_stepper_text(text),
+            _ => self.edit_field(|field| field.insert(text)),
+        }
+    }
+
     /// 修改当前输入框；`edit` 返回文字是否发生变化，变化时同步依赖该文字的状态。
     pub(super) fn edit_field(&mut self, edit: impl Fn(&mut TextField) -> bool) {
         let Some(field) = self.focused_field() else {
@@ -149,7 +161,7 @@ impl App {
                     let target = input.and_then(|f| winc_editor::goto::parse_position(f.text()));
                     self.preview_goto(target);
                 }
-                Focus::Setting => self.settings_live_font(),
+                Focus::Setting => self.settings.error = None,
                 Focus::LogFilter => self.log_filter_changed(),
                 Focus::TreeFilter => self.tree_filter_changed(),
                 Focus::LogBranchSearch => self.log_branch_search_changed(),

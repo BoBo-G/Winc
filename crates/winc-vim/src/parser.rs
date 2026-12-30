@@ -328,17 +328,7 @@ impl Parser {
     ///
     /// `0` 只在已经输入次数时算作数字，否则是移到行首的动作。
     fn count_key(&mut self, key: Key) -> Option<Outcome> {
-        if let Code::Char(c) = key.code()
-            && key.mods().is_empty()
-            && let Some(digit) = c.to_digit(10)
-            && (digit != 0 || self.count.is_some())
-        {
-            let count = self.count.unwrap_or(0);
-            let next = if count > MAX_COUNT / 10 {
-                MAX_COUNT
-            } else {
-                count * 10 + digit
-            };
+        if let Some(next) = counted(self.count, key) {
             if self.count != Some(next) {
                 self.note(key);
             }
@@ -539,6 +529,21 @@ impl Parser {
             Outcome::Command(command)
         }
     }
+}
+
+/// 返回次数 `count` 之后键入 `key` 的次数，不超过 [`MAX_COUNT`]。
+///
+/// `key` 不是数字时返回 `None`。`0` 只在已经输入次数时算作数字。
+pub(crate) fn counted(count: Option<u32>, key: Key) -> Option<u32> {
+    let digit = match key.code() {
+        Code::Char(c) if key.mods().is_empty() => c.to_digit(10)?,
+        _ => return None,
+    };
+    (digit != 0 || count.is_some()).then(|| {
+        (count.unwrap_or(0).saturating_mul(10))
+            .saturating_add(digit)
+            .min(MAX_COUNT)
+    })
 }
 
 /// 返回两段次数之积，不超过 [`MAX_COUNT`]；只有一段时返回该段。

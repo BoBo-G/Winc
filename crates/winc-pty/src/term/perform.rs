@@ -8,8 +8,8 @@ use vte::{Params, Perform};
 
 use super::{Dcs, Emulator, MAX_LINK_BYTES, Pos, Redraw, status};
 use crate::protocol::{
-    Attrs, Color, CommandMark, CursorShape, Event, Marks, Modes, Style, Underline,
-    is_remote_open_path, is_remote_open_url,
+    Attrs, Color, CommandMark, CursorShape, Event, MAX_OPEN, Marks, Modes, Style, Underline,
+    is_remote_open_path, is_remote_open_url, is_remote_stdin_path,
 };
 
 /// Kitty 键盘协议支持的标志位，只包含第 1 级「消除歧义」。
@@ -41,11 +41,6 @@ const MAX_NOTIFICATION: usize = 1024;
 ///
 /// 更长的地址不当作链接，避免为每个地址记录并发送一条事件。
 const MAX_LINK: usize = 2048;
-/// `winc` 命令打开请求的 OSC 内容上限（字节，32 KiB）。
-///
-/// Linux 的 `PATH_MAX` 为 4096 字节，百分号编码后不超过 3 倍，连同其他字段不到 13 KiB；
-/// 超出上限的请求不是集成脚本发出的。
-const MAX_OPEN: usize = 32 << 10;
 /// 远端 `$BROWSER` 网址打开请求的 OSC 内容上限（字节，8 KiB）。
 ///
 /// 允许的网址上限为 2048 字节，百分号编码后不超过 3 倍，连同头部不到 7 KiB。
@@ -798,6 +793,17 @@ impl Emulator {
         let directory = match *kind {
             b"file" => false,
             b"dir" => true,
+            b"stdin" => {
+                // 管道不接受行列位置。脚本逐字节编码，拒绝有歧义的百分号转义。
+                if *line != b"0" || *col != b"0" || !valid_escapes(encoded) {
+                    return;
+                }
+                let path = percent_decode(encoded);
+                if is_remote_stdin_path(&path) {
+                    self.events.push(Event::OpenStdin(path));
+                }
+                return;
+            }
             _ => return,
         };
         // `parse` 接受前导的 `+`：先限定为十进制数字。
@@ -1031,6 +1037,14 @@ fn file_url_path(url: &[u8]) -> Option<Vec<u8>> {
     let rest = &url[scheme_end + 3..];
     let path = &rest[rest.iter().position(|&b| b == b'/')?..];
     Some(percent_decode(path))
+}
+
+/// 每个百分号之后都必须有两位十六进制数。
+fn valid_escapes(text: &[u8]) -> bool {
+    text.split(|&b| b == b'%').skip(1).all(|part| {
+        part.first_chunk::<2>()
+            .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+    })
 }
 
 /// 解开百分号转义，`%` 之后不是两位十六进制数时原样保留。

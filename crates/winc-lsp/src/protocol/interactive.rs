@@ -19,6 +19,8 @@ pub struct InteractiveOptions {
     pub prepare_rename: bool,
     /// 是否支持查找文档内同一符号的其他出现。
     pub highlights: bool,
+    /// 是否支持查询位置所在的各层语法结构。
+    pub selection_ranges: bool,
     /// 是否支持代码操作。
     pub code_actions: bool,
     /// 是否声明了全文自动修复（`codeActionKinds` 含 `source.fixAll` 或其子类别）。
@@ -43,6 +45,8 @@ pub struct InteractiveOptions {
     pub diagnostic: Option<DiagnosticOptions>,
     /// 是否支持类型层次结构（`typeHierarchyProvider`）。
     pub type_hierarchy: bool,
+    /// 是否支持调用层级（`callHierarchyProvider`）。
+    pub call_hierarchy: bool,
     /// 是否支持联动编辑范围（`linkedEditingRangeProvider`）。
     pub linked_editing: bool,
     /// 是否支持工作区符号（`workspaceSymbolProvider`）。
@@ -454,6 +458,7 @@ pub(super) fn options(caps: Value<'_>, provider: impl Fn(&str) -> bool) -> Inter
             .field("renameProvider")
             .is_some_and(|v| flag(v, "prepareProvider")),
         highlights: provider("documentHighlightProvider"),
+        selection_ranges: provider("selectionRangeProvider"),
         code_actions: provider("codeActionProvider"),
         fix_all: declares("source.fixAll"),
         organize_imports: declares("source.organizeImports"),
@@ -485,6 +490,7 @@ pub(super) fn options(caps: Value<'_>, provider: impl Fn(&str) -> bool) -> Inter
                 inter_file: flag(v, "interFileDependencies"),
             }),
         type_hierarchy: provider("typeHierarchyProvider"),
+        call_hierarchy: provider("callHierarchyProvider"),
         linked_editing: provider("linkedEditingRangeProvider"),
         workspace_symbols: provider("workspaceSymbolProvider"),
         resolve_workspace_symbol: caps
@@ -622,6 +628,28 @@ pub(crate) fn highlights(value: Value<'_>) -> Option<Vec<Range>> {
     } else {
         list(value, |item| range(item.field("range")?))
     }
+}
+
+/// 解码各位置所在的语法结构，每个位置的范围由内到外排列。空值表示没有结果。
+pub(crate) fn selection_ranges(value: Value<'_>) -> Option<Vec<Vec<Range>>> {
+    if value.is_null() {
+        return Some(Vec::new());
+    }
+    let chain = |item: Value<'_>| {
+        let mut chain = Vec::new();
+        let mut next = Some(item);
+        while let Some(item) = next.filter(|item| !item.is_null()) {
+            chain.push(range(item.field("range")?)?);
+            next = item.field("parent");
+        }
+        Some(chain)
+    };
+    Some(
+        value
+            .array()?
+            .map(|item| chain(item).unwrap_or_default())
+            .collect(),
+    )
 }
 
 /// 解码联动编辑的范围，空值或没有范围表示该处没有联动。
@@ -823,6 +851,8 @@ pub enum InteractiveRequest {
     PrepareRename(Position),
     /// 查找该位置的符号在文档内的各处出现。
     Highlights(Position),
+    /// 查询各位置所在的各层语法结构。
+    SelectionRanges(Vec<Position>),
     /// 查询该位置的联动编辑范围，例如成对的标签名。
     LinkedEditing(Position),
     /// 请求修改名称。
@@ -863,6 +893,15 @@ pub enum InteractiveRequest {
     Diagnostics(DiagnosticQuery),
     /// 准备该位置的类型层次结构项（`textDocument/prepareTypeHierarchy`）。
     PrepareTypeHierarchy(Position),
+    /// 准备光标处的调用层级。
+    PrepareCallHierarchy(Position),
+    /// 查询调用该项或被该项调用的符号。
+    Calls {
+        /// 为真时查询调用者，否则查询被调用者。
+        incoming: bool,
+        /// 准备或上次展开时收到的符号。
+        item: std::sync::Arc<CallItem>,
+    },
     /// 查询类型层次结构项的父级类型与接口（`typeHierarchy/supertypes`）。
     TypeHierarchySupertypes(TypeHierarchyItem),
     /// 切换 C/C++/Objective-C 头文件与源文件（clangd 扩展 `textDocument/switchSourceHeader`）。
@@ -882,6 +921,47 @@ pub struct TypeHierarchyItem {
     pub(crate) original: String,
 }
 
+/// 调用层级中的符号及其与上级的调用关系。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallItem {
+    /// 服务器报告的符号名。
+    pub name: String,
+    /// 与文档大纲相同的 LSP 符号类别。
+    pub kind: Option<u32>,
+    /// 符号的定义位置。
+    pub location: Location,
+    /// 调用方文档中的调用点。查询被调用者时，调用方是上级。
+    sites: Vec<Range>,
+    /// 仅将原始符号原样回传给来源服务器，保留其私有字段。
+    pub(crate) original: String,
+}
+
+impl CallItem {
+    /// 每个调用点对应一个跳转目标。根节点或服务器未提供调用点时，跳到符号的声明。
+    ///
+    /// `fromRanges` 始终属于调用方：查调用者时是返回的符号，查被调用者时是上级符号。
+    pub fn targets<'a>(
+        &'a self,
+        parent: Option<&'a Self>,
+        incoming: bool,
+    ) -> impl Iterator<Item = Location> + 'a {
+        let caller = if incoming {
+            self
+        } else {
+            parent.unwrap_or(self)
+        };
+        self.sites
+            .iter()
+            .map(move |&range| Location {
+                uri: caller.location.uri.clone(),
+                range,
+                selection: range,
+                origin: None,
+            })
+            .chain(self.sites.is_empty().then(|| self.location.clone()))
+    }
+}
+
 /// 其他交互请求的应答。
 #[derive(Debug)]
 pub enum InteractiveResponse {
@@ -895,6 +975,8 @@ pub enum InteractiveResponse {
     PrepareRename(Option<RenameTarget>),
     /// 同一符号在文档内各处出现的范围。
     Highlights(Vec<Range>),
+    /// 各位置所在的语法结构，由内到外排列。
+    SelectionRanges(Vec<Vec<Range>>),
     /// 联动编辑的范围。
     LinkedEditing(LinkedRanges),
     /// 重命名带来的工作区修改。
@@ -921,6 +1003,8 @@ pub enum InteractiveResponse {
     Diagnostics(DiagnosticReport),
     /// 准备得到的类型层次结构项，供后续 `supertypes` 请求回传。
     TypeHierarchyItems(Vec<TypeHierarchyItem>),
+    /// 调用层级的根或一层相邻符号。
+    Calls(Vec<CallItem>),
     /// 父级类型与接口的位置列表。
     Locations(Vec<Location>),
     /// 对应的头文件或源文件 URI，未找到时为 `None`。
@@ -948,6 +1032,8 @@ pub(crate) enum InteractiveKind {
     PrepareRename,
     /// 符号的各处出现。
     Highlights,
+    /// 各层语法结构。
+    SelectionRanges,
     /// 联动编辑的范围。
     LinkedEditing,
     /// 重命名。
@@ -974,6 +1060,10 @@ pub(crate) enum InteractiveKind {
     Diagnostics,
     /// 准备类型层次结构。
     PrepareTypeHierarchy,
+    /// 准备调用层级。
+    PrepareCallHierarchy,
+    /// 查询直接调用关系，布尔值表示是否查询调用者。
+    Calls(bool),
     /// 查询父级类型。
     TypeHierarchySupertypes,
     /// 切换头文件与源文件。
@@ -994,6 +1084,7 @@ impl InteractiveRequest {
             Self::Folding => K::Folding,
             Self::PrepareRename(_) => K::PrepareRename,
             Self::Highlights(_) => K::Highlights,
+            Self::SelectionRanges(_) => K::SelectionRanges,
             Self::LinkedEditing(_) => K::LinkedEditing,
             Self::Rename { .. } => K::Rename,
             Self::Actions { .. } => K::Actions,
@@ -1007,6 +1098,8 @@ impl InteractiveRequest {
             Self::ResolveInlay(_) => K::ResolvedInlay,
             Self::Diagnostics(_) => K::Diagnostics,
             Self::PrepareTypeHierarchy(_) => K::PrepareTypeHierarchy,
+            Self::PrepareCallHierarchy(_) => K::PrepareCallHierarchy,
+            Self::Calls { incoming, .. } => K::Calls(*incoming),
             Self::TypeHierarchySupertypes(_) => K::TypeHierarchySupertypes,
             Self::SwitchSourceHeader => K::SwitchSourceHeader,
             Self::WorkspaceSymbols(_) => K::WorkspaceSymbols,
@@ -1023,6 +1116,7 @@ impl InteractiveRequest {
             Self::Folding => caps.folding,
             Self::PrepareRename(_) => caps.prepare_rename,
             Self::Highlights(_) => caps.highlights,
+            Self::SelectionRanges(_) => caps.selection_ranges,
             Self::LinkedEditing(_) => caps.linked_editing,
             Self::Rename { .. } => caps.rename,
             Self::Actions {
@@ -1042,6 +1136,7 @@ impl InteractiveRequest {
             Self::ResolveInlay(hint) => caps.inlay_hints == Some(true) && hint.resolvable(),
             Self::Diagnostics(_) => caps.diagnostic.is_some(),
             Self::PrepareTypeHierarchy(_) | Self::TypeHierarchySupertypes(_) => caps.type_hierarchy,
+            Self::PrepareCallHierarchy(_) | Self::Calls { .. } => caps.call_hierarchy,
             Self::SwitchSourceHeader => true,
             Self::WorkspaceSymbols(_) => caps.workspace_symbols,
             Self::ResolveWorkspaceSymbol(symbol) => {
@@ -1066,6 +1161,7 @@ pub(crate) fn interactive_response(
         K::PrepareRename if value.is_null() => R::PrepareRename(None),
         K::PrepareRename => R::PrepareRename(Some(prepare_rename(value)?)),
         K::Highlights => R::Highlights(highlights(value)?),
+        K::SelectionRanges => R::SelectionRanges(selection_ranges(value)?),
         K::LinkedEditing => R::LinkedEditing(linked_ranges(value)?),
         K::Rename if value.is_null() => R::Rename(None),
         K::Rename => R::Rename(Some(workspace_edit(value, windows)?)),
@@ -1081,6 +1177,8 @@ pub(crate) fn interactive_response(
         K::ResolvedInlay => R::ResolvedInlay(Box::new(inlay_hint(value)?)),
         K::Diagnostics => R::Diagnostics(report(value)?),
         K::PrepareTypeHierarchy => R::TypeHierarchyItems(type_hierarchy_items(value)?),
+        K::PrepareCallHierarchy => R::Calls(call_items(value, None)?),
+        K::Calls(incoming) => R::Calls(call_items(value, Some(incoming))?),
         K::TypeHierarchySupertypes => R::Locations(type_hierarchy_locations(value)?),
         K::SwitchSourceHeader if value.is_null() => R::SwitchSourceHeader(None),
         K::SwitchSourceHeader => R::SwitchSourceHeader(
@@ -1141,22 +1239,47 @@ fn type_hierarchy_locations(value: Value<'_>) -> Option<Vec<Location>> {
     if value.is_null() {
         return Some(Vec::new());
     }
-    Some(
-        value
-            .array()?
-            .filter_map(|item| {
-                let uri = item.field("uri")?.text()?;
-                let span = range(item.field("range")?)?;
-                let selection = item.field("selectionRange").and_then(range).unwrap_or(span);
-                Some(Location {
-                    uri,
-                    range: span,
-                    selection,
-                    origin: None,
-                })
-            })
-            .collect(),
-    )
+    Some(value.array()?.filter_map(hierarchy_location).collect())
+}
+
+fn hierarchy_location(item: Value<'_>) -> Option<Location> {
+    let uri = item.field("uri")?.text()?;
+    let span = range(item.field("range")?)?;
+    let selection = item.field("selectionRange").and_then(range).unwrap_or(span);
+    Some(Location {
+        uri,
+        range: span,
+        selection,
+        origin: None,
+    })
+}
+
+fn call_items(value: Value<'_>, incoming: Option<bool>) -> Option<Vec<CallItem>> {
+    if value.is_null() {
+        return Some(Vec::new());
+    }
+    let decode = |edge: Value<'_>| {
+        let item = match incoming {
+            Some(true) => edge.field("from")?,
+            Some(false) => edge.field("to")?,
+            None => edge,
+        };
+        let sites = edge
+            .field("fromRanges")
+            .and_then(|v| v.array())
+            .into_iter()
+            .flatten()
+            .filter_map(range)
+            .collect();
+        Some(CallItem {
+            name: item.field("name")?.text()?,
+            kind: item.field("kind").and_then(Value::number),
+            location: hierarchy_location(item)?,
+            sites,
+            original: item.0.to_owned(),
+        })
+    };
+    Some(value.array()?.filter_map(decode).collect())
 }
 
 /// 解码文档诊断结果。`relatedDocuments` 不解码：客户端没有声明支持。

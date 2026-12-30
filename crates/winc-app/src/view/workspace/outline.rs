@@ -173,11 +173,13 @@ pub(in crate::view) fn draw_fold_icon(app: &App, frame: &mut Frame<'_>, button: 
 }
 
 fn draw_fold_glyph(app: &App, frame: &mut Frame<'_>, button: Rect, color: Color, clip: Rect) {
-    if app.outline_any_expanded() {
-        icons::collapse_all(frame, center(button), color, clip);
-    } else {
-        icons::expand_all(frame, center(button), color, clip);
-    }
+    icons::fold_all(
+        frame,
+        center(button),
+        !app.outline_any_expanded(),
+        color,
+        clip,
+    );
 }
 
 /// 绘制列表中露出的各行，并记下每行和行首箭头的位置。

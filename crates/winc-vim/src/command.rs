@@ -424,6 +424,8 @@ pub enum Action {
     InsertOutdent,
     /// 插入模式的 `Ctrl-R {寄存器}`：插入寄存器的内容。
     InsertRegister,
+    /// 插入模式的 `Ctrl-G u`：之后的输入另起一个撤销单元。
+    InsertBreakUndo,
     /// 插入模式的 `Ctrl-O`：执行一条普通模式的命令之后回到插入模式。
     InsertNormal,
     /// 插入模式的 `Ctrl-E`：插入下一行同一显示列上的字符。

@@ -57,7 +57,8 @@ pub(crate) enum LogFileRow {
 pub(crate) enum RowName {
     Dir(String),
     File(PathBuf),
-    Ref(String),
+    Repository(Rc<PathBuf>),
+    Ref(Option<Rc<PathBuf>>, String),
 }
 
 impl LogFileRow {

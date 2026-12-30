@@ -19,31 +19,16 @@ impl App {
         self.settings.listed.ai_commit_enabled = enabled;
         self.settings.cache = None;
         self.settings.scroll_base = None;
-        let is_ai_sub = |s: Setting| {
-            matches!(
-                s,
-                Setting::AiCommitPrompt
-                    | Setting::AiBaseUrl
-                    | Setting::AiApiKey
-                    | Setting::AiProtocol
-                    | Setting::AiModel
-                    | Setting::AiReasoningEffort
-                    | Setting::AiTimeout
-                    | Setting::AiVerifyCertificate
-                    | Setting::AiHeader(_)
-                    | Setting::AddAiHeader
-            )
-        };
         if !enabled {
             if self
                 .settings
                 .editing
                 .as_ref()
-                .is_some_and(|(s, _)| is_ai_sub(*s))
+                .is_some_and(|(s, _)| s.is_ai_detail())
             {
                 self.settings_cancel_field();
             }
-            if is_ai_sub(self.settings.selected) {
+            if self.settings.selected.is_ai_detail() {
                 self.settings.selected = Setting::GitGenerateCommitMessage;
             }
         } else if self.settings.open && self.settings.selected.page() == SettingsPage::Git {

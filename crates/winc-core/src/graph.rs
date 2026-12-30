@@ -79,6 +79,8 @@ struct Lane {
 pub struct Graph {
     /// 各车道的状态；`None` 是空车道。
     lanes: Vec<Option<Lane>>,
+    /// 预留给固定主干分支尖端提交的标识；未到达前车道 0 与颜色 0 保持空闲。
+    reserved_trunk: Option<String>,
     /// 下一条新线用的颜色编号。
     next_color: u8,
     /// 下一条新线的编号。
@@ -89,6 +91,21 @@ impl Graph {
     /// 创建一个没有任何车道的空图。
     pub fn new() -> Self {
         Graph::default()
+    }
+
+    /// 创建一个将 `trunk` 提交及其第一父提交链固定在车道 0（颜色 0）的图。
+    ///
+    /// 在 `trunk` 到达前不向车道 0 写入占位的 `Lane`，避免在其上方画出悬空竖线。
+    pub fn with_trunk(trunk: Option<String>) -> Self {
+        match trunk.filter(|oid| !oid.is_empty()) {
+            Some(oid) => Self {
+                lanes: Vec::new(),
+                reserved_trunk: Some(oid),
+                next_color: 1,
+                next_line: 0,
+            },
+            None => Self::default(),
+        }
     }
 
     /// 把提交 `oid` 接到图上，返回这一行的画法；`parents` 是提交 `oid` 的父提交，第一个是主线。
@@ -110,19 +127,26 @@ impl Graph {
         let mut row = GraphRow::default();
 
         // 等着 `oid` 的车道：第一条是圆点所在的车道，其余几条（几个分支在这里汇合）合进来以后
-        // 空出来。
+        // 空出来。若 `oid` 是预留的主干尖端，则固定落入车道 0 并使用颜色 0，同时清空所有等待它的
+        // 车道以免留下残留。
         let waiting: Vec<usize> = (0..self.lanes.len())
             .filter(|&i| self.lanes[i].as_ref().is_some_and(|l| l.waiting == oid))
             .collect();
-        let (lane, color, line) = match waiting.first() {
-            Some(&i) => {
-                let l = self.lanes[i].as_ref();
-                (i, l.map_or(0, |l| l.color), l.map_or(0, |l| l.line))
-            }
-            // 没有车道等着 `oid`：一个分支的最新提交，开一条新车道。
-            None => {
-                let (color, line) = (self.new_color(), self.new_line());
-                (self.free_lane(), color, line)
+        let is_trunk = self.reserved_trunk.as_deref() == Some(oid);
+        let (lane, color, line) = if is_trunk {
+            self.reserved_trunk = None;
+            (0, 0, self.new_line())
+        } else {
+            match waiting.first() {
+                Some(&i) => {
+                    let l = self.lanes[i].as_ref();
+                    (i, l.map_or(0, |l| l.color), l.map_or(0, |l| l.line))
+                }
+                // 没有车道等着 `oid`：一个分支的最新提交，开一条新车道。
+                None => {
+                    let (color, line) = (self.new_color(), self.new_line());
+                    (self.free_lane(), color, line)
+                }
             }
         };
         row.lane = lane;
@@ -142,7 +166,8 @@ impl Graph {
                 });
             }
         }
-        for &i in waiting.iter().skip(1) {
+        let skip = usize::from(!is_trunk);
+        for &i in waiting.iter().skip(skip) {
             self.lanes[i] = None;
         }
         if lane >= self.lanes.len() {
@@ -223,12 +248,12 @@ impl Graph {
         row
     }
 
-    /// 第一条空着的车道；都占着时是最右边的下一条。
+    /// 第一条空着的车道；都占着时是最右边的下一条。主干尖端尚未到达时跳过车道 0。
     fn free_lane(&self) -> usize {
-        self.lanes
-            .iter()
-            .position(Option::is_none)
-            .unwrap_or(self.lanes.len())
+        let start = usize::from(self.reserved_trunk.is_some());
+        (start..self.lanes.len())
+            .find(|&i| self.lanes[i].is_none())
+            .unwrap_or_else(|| self.lanes.len().max(start))
     }
 
     fn new_line(&mut self) -> u32 {

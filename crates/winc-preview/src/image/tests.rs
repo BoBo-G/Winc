@@ -216,6 +216,11 @@ fn webp_downsampling_preserves_opaque_and_transparent_pixels() {
     }
     assert_eq!(raster[3], 255);
 
+    // 复制时保留全部像素，插件页面的像素上限仍然生效。
+    let full = load_full_bytes(bytes, None).unwrap();
+    assert_eq!((full.width, full.height), (3000, 1));
+    assert!(load_full_bytes(bytes, Some(2999)).is_err());
+
     let width = 3000;
     let transparent: Vec<u8> = (0..width).flat_map(|_| [80, 100, 120, 128]).collect();
     let (transparent, _) = shrink_webp(transparent, width as u32, 1, true, KEEP_MAX).unwrap();

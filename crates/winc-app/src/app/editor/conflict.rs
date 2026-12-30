@@ -196,6 +196,7 @@ impl App {
         match doc.finish_take_disk_version(read) {
             Ok(None) => {}
             Ok(Some(undoable)) => {
+                self.sync_lsp_documents();
                 let undo = winc_keymap::shortcut(winc_keymap::Action::Undo);
                 self.flash(match undo {
                     Some(key) if undoable => {

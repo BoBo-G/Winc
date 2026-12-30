@@ -22,9 +22,10 @@ use super::*;
 use crate::app::lsp::LspSource;
 use winc_layout::SidebarView;
 
-/// 后台查找的位置。源文档或显示该文档的标签发生变化时，旧结果不再适用。
+/// 后台查找的位置。源文档、标签或所在窗格发生变化时，旧结果不再适用。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) struct NavigationPoint {
+    pane: winc_editor::panes::PaneId,
     tab: DocumentId,
     pub document: DocumentId,
     revision: u64,
@@ -78,6 +79,8 @@ pub enum PlacesKind {
     TypeDefinitions,
     /// 一个名字的多处用法（在定义上转到定义时）。
     Usages,
+    /// 语言服务器给出的调用层级。
+    Calls,
     /// 整个工作区的书签。
     Bookmarks,
     /// 近期跳转历史记录（类似 IDEA Recent Locations）。
@@ -96,6 +99,7 @@ impl PlacesKind {
             PlacesKind::Declarations => t!("editor-places-declarations"),
             PlacesKind::TypeDefinitions => t!("editor-places-type-definitions"),
             PlacesKind::Usages => t!("editor-places-usages"),
+            PlacesKind::Calls => t!("editor-call-hierarchy"),
             PlacesKind::Bookmarks => t!("editor-places-bookmarks"),
             PlacesKind::JumpHistory => t!("editor-places-jump-history"),
             PlacesKind::Search => t!("workspace-search-dock-tab"),
@@ -112,7 +116,9 @@ impl PlacesKind {
             PlacesKind::TypeDefinitions => t!("editor-places-type-definitions-count", count = n),
             PlacesKind::Usages => t!("editor-places-usages-count", count = n),
             PlacesKind::Bookmarks => t!("editor-places-bookmarks-count", count = n),
-            PlacesKind::JumpHistory => t!("editor-places-jump-history-count", count = n),
+            PlacesKind::JumpHistory | PlacesKind::Calls => {
+                t!("editor-places-location-count", count = n)
+            }
             PlacesKind::Search => t!("editor-places-search-count", count = n),
         }
     }
@@ -216,6 +222,7 @@ impl App {
         let active = self.editor.active()?;
         let doc = self.diff_navigation_doc().unwrap_or(active);
         Some(NavigationPoint {
+            pane: self.editor.panes.focused,
             tab: self.diff.navigation_tab.unwrap_or(active.id),
             document: doc.id,
             revision: doc.revision,
@@ -311,7 +318,7 @@ impl App {
     ///
     /// 在差异中时按光标所在的一侧查找（见 [`App::navigate_in_diff`]）。
     pub(in crate::app) fn go_to_definition(&mut self) {
-        if self.navigate_in_diff(false) {
+        if self.code_box_definition() || self.navigate_in_diff(false) {
             return;
         }
         if !self.lsp_definition(false) {

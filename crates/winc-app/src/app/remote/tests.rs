@@ -272,3 +272,43 @@ fn over_ssh() {
     }
     remote::disconnect(&target);
 }
+
+#[test]
+fn cancelled_connection_cannot_prompt_or_update_the_next_host() {
+    let mut app = App::for_test(Default::default(), Default::default());
+    app.remote.connecting = Target::new("devbox");
+    app.remote.abort = Some(remote::Abort::default());
+    let (updates, questions) = app.remote.begin_attempt();
+    app.pin_notice(NoticeKey::Connect, "devbox", NoticeAction::CancelConnect);
+    assert!(updates.record(Stage::Fetching, Some(1)));
+    assert!(!updates.record(Stage::Fetching, Some(41)));
+    app.remote_stage_changed();
+    assert_eq!(app.remote.progress, Some((Stage::Fetching, Some(41))));
+
+    // 取消时还有尚未显示的密码请求。它不能在下一次连接中出现。
+    let (reply, answers) = channel();
+    questions
+        .send(Question {
+            prompt: crate::askpass::Prompt::SshPassword {
+                account: "me".into(),
+                host: "devbox".into(),
+            },
+            reply,
+            remember: None,
+        })
+        .unwrap();
+    app.cancel_remote();
+    app.remote_open(Target::new("other").unwrap(), String::new(), After::Browse);
+    assert!(!app.notices.shows(NoticeKey::Connect));
+    assert_eq!(
+        answers.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    );
+
+    app.remote.connecting = Target::new("other");
+    let (next, _) = app.remote.begin_attempt();
+    next.record(Stage::Checking, None);
+    updates.record(Stage::Starting, None);
+    app.remote_stage_changed();
+    assert_eq!(app.remote.progress, Some((Stage::Checking, None)));
+}

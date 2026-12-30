@@ -272,7 +272,7 @@ impl TerminalPanel {
                 .min_by_key(nearest)
                 .or_else(|| {
                     (0..self.group_count())
-                        .filter(|&at| !self.group_tabs(at).is_empty())
+                        .filter(|&at| !self.group_tabs(at).is_empty() && !self.is_parked(at))
                         .min_by_key(nearest)
                 });
             if let Some(next) = next {

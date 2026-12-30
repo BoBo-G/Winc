@@ -14,6 +14,8 @@ use winit::keyboard::{Key, NamedKey};
 use super::*;
 use crate::app::scroll::set_scroll_line;
 
+mod page;
+
 /// 列标题和各行左边的留白（逻辑像素），与编辑区文字离左边的距离相近。
 const HEX_PAD: f32 = 16.0;
 /// 偏移至少写的位数（4 GiB 以内）。
@@ -65,14 +67,52 @@ impl HexParts {
 /// 远端文件的十六进制视图在后台读取的要复制的字节（见 [`App::copy_hex`]）。
 #[derive(Default)]
 pub(crate) struct HexCopy {
-    /// 最近一次复制的序号：较早发出的复制读完时不再放进剪贴板。
-    issued: u64,
-    /// 读完的复制：（序号，是否按文字复制，读到的字节）。
     done: Arc<Mutex<Option<CopyDone>>>,
 }
 
-/// 后台读完的一次复制：（序号，是否按文字复制，读到的字节）。
-type CopyDone = (u64, bool, std::io::Result<Vec<u8>>);
+struct CopyDone {
+    at: u64,
+    version: winc_editor::hex::CopyVersion,
+    text: bool,
+    bytes: std::io::Result<Vec<u8>>,
+}
+
+impl HexCopy {
+    /// 先在界面上领取各窗口共用的写入序号。读完时不能覆盖较新的复制。
+    pub(in crate::app) fn prepare(
+        &self,
+        clipboard: &mut super::clipboard::Clipboard,
+        view: &HexView,
+        text: bool,
+    ) -> Option<impl FnOnce() + Send + 'static + use<>> {
+        let read = view.fetch_bytes(view.selection())?;
+        let version = view.copy_version()?;
+        let ticket = clipboard.write_ticket();
+        let done = Arc::clone(&self.done);
+        Some(move || {
+            let bytes = read();
+            let mut done = done.lock().unwrap_or_else(PoisonError::into_inner);
+            if ticket.is_current() {
+                *done = Some(CopyDone {
+                    at: ticket.at(),
+                    version,
+                    text,
+                    bytes,
+                });
+            }
+        })
+    }
+
+    // 读完和界面收取可能跨越一次重连或另一个窗口的复制。
+    fn take(&self, clipboard: &super::clipboard::Clipboard) -> Option<CopyDone> {
+        let done = self
+            .done
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        (clipboard.is_current(done.at) && done.version.accepts(&done.bytes)).then_some(done)
+    }
+}
 
 impl App {
     /// 当前标签是否是十六进制视图。
@@ -108,6 +148,10 @@ impl App {
         let row = (f64::from((y - parts.body.y) / self.fonts.line_height) + doc.scroll_line)
             .floor()
             .max(0.0) as u64;
+        if view.paged() {
+            let page = view.page()?;
+            return Some(page.offset((row as usize).min(page.rows().saturating_sub(1))));
+        }
         let at = row.saturating_mul(ROW).saturating_add(parts.column_at(x));
         Some(at.min(view.size() - 1))
     }
@@ -142,6 +186,9 @@ impl App {
         let Some(view) = self.editor.active().and_then(|d| d.hex.as_deref()) else {
             return;
         };
+        if view.paged() {
+            return self.text_page_key(key, cmd);
+        }
         let (head, size) = (view.head, view.size());
         let page = self.visible_lines().saturating_sub(2).max(1) as u64 * ROW;
         let last = size.saturating_sub(1);
@@ -166,9 +213,17 @@ impl App {
         self.request_redraw();
     }
 
-    /// 选中整个文件。
+    /// 十六进制选中整个文件。分页浏览只选择当前页，提示复制范围。
     pub(in crate::app) fn select_all_hex(&mut self) {
         self.hex_view_mut(HexView::select_all);
+        if self
+            .editor
+            .active()
+            .and_then(|doc| doc.hex.as_deref()?.page())
+            .is_some()
+        {
+            self.flash(t!("hex-page-selected"));
+        }
         self.request_redraw();
     }
 
@@ -178,6 +233,12 @@ impl App {
         let Some(view) = self.editor.active().and_then(|d| d.hex.as_deref()) else {
             return;
         };
+        if view.paged() {
+            if let Some(text) = view.selected_page_text().filter(|text| !text.is_empty()) {
+                self.set_clipboard(text.to_owned(), false);
+            }
+            return;
+        }
         let range = view.selection();
         let len = range.end - range.start;
         if len == 0 {
@@ -189,20 +250,18 @@ impl App {
             return;
         }
         // 远端的文件在后台读取，读完由 `poll_hex_copy` 放进剪贴板。
-        if let Some(read) = view.fetch_bytes(range.clone()) {
-            self.hex_copy.issued += 1;
-            let (ticket, done) = (self.hex_copy.issued, Arc::clone(&self.hex_copy.done));
-            self.spawn_blocking_then(UserEvent::HexCopied, move || {
-                let bytes = read();
-                // 先后发出的复制可能先后颠倒地读完：不让较早的覆盖较晚的。
-                let mut done = done.lock().unwrap_or_else(PoisonError::into_inner);
-                if done.as_ref().is_none_or(|d| d.0 < ticket) {
-                    *done = Some((ticket, text, bytes));
-                }
-            });
+        if let Some(job) = self.hex_copy.prepare(&mut self.clipboard, view, text) {
+            self.spawn_blocking_then(UserEvent::HexCopied, job);
             return;
         }
         let bytes = view.bytes(range.start, len);
+        if bytes.len() as u64 != len {
+            self.notify(
+                NoticeKind::Error,
+                t!("hex-copy-failed", error = t!("editor-original-changed")),
+            );
+            return;
+        }
         self.copy_bytes(&bytes, text);
     }
 
@@ -219,13 +278,7 @@ impl App {
     /// 收取后台读完的复制（见 [`App::copy_hex`]）：是最近一次复制时放进剪贴板，读取失败时提示
     /// 原因。
     pub(in crate::app) fn poll_hex_copy(&mut self) {
-        let done = self
-            .hex_copy
-            .done
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        let Some((_, text, bytes)) = done.filter(|d| d.0 == self.hex_copy.issued) else {
+        let Some(CopyDone { text, bytes, .. }) = self.hex_copy.take(&self.clipboard) else {
             return;
         };
         match bytes {
@@ -266,6 +319,14 @@ impl App {
         let Some(at) = parse_offset(input) else {
             return;
         };
+        if self
+            .editor
+            .active()
+            .and_then(|d| d.hex.as_deref())
+            .is_some_and(HexView::paged)
+        {
+            return self.open_text_page(at);
+        }
         self.hex_view_mut(|view| view.move_to(at, false));
         self.reveal_hex();
         self.set_focus(Focus::Editor);
@@ -281,7 +342,9 @@ impl App {
         let Some(view) = doc.hex.as_deref() else {
             return;
         };
-        let row = (view.head / ROW) as f64;
+        let row = view.page().map_or((view.head / ROW) as f64, |page| {
+            page.row_at(view.head) as f64
+        });
         if row < doc.scroll_line {
             set_scroll_line(doc, row);
         } else if row + 1.0 > doc.scroll_line + visible {
@@ -305,6 +368,23 @@ impl App {
             return;
         };
         let id = doc.id;
+        if let Some(view) = doc.hex.as_deref().filter(|view| view.paged()) {
+            let at = view.head;
+            self.hex_view_mut(HexView::show_bytes);
+            if self
+                .editor
+                .active()
+                .and_then(|d| d.hex.as_deref())
+                .is_some_and(|view| view.failure().is_some())
+            {
+                self.show_hex_now(id);
+                self.when_loaded(move |app| app.go_to_offset(&at.to_string()));
+            } else {
+                self.reveal_hex();
+            }
+            self.request_redraw();
+            return;
+        }
         if !doc.is_dirty() {
             return self.show_hex_now(id);
         }
@@ -325,7 +405,12 @@ impl App {
         let Some(index) = self.editor.index_of(id) else {
             return;
         };
+        if self.pending_edits(&self.editor.documents[index]) {
+            self.flash(t!("editor-readonly-pending"));
+            return;
+        }
         if self.editor.show_hex(index) {
+            self.cancel_load(id);
             if self.editor.active == Some(index) {
                 self.load_active_in_background();
             }

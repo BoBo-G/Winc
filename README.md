@@ -50,7 +50,7 @@ Measured on macOS; results vary with hardware and system load.
 | --- | --- |
 | Editing | Multiple cursors, find and replace, split panes, native input methods, smooth scrolling in gigabyte-sized files, interactive color picker, and a Vim mode that also works in previews, the file tree, and Git logs |
 | Syntax | Highlighting for common programming, markup, data, and configuration languages, with lightweight go-to-definition and find usages that need no language server |
-| LSP | Language Server Protocol support with completions, hover, diagnostics, inlay hints, go-to-definition, find references, rename, and code actions, using built-in or project-selected servers |
+| LSP | Language Server Protocol support with completions, hover, diagnostics, inlay hints, go-to-definition, find references, call hierarchy, rename, and code actions, using built-in or project-selected servers |
 | Formatting | Whole-file formatting through rustfmt, Prettier, Black, Ruff, gofmt, and other external tools |
 | Preview | Live-editable Markdown with outline, math, and Mermaid diagrams, plus images, SVG, PDF and LaTeX (macOS and Windows, and PDF on Linux with poppler-utils), Word documents, and spreadsheets, with the source one click away |
 | Git | Multi-repository support, worktrees, side-by-side diffs with word-level highlights, all uncommitted changes in one tab, staging area or checkbox commits, hunk staging, push, commit graph with branch tree and working-tree comparison, and blame |
@@ -73,6 +73,8 @@ Some language servers return commands for code actions on save. To allow specifi
 Open **Settings › Plugins › Browse** to get the official Winc plugin list. Winc downloads the listed commit from GitHub, verifies the selected plugin’s files, and installs only that plugin. Updates follow the versions in the list.
 
 For manual installation, choose **Add Plugin** and select a Git URL, a folder or a ZIP archive. A repository keeps its plugins in `plugins/<directory>/plugin.json`. You can select the repository, its `plugins/` folder or an individual plugin folder. GitHub source ZIPs are also supported. When a source contains several plugins, choose which ones to install. Plugins installed from a Git URL check for updates on the repository’s default branch. Folder and ZIP installations are updated by installing a new copy.
+
+In `.winc/run.json`, set `"envFile": "../.env"` on a command with `"cwd": "backend"` to load one UTF-8 file from the project root. Paths are relative to the command’s working directory and must stay inside the project. Use one `KEY=VALUE` per line. Quotes, `export` and `#` comments are supported. Winc does not expand variables or execute the file. Explicit `env` values override the file, which overrides inherited variables. Changes to the file require confirmation again. SSH projects do not support `envFile`.
 
 ## Platforms
 

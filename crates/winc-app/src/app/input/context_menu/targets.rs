@@ -280,7 +280,11 @@ impl App {
     pub(super) fn terminal_new_context_target(&mut self, x: f32, y: f32) -> bool {
         use crate::app::terminal::HeaderHit;
         winc_layout::hit(self.terminal_hits_at(x, y), x, y) == Some(HeaderHit::New)
-            && self.terminal_menu_shown()
+            && (self.terminal_menu_shown() || {
+                let mut entries = Vec::new();
+                self.add_plugin_menu(&MenuTarget::TerminalShells, &mut entries);
+                !entries.is_empty()
+            })
     }
 
     /// 右键点在终端面板的网格上（标签栏以下）：焦点给终端，弹终端的菜单；返回点着的命令块。

@@ -36,11 +36,12 @@ impl App {
     /// 在光标所在的名字上方弹出提示 `text`；没有打开文档时改为写在状态栏。
     pub(in crate::app) fn hint_at_name(&mut self, text: impl Into<String>) {
         let text = text.into();
-        // 差异中没有提示所挂的位置（光标在差异的两侧，不在标签的文档中）：改在状态栏显示。
+        // 差异和代码框中没有提示所挂的位置（光标不在标签的文档中）：改在状态栏显示。
         let Some(doc) = self
             .editor
             .active()
             .filter(|d| d.diff.is_none() && !self.combined_active())
+            .filter(|_| self.code_box_document().is_none())
         else {
             self.flash(text);
             return;

@@ -54,6 +54,8 @@ pub(super) struct Open {
     title: Option<String>,
     /// 是否切到新标签并把焦点交给它。
     show: bool,
+    /// 是否与插件的其他受管终端合占一个标签，关闭标签时程序继续运行。
+    managed: bool,
     /// 启动前保存哪些文档。
     save: CommandSave,
 }
@@ -249,16 +251,18 @@ pub(super) struct Terminals {
 }
 
 impl Terminals {
-    /// 仍在运行的终端的标签编号与单调实例号。
-    pub(super) fn alive(&self) -> impl Iterator<Item = (u16, u64)> {
-        (self.list.iter())
-            .filter(|entry| entry.exit.is_none())
-            .filter_map(|entry| entry.tab)
+    /// 插件仍持有的终端，包括进程已退出、保留输出供读取的终端。
+    pub(super) fn handles(&self) -> impl Iterator<Item = (u16, u64)> {
+        self.list.iter().filter_map(|entry| entry.tab)
     }
 
     /// 没有仍在运行的终端，也没有尚未应答的输出读取请求。
     pub(super) fn idle(&self) -> bool {
-        self.alive().next().is_none() && self.reads.is_empty()
+        self.reads.is_empty()
+            && self
+                .list
+                .iter()
+                .all(|entry| entry.tab.is_none() || entry.exit.is_some())
     }
 
     /// 取消标识为 `rpc` 的等待或取回，返回是否有这样的请求。
@@ -274,7 +278,7 @@ impl Terminals {
         found
     }
 
-    fn entry(&mut self, id: u64) -> Result<&mut Entry, Failed> {
+    fn index(&self, id: u64) -> Result<usize, Failed> {
         let unknown = || {
             (
                 host::DENIED,
@@ -282,9 +286,14 @@ impl Terminals {
             )
         };
         self.list
-            .iter_mut()
-            .find(|entry| entry.id == id)
+            .iter()
+            .position(|entry| entry.id == id)
             .ok_or_else(unknown)
+    }
+
+    fn entry(&mut self, id: u64) -> Result<&mut Entry, Failed> {
+        let index = self.index(id)?;
+        Ok(&mut self.list[index])
     }
 }
 
@@ -365,6 +374,7 @@ pub(super) fn open(params: &Json) -> Result<Request, Reason> {
         env,
         title,
         show,
+        managed: messages::optional_bool(params, method, "managed")?.unwrap_or(false),
         save,
     })))
 }
@@ -465,9 +475,9 @@ impl App {
             }
             TerminalRequest::Wait(n) => return self.terminal_wait(plugin, (id, method), n),
             TerminalRequest::Kill(n) => self.terminal_kill(plugin, n),
-            TerminalRequest::Release(n) => self.terminal_release(plugin, n),
+            TerminalRequest::Release(n) => self.terminal_release(plugin, n, false),
             TerminalRequest::Show(n) => self.terminal_show(plugin, n, received),
-            TerminalRequest::Close(n) => self.terminal_close(plugin, n),
+            TerminalRequest::Close(n) => self.terminal_release(plugin, n, true),
             TerminalRequest::List => self.terminal_list(plugin),
             TerminalRequest::Paste(tab, text, show) => {
                 self.terminal_paste_text(plugin, tab, &text, show, received)
@@ -478,8 +488,7 @@ impl App {
 
     /// 插件 `plugin` 的进程。
     fn terminals_of(&mut self, plugin: &str) -> Option<&mut Terminals> {
-        let process = (self.plugins.as_mut()).and_then(|p| p.code.running.get_mut(plugin))?;
-        Some(&mut process.terminals)
+        Some(&mut self.code_process_mut(plugin)?.terminals)
     }
 
     /// 核对请求 `open` 的权限后打开终端，返回应答的内容。需要先保存文档时返回 `None`，保存结束后
@@ -494,7 +503,8 @@ impl App {
             return Err(host::denied());
         };
         let grants = Arc::clone(&code.grants);
-        if !argv::permitted(&grants, &open.argv, cfg!(windows)) {
+        let folder = Some(code.launch.folder.as_path());
+        if !argv::permitted(&grants, &open.argv, cfg!(windows), folder) {
             return Err(host::denied());
         }
         if cfg!(windows) && !grants.contains(&Permission::Process) {
@@ -565,6 +575,7 @@ impl App {
             env: open.env,
             title,
             show: open.show,
+            managed: open.managed.then(|| plugin.to_owned()),
         };
         if unsaved.is_empty() {
             return self.code_terminal_open(plugin, spec).map(Some);
@@ -663,20 +674,17 @@ impl App {
         limit: usize,
     ) -> Result<Option<Json>, Failed> {
         let terminals = self.terminals_of(plugin).ok_or_else(host::lost)?;
-        let (tab, exit) = terminals.entry(n).map(|entry| (entry.tab, entry.exit))?;
+        let tab = terminals.entry(n)?.tab;
         if terminals.reads.len() >= MAX_READS {
             return Err(host::busy(MAX_READS));
         }
         let Some(handle) = tab else {
             return Err(closed());
         };
-        if !self.plugin_terminal_spawned(handle) {
-            if exit.is_some() {
-                return Err(closed());
-            }
-            return Ok(Some(output_json(String::new(), false, None)));
-        }
         let Some(request) = self.request_plugin_output(handle) else {
+            if self.plugin_terminal_queued(handle) {
+                return Ok(Some(output_json(String::new(), false, None)));
+            }
             return Err(closed());
         };
         let terminals = self.terminals_of(plugin).ok_or_else(host::lost)?;
@@ -725,25 +733,22 @@ impl App {
         Ok(super::buffers::empty())
     }
 
-    fn terminal_release(&mut self, plugin: &str, n: u64) -> Result<Json, Failed> {
+    /// 释放终端 `n` 并结束所有等待。仅 `winc/closeTerminal` 同时关闭保留输出的标签。
+    fn terminal_release(&mut self, plugin: &str, n: u64, close: bool) -> Result<Json, Failed> {
         let terminals = self.terminals_of(plugin).ok_or_else(host::lost)?;
-        terminals.entry(n)?;
-        let at = terminals.list.iter().position(|entry| entry.id == n);
-        let entry = terminals.list.remove(at.unwrap_or_default());
-        let reads: Vec<Json> = match entry.tab {
-            Some(handle) => (terminals.reads.iter())
-                .filter(|read| read.tab == handle)
-                .map(|read| read.rpc.clone())
-                .collect(),
-            None => Vec::new(),
-        };
-        if let Some(handle) = entry.tab {
-            terminals.reads.retain(|read| read.tab != handle);
-            if entry.exit.is_none() {
-                self.stop_plugin_terminal(handle);
-            } else {
-                self.drop_queued_plugin_terminal(handle);
-            }
+        let at = terminals.index(n)?;
+        let entry = terminals.list.remove(at);
+        let reads: Vec<_> = terminals
+            .reads
+            .extract_if(.., |read| Some(read.tab) == entry.tab)
+            .map(|read| read.rpc)
+            .collect();
+        self.code_terminals_stop(entry.tab);
+        if close
+            && let Some(handle) = entry.tab
+            && self.plugin_terminal_spawned(handle)
+        {
+            self.confirmed_terminal_close(handle.0, false);
         }
         let released = || {
             (
@@ -778,19 +783,6 @@ impl App {
             return Ok(super::buffers::empty());
         }
         self.show_plugin_terminal(handle);
-        Ok(super::buffers::empty())
-    }
-
-    /// 结束终端 `n` 中的程序，关掉它的标签并释放它。
-    fn terminal_close(&mut self, plugin: &str, n: u64) -> Result<Json, Failed> {
-        let terminals = self.terminals_of(plugin).ok_or_else(host::lost)?;
-        let tab = terminals.entry(n)?.tab;
-        self.terminal_release(plugin, n)?;
-        if let Some(handle) = tab
-            && self.plugin_terminal_spawned(handle)
-        {
-            self.confirmed_terminal_close(handle.0, false);
-        }
         Ok(super::buffers::empty())
     }
 
@@ -877,8 +869,7 @@ impl App {
             .and_then(Json::as_str)
             .map_or(0, str::len);
         let bytes = id.as_str().map_or(0, str::len) + 1024 + output;
-        let process = (self.plugins.as_mut()).and_then(|p| p.code.running.get_mut(plugin));
-        if let Some(process) = process {
+        if let Some(process) = self.code_process_mut(plugin) {
             process.send_with(bytes, Instant::now(), move || {
                 messages::response(id, result)
             });
@@ -892,14 +883,11 @@ impl App {
         };
         let matches =
             |handle: (u16, u64)| handle.0 == tab && instance.is_none_or(|want| handle.1 == want);
-        let owns = |process: &Process| {
-            process
-                .terminals
-                .list
-                .iter()
-                .any(|e| e.tab.is_some_and(matches))
-        };
-        plugins.code.running.values().any(owns)
+        plugins
+            .code
+            .running
+            .values()
+            .any(|process| process.terminals.handles().any(matches))
     }
 
     /// 编号是 `tab`（及可选实例号 `instance`）的终端中的程序结束了，`code` 是退出码，状态未知时为
@@ -961,13 +949,13 @@ impl App {
                     dropped.push(handle);
                 }
             }
-            let reads = &mut process.terminals.reads;
             failed.extend(
-                (reads.iter())
-                    .filter(|read| read.tab.0 == tab)
-                    .map(|read| (name.clone(), read.rpc.clone())),
+                process
+                    .terminals
+                    .reads
+                    .extract_if(.., |read| read.tab.0 == tab)
+                    .map(|read| (name.clone(), read.rpc)),
             );
-            reads.retain(|read| read.tab.0 != tab);
         }
         for handle in dropped {
             self.drop_queued_plugin_terminal(handle);
@@ -977,23 +965,17 @@ impl App {
         }
     }
 
-    /// 终端的辅助进程中止或停止了：各插件的终端都视为已结束并解除标签绑定。
+    /// 辅助进程停止后解除插件绑定。后台终端再也不能调回，只有标签栏中的输出需要保留。
     pub(in crate::app) fn code_terminals_lost(&mut self) {
         let Some(plugins) = &self.plugins else {
             return;
         };
-        let tabs: Vec<u16> = (plugins.code.running.values())
-            .flat_map(|process| {
-                let entries = process
-                    .terminals
-                    .list
-                    .iter()
-                    .filter_map(|entry| entry.tab.map(|(tab, _)| tab));
-                entries.chain(process.terminals.reads.iter().map(|read| read.tab.0))
-            })
+        let handles: Vec<_> = (plugins.code.running.values())
+            .flat_map(|process| process.terminals.handles())
             .collect();
-        for tab in tabs {
-            self.code_terminal_gone(tab);
+        for handle in handles {
+            self.code_terminal_gone(handle.0);
+            self.release_managed_terminal(handle);
         }
     }
 
@@ -1040,10 +1022,12 @@ impl App {
         self.terminal_reply(&plugin, rpc, "winc/terminalOutput", result);
     }
 
-    /// 进程停止：它的终端中仍在运行的程序被结束，标签保留。
-    pub(super) fn code_terminals_stop(&mut self, tabs: Vec<(u16, u64)>) {
+    /// 插件释放终端或停止时，结束仍在运行的程序。标签栏保留输出，收在后台的终端关掉。
+    pub(super) fn code_terminals_stop(&mut self, tabs: impl IntoIterator<Item = (u16, u64)>) {
         for handle in tabs {
-            self.stop_plugin_terminal(handle);
+            if !self.stop_plugin_terminal(handle) {
+                self.release_managed_terminal(handle);
+            }
         }
     }
 }

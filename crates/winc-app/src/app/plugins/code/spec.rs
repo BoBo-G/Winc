@@ -33,10 +33,14 @@ pub(in crate::app) struct CodePage {
     pub(in crate::app) title: String,
     /// 由这个页面打开的文件的文件名模式，为空时页面不打开文件。
     pub(in crate::app) opens: Vec<String>,
+    /// 是否只在“打开方式”中列出，而不作为默认打开方式。
+    pub(in crate::app) open_with_only: bool,
     /// 源文档预览的匹配条件。
     pub(in crate::app) preview: Option<winc_config::plugin::Preview>,
     /// 是否显示在侧栏中。
     pub(in crate::app) sidebar: bool,
+    /// 侧栏页面显示图标的条件：项目中存在其中之一的路径，`None` 时总是显示。
+    pub(in crate::app) project_files: Option<Vec<String>>,
     /// 是否作为收缩栏显示在文件视图底部。
     pub(in crate::app) section: bool,
     /// 是否显示在编辑区右边的面板中。
@@ -191,8 +195,10 @@ pub(in crate::app) fn resolve(
                 id: page.id.clone(),
                 title: page.title.clone(),
                 opens: page.opens.clone(),
+                open_with_only: page.open_with_only,
                 preview: page.preview.clone(),
                 sidebar: page.sidebar,
+                project_files: page.project_files.clone(),
                 section: page.section,
                 panel: page.panel,
                 dock: page.dock,

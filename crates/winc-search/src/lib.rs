@@ -23,9 +23,9 @@ pub use file::{
 pub use lines::{LineMatch, for_each_line, search_lines};
 pub use matcher::*;
 pub use query::{Filter, GlobError, Query};
-pub use scan::search_file;
+pub use scan::{read_lines, search_file};
 pub use walk::{
-    DEPENDENCY_FOLDERS, MATCHER_DIRS, Probe, dependency_folders, descend, gather, is_listed_dir,
-    is_listed_file, is_repository, natural_cmp, nested_repositories, probe, slashed, walker,
-    walker_with_ignored,
+    DEPENDENCY_FOLDERS, MATCHER_DIRS, Probe, dependency_folders, descend, descend_folders, gather,
+    is_listed_dir, is_listed_file, is_repository, natural_cmp, nested_repositories, probe, slashed,
+    walker, walker_with_ignored,
 };

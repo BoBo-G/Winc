@@ -182,7 +182,8 @@ impl App {
             if self.terminal_right_click_edits() {
                 return self.terminal_right_click();
             }
-            MenuTarget::Terminal(id, block)
+            let link = self.terminal_link_at(x, y, false).map(|link| link.target);
+            MenuTarget::Terminal(id, block, link)
         } else if self.picture_context_target(x, y) {
             MenuTarget::Picture
         } else if self.markdown_context_target(x, y) {

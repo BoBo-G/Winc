@@ -226,15 +226,25 @@ impl App {
             .then(|| self.plugin_secret_state(id, &setting.key))
     }
 
-    /// 返回设置行 `row` 的恢复链接文字：机密设置、GitHub 令牌和模型服务的密钥为
-    /// 「清除」。
+    /// 返回设置行恢复按钮的悬停提示。
     pub(crate) fn reset_label(&self, row: Setting) -> &'static str {
+        self.clear_label(row)
+            .unwrap_or_else(|| t!("settings-reset"))
+    }
+
+    /// 无默认值的自定义适配器与密钥执行移除或清除，使用删除图标。
+    pub(crate) fn clear_label(&self, row: Setting) -> Option<&'static str> {
+        if let Setting::DebugAdapter(name) = row
+            && self.debug_adapter_command(name).is_empty()
+        {
+            return Some(t!("format-tool-remove"));
+        }
         if matches!(row, Setting::GithubToken | Setting::AiApiKey)
             || self.plugin_value_secret(row).is_some()
         {
-            t!("settings-plugin-secret-clear")
+            Some(t!("settings-plugin-secret-clear"))
         } else {
-            t!("settings-reset")
+            None
         }
     }
 
@@ -477,12 +487,6 @@ impl App {
         let Some((_, field)) = self.settings.editing.as_ref() else {
             return;
         };
-        // 机密设置留空表示不修改，输入的内容整体替换已保存的值。
-        if setting.is_secret() && field.text().is_empty() {
-            self.settings_cancel_field();
-            self.request_redraw();
-            return;
-        }
         let value = match setting.parse_input(field.text()) {
             Ok(value) => value,
             Err(violation) => {

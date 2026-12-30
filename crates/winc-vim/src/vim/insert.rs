@@ -88,7 +88,7 @@ fn size(input: &Input) -> usize {
 }
 
 /// 返回由不带范围的命令 `action` 组成的命令。
-fn plain(action: Action) -> Command {
+pub(super) fn plain(action: Action) -> Command {
     Command {
         register: None,
         count: None,
@@ -161,7 +161,7 @@ impl Vim {
     }
 
     /// 在第 `line` 行的下方（`below` 为真）或上方新开一行，光标放在新行上。
-    fn open_line(&mut self, host: &mut impl Host, line: usize, below: bool) {
+    pub(super) fn open_line(&mut self, host: &mut impl Host, line: usize, below: bool) {
         let text = host.text();
         if below {
             host.open_line(text.line_end(line));
@@ -170,12 +170,8 @@ impl Vim {
         }
         let cursor = self.caret(host);
         let start = text.line_start(line);
-        let indent = if host.keeps_indent() {
-            text.substring(start, start + text::indent_chars(text, line))
-        } else {
-            String::new()
-        };
-        let pos = start + indent.chars().count();
+        let pos = super::operate::kept_indent(host, line);
+        let indent = text.substring(start, pos);
         let change = Change {
             start,
             removed: String::new(),
@@ -232,6 +228,9 @@ impl Vim {
             && self.parser.pending().is_empty()
         {
             self.play(host, &Input::Backspace { word: false });
+            return true;
+        }
+        if self.helix.on && self.helix_insert_key(host, key) {
             return true;
         }
         match self.parser.feed(Mode::Insert, key) {
@@ -308,6 +307,8 @@ impl Vim {
                     }
                 }
             }
+            Action::InsertBreakUndo => host.break_undo(),
+            Action::InsertNormal if self.helix.on => {}
             Action::InsertNormal => self.suspend_insert(shared, host),
             _ => {}
         }
@@ -419,6 +420,7 @@ impl Vim {
     ///
     /// 此前的输入结束一个撤销单元；之后的输入另起一个，点重复只重放之后的输入。
     pub fn insert_moved(&mut self, host: &mut impl Host) {
+        self.helix_insert_moved();
         let Some(session) = &mut self.insert else {
             return;
         };
@@ -507,11 +509,14 @@ impl Vim {
 
     /// 离开插入模式：按次数重复输入，光标左移一个字符，并把这次插入记为上一次修改。
     pub(super) fn leave_insert(&mut self, shared: &mut Shared, host: &mut impl Host) {
+        if self.helix.on {
+            return self.helix_leave_insert(shared, host);
+        }
         self.finish_insert(shared, host, true);
     }
 
     /// 结束进行中的插入；`left` 为真时光标左移一个字符，否则只从行尾之后退到字符上。
-    fn finish_insert(&mut self, shared: &mut Shared, host: &mut impl Host, left: bool) {
+    pub(super) fn finish_insert(&mut self, shared: &mut Shared, host: &mut impl Host, left: bool) {
         let Some(mut session) = self.insert.take() else {
             return;
         };
@@ -573,7 +578,7 @@ impl Vim {
             self.change_index = None;
         }
         self.mode = Mode::Normal;
-        let all = host.selections();
+        let (all, index) = super::selections(host);
         let text = host.text();
         // 没有输入时光标按通常的方式左移。
         let after = match session.after {
@@ -584,8 +589,6 @@ impl Vim {
             After::Left if all.len() > 1 => {
                 // 多个光标：各自左移一个字符。
                 let text = host.text();
-                let primary = host.selection();
-                let index = all.iter().position(|s| *s == primary).unwrap_or(0);
                 let moved: Vec<Selection> = (all.iter())
                     .map(|s| {
                         let head = s.head.min(text.end_pos());

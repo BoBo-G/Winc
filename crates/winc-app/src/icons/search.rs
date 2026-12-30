@@ -235,19 +235,6 @@ pub fn open_files(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip:
     draw(frame, Icon::Files, center, 12.0, RING_STROKE, color, clip);
 }
 
-/// 绘制「全部展开」图标，约 12×12，与「全部折叠」成对：卡片相同，卡片内是加号。
-pub fn expand_all(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
-    draw(
-        frame,
-        Icon::ExpandAll,
-        center,
-        12.0,
-        RING_STROKE,
-        color,
-        clip,
-    );
-}
-
 /// 绘制「替换」图标，12×12：一个圆角框（表示输入框中的文字），一支箭头从右上方横向伸来，
 /// 拐弯后向下指进框内。
 pub fn replace_one(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {

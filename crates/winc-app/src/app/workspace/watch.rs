@@ -6,6 +6,7 @@
 //! 收到系统通知后立即唤醒界面，但等待 [`SETTLE`] 之后才处理：切换分支、解压、格式化整个
 //! 项目等操作产生的密集改动合并为一批，只更新一次。
 
+use std::collections::HashSet;
 use std::sync::{PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -15,6 +16,7 @@ use winc_editor::{
     Watcher,
 };
 
+use super::tree::AfterFetch;
 use super::*;
 use crate::app::tickets::Tickets;
 
@@ -22,6 +24,24 @@ use crate::app::tickets::Tickets;
 ///
 /// 取 100 ms：该值越大，合并的连续通知越多，界面反映变化的时间越晚。
 const SETTLE: Duration = Duration::from_millis(100);
+
+/// 检查正在显示的文件是否被改写的间隔。
+///
+/// 取 1 秒：每次只在后台读一次元数据，日志等持续写入的文件看起来仍然连续更新。
+const VISIBLE_POLL: Duration = Duration::from_secs(1);
+
+/// 交给后台的一次文件信息检查：文档、读取代号和路径。
+type DiskCheck = (DocumentId, u64, PathBuf);
+
+impl DiskState {
+    /// 保存完成后会另行核对磁盘，不在写入过程中发起检查。
+    fn disk_check(&mut self, id: DocumentId, path: &Path) -> Option<DiskCheck> {
+        if self.saves.running.contains(&id) {
+            return None;
+        }
+        Some((id, self.rereads.tickets.issue(id), path.to_path_buf()))
+    }
+}
 
 /// 后台返回的一次结果：文档、读取代号、结果。
 type ReadBack = (DocumentId, u64, DiskBack);
@@ -58,6 +78,8 @@ pub(crate) struct Rereads {
     pub(in crate::app) reencodes: Tickets<DocumentId>,
     /// 后台检查、重读结果的通道：发送端交给工作线程，接收端由界面线程轮询。
     pub(in crate::app) results: (mpsc::Sender<ReadBack>, mpsc::Receiver<ReadBack>),
+    /// 下一次检查正在显示的文件的时刻，为 `None` 时立即检查。
+    pub(in crate::app) poll_due: Option<Instant>,
 }
 
 impl Default for Rereads {
@@ -66,6 +88,7 @@ impl Default for Rereads {
             tickets: Tickets::default(),
             reencodes: Tickets::default(),
             results: mpsc::channel(),
+            poll_due: None,
         }
     }
 }
@@ -115,8 +138,6 @@ pub(crate) struct TreeScans {
     /// 后台为展开、定位读好的目录的通道，和各自读好后要做的事（按编号）。
     fetched: (mpsc::Sender<FetchBack>, mpsc::Receiver<FetchBack>),
     then: Vec<(u64, AfterFetch)>,
-    /// 最近一次定位的编号：更早发出的读好后不再定位。
-    reveals: u64,
     /// 定位的路径还在等目录读好，读好选中后要滚到那里。
     scroll_to_revealed: bool,
     /// 定位的路径选中之后要在其中新建文件的目录，为 `None` 时只定位。
@@ -126,8 +147,41 @@ pub(crate) struct TreeScans {
 /// 后台为展开、定位读好的目录：要继续做的事的编号和读到的内容。
 type FetchBack = (u64, winc_editor::DirFetched);
 
-/// 目录读好并放进文件树的缓存后要做的事，参数是递归展开的范围。
-type AfterFetch = Box<dyn FnOnce(&mut App, winc_editor::Expansion)>;
+impl TreeScans {
+    /// 已请求全部展开，下一次点击可以取消本次展开。
+    pub(super) fn expanding_all(&self) -> bool {
+        self.then
+            .iter()
+            .any(|(_, action)| matches!(action, AfterFetch::ExpandAll))
+    }
+
+    /// 单独操作目录后，先前的整树展开不能覆盖用户的选择。
+    pub(super) fn cancel_expand_all(&mut self) {
+        self.then
+            .retain(|(_, action)| !matches!(action, AfterFetch::ExpandAll));
+    }
+
+    /// 视图范围变化时，丢弃尚未完成的展开，保留定位文件的请求。
+    pub(super) fn cancel_expansions(&mut self) {
+        self.then
+            .retain(|(_, action)| matches!(action, AfterFetch::Reveal(_)));
+    }
+
+    /// 定位只保留最后一次请求。需要新建文件时，选中目录后再插入输入行。
+    pub(super) fn begin_reveal(&mut self, new_file: Option<PathBuf>) {
+        self.then
+            .retain(|(_, action)| !matches!(action, AfterFetch::Reveal(_)));
+        self.scroll_to_revealed = false;
+        self.new_file = new_file;
+    }
+
+    /// 全部收起或目录列表失效时，先前发出的展开和定位均不再生效。
+    pub(super) fn cancel_fetches(&mut self) {
+        self.then.clear();
+        self.scroll_to_revealed = false;
+        self.new_file = None;
+    }
+}
 
 impl Default for TreeScans {
     fn default() -> Self {
@@ -141,7 +195,6 @@ impl Default for TreeScans {
             issued: 0,
             fetched: mpsc::channel(),
             then: Vec::new(),
-            reveals: 0,
             scroll_to_revealed: false,
             new_file: None,
         }
@@ -319,21 +372,24 @@ impl App {
                 watching = true;
             }
         }
+        if !watching && synced_doc_dirs.is_empty() {
+            return;
+        }
+        // 监视器启动期间，插件可能已经写出预览产物。
+        self.latex_output_changed(&synced_doc_dirs, watching);
         if watching {
             self.plugin_root_changed(true, &[]);
             self.rescan_tree(|_| {});
             self.sync_documents(|_| true);
-            // 启动时就超出监视数量的，由 `changes_tick` 告知用户。
-            self.files_changed();
-        } else if !synced_doc_dirs.is_empty() {
+        } else {
             // 仅同步刚纳入监视的外部文档所在目录，不触发工作区文件树重扫。
             self.sync_documents(|path| {
                 path.parent()
                     .is_some_and(|dir| synced_doc_dirs.iter().any(|d| d == dir))
             });
-            // 接收之前已经积累的变化不会再次唤醒界面线程，在此安排取走。
-            self.files_changed();
         }
+        // 接收之前积累的变化不会再次唤醒界面线程，在此安排取走。
+        self.files_changed();
     }
 
     /// 记录系统发来的目录变化通知，并在 [`SETTLE`] 之后统一处理。
@@ -417,7 +473,24 @@ impl App {
 
     /// 文件表的内容是否正在显示。
     fn file_index_shown(&self) -> bool {
-        self.overlays.picker.open || self.panels.tree.filter.is_some()
+        if !self.editor.root().is_some_and(winc_backend::is_remote) {
+            return self.overlays.picker.open || self.panels.tree.filter.is_some();
+        }
+        // 命令、符号、最近文件等面板与快速打开共用窗口，但不需要完整的远端文件表。
+        let picker = &self.overlays.picker;
+        let input = picker.input.text().trim();
+        self.panels
+            .tree
+            .filter
+            .as_ref()
+            .is_some_and(|f| !f.text().is_empty())
+            || (picker.open
+                && self.picker_in_text_mode()
+                && !self.picker_lists_commands()
+                && !self.picker_lists_symbols()
+                && !self.picker_lists_workspace_symbols()
+                && picker.source.is_none()
+                && super::picker::needs_remote_index(input))
     }
 
     /// 使附加目录的监视与工作区一致：新添加的开始监视，已移除的停止；同时更新工作区外已打开
@@ -452,8 +525,7 @@ impl App {
         }
     }
 
-    /// 返回当前已打开但不在任何工作区监视根目录下的文档所对应的去重父目录列表（最多
-    /// [`MAX_DOC_WATCHERS`] 个）。
+    /// 工作区监视范围外的文档和共享预览产物的父目录，去重后最多 [`MAX_DOC_WATCHERS`] 个。
     fn external_document_dirs(&self) -> Vec<PathBuf> {
         let mut watched_roots: Vec<PathBuf> = self
             .editor
@@ -465,10 +537,12 @@ impl App {
         watched_roots.extend(self.expanded_links());
 
         let mut dirs: Vec<PathBuf> = Vec::new();
-        for doc in &self.editor.documents {
-            let Some(path) = doc.path.as_deref() else {
-                continue;
-            };
+        let files = self
+            .editor
+            .documents
+            .iter()
+            .filter_map(|doc| doc.path.as_deref());
+        for path in files.chain(self.latex_outputs()) {
             if watched_roots.iter().any(|root| path.starts_with(root)) {
                 continue;
             }
@@ -491,6 +565,7 @@ impl App {
         if changes.is_empty() {
             return;
         }
+        self.latex_output_changed(&changes.paths, changes.rescan);
         let dir_changed = changes.rescan || changes.paths.iter().any(|p| p == origin);
         self.sync_documents(|path| {
             (dir_changed && path.parent() == Some(origin))
@@ -566,6 +641,7 @@ impl App {
             self.scan_changed(scan);
         }
 
+        self.latex_output_changed(&changes.paths, changes.rescan);
         self.run_configs_changed(changes.rescan, &changes.paths);
         if self.lsp_enabled() {
             self.lsp_projects_changed(changes.rescan, &changes.paths);
@@ -592,9 +668,11 @@ impl App {
         if icon_changed {
             self.reload_project_icon();
         }
+        // 移动目录时可能只收到目录本身的通知，仍需核对其下已打开的文档。
+        let changed: HashSet<&Path> = changes.paths.iter().map(PathBuf::as_path).collect();
         self.sync_documents(|path| {
             (changes.rescan && origin.is_none_or(|dir| path.starts_with(dir)))
-                || changes.paths.iter().any(|p| p == path)
+                || path.ancestors().any(|p| changed.contains(p))
         });
         self.git_paths_changed(&changes, origin);
         // 全局搜索只重搜变化涉及的文件：打开的目录较大（例如整个主目录）时，其他程序持续写入，
@@ -623,18 +701,20 @@ impl App {
     /// `conflict.rs`），其余标签在右上角提示一次。窗口重新获得焦点时，文件可能在未被监视的位置
     /// 被修改，因此对所有文档调用。
     pub(in crate::app) fn sync_documents(&mut self, touched: impl Fn(&Path) -> bool) {
-        let mut checks = Vec::new();
-        for doc in &self.editor.documents {
-            // 正在后台保存的文档不同步：写出的文件来自本程序，保存完成后再检查
-            // （见 `background_save.rs`）。
-            let Some(path) = doc.path.as_deref().filter(|p| touched(p)) else {
-                continue;
-            };
-            if !self.disk.saves.running.contains(&doc.id) {
-                let ticket = self.disk.rereads.tickets.issue(doc.id);
-                checks.push((doc.id, ticket, path.to_path_buf()));
-            }
-        }
+        let checks = self
+            .editor
+            .documents
+            .iter()
+            .filter_map(|doc| {
+                let path = doc.path.as_deref().filter(|path| touched(path))?;
+                self.disk.disk_check(doc.id, path)
+            })
+            .collect();
+        self.check_document_files(checks);
+    }
+
+    /// 目录监视和可见文件轮询共用后台读取与回包处理。
+    fn check_document_files(&mut self, checks: Vec<DiskCheck>) {
         if checks.is_empty() {
             return;
         }
@@ -650,6 +730,37 @@ impl App {
         });
     }
 
+    /// 每隔 [`VISIBLE_POLL`] 检查一次各窗格当前标签的文件，返回下一次检查的时刻。
+    ///
+    /// macOS 和 Windows 在写入的程序关闭文件之后才通知变化，日志这类一直打开着写的文件只能主动
+    /// 检查。上一次检查或重读还没有结束的文件跳过。窗口看不见或没有显示本机文件时不检查。
+    pub(in crate::app) fn visible_files_tick(&mut self, now: Instant) -> Option<Instant> {
+        if cfg!(target_os = "linux") || self.window.handle.is_none() || self.unseen() {
+            return None;
+        }
+        if let Some(due) = self.disk.rereads.poll_due.filter(|due| now < *due) {
+            return Some(due);
+        }
+        let shown = (self.editor.panes.others.iter())
+            .filter_map(|pane| self.editor.document(pane.active?))
+            .chain(self.editor.active());
+        let mut checks = Vec::new();
+        let mut next = None;
+        for doc in shown.filter(|doc| !doc.is_pending()) {
+            let Some(path) = doc.path.as_deref().filter(|p| !winc_backend::is_remote(p)) else {
+                continue;
+            };
+            next = Some(now + VISIBLE_POLL);
+            // 同一文档可在多个窗格显示，读过一次后其余窗格共用结果。
+            if !self.disk.rereads.tickets.is_waiting(&doc.id) {
+                checks.extend(self.disk.disk_check(doc.id, path));
+            }
+        }
+        self.disk.rereads.poll_due = next;
+        self.check_document_files(checks);
+        next
+    }
+
     /// 按 `paths` 在后台重读文件树中受影响的已缓存目录；没有受影响的目录时不做任何事。
     pub(in crate::app) fn rescan_tree_paths(&mut self, paths: &[PathBuf]) {
         if let Some(ws) = &self.editor.workspace {
@@ -660,7 +771,7 @@ impl App {
         }
     }
 
-    /// 在后台重读文件树中全部已缓存的目录，读好换入后在界面线程上调用 `after`。
+    /// 在后台重读文件树中全部已缓存的目录，读好换入后在界面线程上执行 `after`。
     ///
     /// 用于本程序刚改过磁盘（删除、复制、粘贴）或用户要求刷新时；没有打开目录时不调用 `after`。
     pub(in crate::app) fn rescan_tree(&mut self, after: impl FnOnce(&mut App) + 'static) {
@@ -721,18 +832,14 @@ impl App {
         });
     }
 
-    /// 在后台执行 `fetch`，读到的目录放进文件树的缓存后在界面线程上调用 `after`。
+    /// 在后台执行 `fetch`，读到的目录放进文件树的缓存后在界面线程上执行 `after`。
     ///
-    /// 用于展开目录、定位文件之前；期间换了打开的目录时不调用 `after`。
-    pub(in crate::app) fn fetch_dirs_then(
-        &mut self,
-        fetch: winc_editor::DirFetch,
-        after: impl FnOnce(&mut App, winc_editor::Expansion) + 'static,
-    ) {
+    /// 用于展开目录、定位文件之前；期间换了打开的目录时不执行 `after`。
+    pub(super) fn fetch_dirs_then(&mut self, fetch: winc_editor::DirFetch, after: AfterFetch) {
         let scans = &mut self.panels.tree.scans;
         scans.issued += 1;
         let id = scans.issued;
-        scans.then.push((id, Box::new(after)));
+        scans.then.push((id, after));
         let sender = scans.fetched.0.clone();
         self.spawn_then(UserEvent::TreeScanned, move || {
             let _ = sender.send((id, fetch.run()));
@@ -749,33 +856,14 @@ impl App {
             let (_, after) = then.remove(at);
             let workspace = self.editor.workspace.as_mut();
             if let Some(expansion) = workspace.and_then(|ws| ws.adopt(fetched)) {
-                after(self, expansion);
+                self.finish_dir_fetch(after, expansion);
             }
         }
-    }
-
-    /// 记下一次新的定位并返回它的编号；见 [`App::is_latest_reveal`]。
-    pub(in crate::app) fn next_reveal(&mut self) -> u64 {
-        let scans = &mut self.panels.tree.scans;
-        scans.reveals += 1;
-        scans.scroll_to_revealed = false;
-        scans.new_file = None;
-        scans.reveals
-    }
-
-    /// 编号为 `reveal` 的定位之后是否没有再发出别的定位。
-    pub(in crate::app) fn is_latest_reveal(&self, reveal: u64) -> bool {
-        self.panels.tree.scans.reveals == reveal
     }
 
     /// 定位的路径所在的目录读好、选中它之后滚到那里。
     pub(in crate::app) fn scroll_once_revealed(&mut self) {
         self.panels.tree.scans.scroll_to_revealed = true;
-    }
-
-    /// 最近一次定位选中路径之后，在目录 `dir` 中新建文件（[`App::take_revealed_new_file`]）。
-    pub(in crate::app) fn new_file_once_revealed(&mut self, dir: PathBuf) {
-        self.panels.tree.scans.new_file = Some(dir);
     }
 
     /// 取走定位之后要在其中新建文件的目录。
@@ -983,9 +1071,13 @@ impl App {
                 self.run_problems_opened(index);
             }
         }
-        self.sync_lsp_documents();
-        // 插件在文件变化时读到的可能还是标签中原来的文本，换上新内容后再告知一次。
-        self.code_files_changed(false, &current, None);
+        // 仅核对元数据时无需遍历语言服务器会话或通知插件。
+        if report.changed || !report.reloaded.is_empty() {
+            self.sync_lsp_documents();
+        }
+        if !current.is_empty() {
+            self.code_files_changed(false, &current, None);
+        }
         self.report_disk(report);
         if !recheck.is_empty() {
             self.sync_documents(|path| recheck.iter().any(|p| p == path));

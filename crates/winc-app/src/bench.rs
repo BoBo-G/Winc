@@ -36,8 +36,8 @@ enum Mode {
     Off,
     /// 输出启动时间戳后保持运行，供外部进程采样内存。
     Idle,
-    /// 首帧呈现后退出，用于测量启动耗时。
-    Startup,
+    /// 首帧呈现后退出。测量文本样本时不能把错误页或空白窗口计入结果。
+    Startup { require_text: bool },
     /// 连续滚动并统计每帧耗时，采集 [`SCROLL_FRAMES`] 帧后退出。
     Scroll,
     /// 开启 Vim 模式后每帧执行一个按键，统计按键处理与随后一帧的耗时之和，采集
@@ -113,6 +113,8 @@ pub struct Bench {
     progress: Option<(Instant, Duration, usize)>,
     /// 当前标签读好之前呈现的帧数（帧）。
     waiting: usize,
+    /// 已经呈现过一次可见的只读开头。
+    previewed: bool,
     /// 滚轮测量的进度；只在 [`Mode::Wheel`] 下、首帧呈现之后存在。
     wheel: Option<WheelRun>,
     /// 终端测量中尚未写给终端的命令，见 [`Bench::terminal_command`]。
@@ -136,6 +138,16 @@ struct WheelRun {
 }
 
 impl Bench {
+    /// 仅启动测量输出分段时间，后台读取可在窗口和事件循环就绪之前完成。
+    pub fn startup_trace(&self) -> impl Fn(&str) + Copy + use<> {
+        let enabled = matches!(self.mode, Mode::Startup { .. });
+        move |stage| {
+            if enabled {
+                println!("WINC {stage}_epoch_ms={:.3}", epoch_ms());
+            }
+        }
+    }
+
     /// 创建一个不测量的状态，供后续新建的窗口使用。
     ///
     /// 测量只针对启动时的窗口。
@@ -146,6 +158,7 @@ impl Bench {
             key_time: Duration::ZERO,
             progress: None,
             waiting: 0,
+            previewed: false,
             wheel: None,
             command: None,
         }
@@ -155,7 +168,9 @@ impl Bench {
     pub fn from_env() -> Self {
         let mode = match std::env::var("WINC_BENCH").as_deref() {
             Err(_) => Mode::Off,
-            Ok("startup") => Mode::Startup,
+            Ok("startup") => Mode::Startup {
+                require_text: std::env::var_os("WINC_BENCH_REQUIRE_TEXT").is_some(),
+            },
             Ok("scroll") => Mode::Scroll,
             Ok("vim") => Mode::Vim,
             Ok("typing") => Mode::Typing,
@@ -181,6 +196,7 @@ impl Bench {
             key_time: Duration::ZERO,
             progress: None,
             waiting: 0,
+            previewed: false,
             wheel: None,
             command: None,
         }
@@ -194,10 +210,12 @@ impl Bench {
         self.mode != Mode::Off
     }
 
-    /// 输出进程入口的时间戳（Unix 纪元起的毫秒数），由 `main` 的入口处调用；不测量时不输出。
-    pub fn on_start(&self) {
+    /// `run_entry` 是进入应用的时刻。保留旧版 `main_entry` 的位置，即参数解析和测量初始化之后。
+    pub fn on_start(&self, run_entry: SystemTime) {
         if self.mode != Mode::Off {
-            println!("WINC main_entry_epoch_ms={:.3}", epoch_ms());
+            let parsed = epoch_ms();
+            println!("WINC run_entry_epoch_ms={:.3}", to_epoch_ms(run_entry));
+            println!("WINC main_entry_epoch_ms={parsed:.3}");
         }
     }
 
@@ -207,15 +225,25 @@ impl Bench {
     ///
     /// `presented` 是包括当前帧在内的累计呈现次数，从 1 起；第 1 帧绘制在尚未显示的窗口上，
     /// 因此以第 2 帧作为首次呈现，滚动测量也从第 3 帧起采样。`elapsed` 是当前帧的绘制与呈现耗时。
-    /// `loading` 为当前标签是否还在读取：这样的帧没有内容，不计入，只输出窗口出现的时间戳。
-    pub fn on_present(&mut self, presented: usize, elapsed: Duration, loading: bool) -> Next {
+    /// 读取时单独记录实际画出只读开头的帧，完整文档的启动和交互测量仍等读取结束。
+    pub fn on_present(
+        &mut self,
+        presented: usize,
+        elapsed: Duration,
+        document: Option<&winc_editor::Document>,
+        prefix: bool,
+    ) -> Next {
         if self.mode == Mode::Off {
             return Next::Continue;
         }
-        if loading {
+        if prefix || document.is_some_and(winc_editor::Document::is_pending) {
             self.waiting += 1;
             if presented == 2 {
                 println!("WINC first_window_epoch_ms={:.3}", epoch_ms());
+            }
+            if prefix && presented >= 2 && !self.previewed {
+                self.previewed = true;
+                println!("WINC first_preview_epoch_ms={:.3}", epoch_ms());
             }
             return Next::Continue;
         }
@@ -223,10 +251,16 @@ impl Bench {
         let presented = presented - self.waiting + self.waiting.min(1);
 
         if presented == 2 {
+            if let Mode::Startup { require_text } = self.mode
+                && !startup_ready(document, require_text)
+            {
+                println!("WINC startup_failed=1");
+                return Next::Exit;
+            }
             println!("WINC first_present_epoch_ms={:.3}", epoch_ms());
 
             match &self.mode {
-                Mode::Startup => return Next::Exit,
+                Mode::Startup { .. } => return Next::Exit,
                 Mode::Search(query) => return Next::Search(query.clone()),
                 Mode::QuickOpen => return Next::QuickOpen,
                 Mode::Find(query) => {
@@ -435,7 +469,23 @@ fn cpu_time() -> Duration {
 
 /// 返回当前时间距 Unix 纪元的毫秒数；系统时钟早于纪元时返回 0。
 fn epoch_ms() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    to_epoch_ms(SystemTime::now())
+}
+
+fn to_epoch_ms(time: SystemTime) -> f64 {
+    time.duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
+}
+
+/// 读取失败也会结束 pending 状态。只有显式指定文本样本时才要求有活动文件，
+/// 保留不带参数启动和打开目录的测量方式。
+fn startup_ready(document: Option<&winc_editor::Document>, require_text: bool) -> bool {
+    let Some(doc) = document else {
+        return !require_text;
+    };
+    if require_text {
+        doc.path.is_some() && doc.holds_file_text() && !doc.is_new_file()
+    } else {
+        !doc.is_new_file() && doc.unsupported.is_none()
+    }
 }

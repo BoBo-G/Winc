@@ -1,5 +1,5 @@
 //! 流式 RFC 8259 JSON 格式化器：单遍状态机按块处理任意大小的 JSON（16 MiB、100 MiB、
-//! 甚至 1 GiB），内存占用仅与嵌套深度成正比（数 KiB），不解析 DOM/AST、不改变数字精度与
+//! 甚至 1 GiB），内存占用仅与嵌套深度成正比，不解析 DOM/AST、不改变数字精度与
 //! 字符串转义，并精确检测内容是否变化。
 
 use std::io::{self, Write};
@@ -10,9 +10,6 @@ use super::FormatError;
 
 /// 最大嵌套深度（防止畸形输入耗尽内存）。
 const MAX_DEPTH: usize = 8192;
-/// 跳过空白时在栈上保留的最大字节数，用于无分配比对输入与输出空白是否一致。
-const WS_BUF: usize = 128;
-
 /// 流式 JSON 格式化的排版选项。
 #[derive(Debug, Clone, Copy)]
 pub struct JsonFormatOptions<'a> {
@@ -97,10 +94,9 @@ pub struct JsonStreamFormatter<'a, W: Write> {
     /// 当前输入位置（1 起始），用于语法错误提示。
     line: u64,
     col: u64,
-    /// 上一个 token 与当前 token 之间跳过的原始空白，用于 O(1) 判断是否变化。
-    ws: [u8; WS_BUF],
-    ws_len: usize,
-    ws_overflow: bool,
+    /// 复用包含换行符的最长缩进。原文空白最多保留当前层数可能匹配的长度。
+    padding: Vec<u8>,
+    ws: Vec<u8>,
 }
 
 impl<'a, W: Write> JsonStreamFormatter<'a, W> {
@@ -119,9 +115,8 @@ impl<'a, W: Write> JsonStreamFormatter<'a, W> {
             lines: 0,
             line: 1,
             col: 1,
-            ws: [0; WS_BUF],
-            ws_len: 0,
-            ws_overflow: false,
+            padding: options.newline.as_bytes().to_vec(),
+            ws: Vec::new(),
         }
     }
 
@@ -532,20 +527,20 @@ impl<'a, W: Write> JsonStreamFormatter<'a, W> {
     }
 
     fn record_ws(&mut self, b: u8) {
-        if self.ws_len < WS_BUF {
-            self.ws[self.ws_len] = b;
-            self.ws_len += 1;
+        if self.changed {
+            return;
+        }
+        let max = self.newline.len() + self.indent.len() * self.stack.len();
+        if self.compact || self.ws.len() >= max.max(1) {
+            self.changed = true;
         } else {
-            self.ws_overflow = true;
+            self.ws.push(b);
         }
     }
 
     fn finish_ws_expect(&mut self, expected: &[u8]) {
-        if !self.changed && (self.ws_overflow || &self.ws[..self.ws_len] != expected) {
-            self.changed = true;
-        }
-        self.ws_len = 0;
-        self.ws_overflow = false;
+        self.changed |= self.ws != expected;
+        self.ws.clear();
     }
 
     fn emit_newline_indent(&mut self, depth: usize) -> Result<(), FormatError> {
@@ -553,25 +548,15 @@ impl<'a, W: Write> JsonStreamFormatter<'a, W> {
             self.finish_ws_expect(b"");
             return Ok(());
         }
-        if !self.changed {
-            let expected_len = self.newline.len() + self.indent.len() * depth;
-            let matches = !self.ws_overflow
-                && self.ws_len == expected_len
-                && self.ws[..self.newline.len()] == *self.newline
-                && self.ws[self.newline.len()..self.ws_len]
-                    .chunks_exact(self.indent.len().max(1))
-                    .all(|chunk| self.indent.is_empty() || chunk == self.indent);
-            if !matches {
-                self.changed = true;
-            }
+        let len = self.newline.len() + self.indent.len() * depth;
+        while self.padding.len() < len {
+            self.padding.extend_from_slice(self.indent);
         }
-        self.ws_len = 0;
-        self.ws_overflow = false;
-        self.write_all(self.newline)?;
+        let expected = &self.padding[..len];
+        self.changed |= self.ws != expected;
+        self.ws.clear();
+        self.out.write_all(expected).map_err(io_err)?;
         self.lines += 1;
-        for _ in 0..depth {
-            self.write_all(self.indent)?;
-        }
         Ok(())
     }
 
@@ -907,6 +892,10 @@ mod tests {
                 Some("HELLO WORLD\nSECOND LINE\n"),
             ),
             ("sh -c 'echo ok' _ {file}", None),
+            (
+                "sh -c 'echo very long processing report' _ {file} --write",
+                None,
+            ),
         ] {
             let job = LargeJob {
                 plan: Plan::new(lang, &path, None, Some(command)).expect("plan file"),

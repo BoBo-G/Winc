@@ -268,6 +268,9 @@ fn delete_from_the_tree_closes_clean_tabs_and_keeps_dirty_ones() {
 /// 标签菜单的「保存」写右键点击的标签，不切换活动标签；点在多选的标签上时保存选中的各个。
 #[test]
 fn the_tab_menu_saves_the_clicked_tab_or_the_selection() {
+    use crate::app::input::keyboard::PendingChord;
+    use winit::keyboard::{Key, KeyCode, PhysicalKey};
+
     let dir = search_folder("ctx-tab-save");
     let mut app = app_with(&dir.join("src/main.rs"), false);
     let target = app.editor.active().unwrap().id;
@@ -280,20 +283,32 @@ fn the_tab_menu_saves_the_clicked_tab_or_the_selection() {
         }
     };
     let dirty = |app: &App| [target, active].map(|id| app.editor.document(id).unwrap().is_dirty());
-    let save = |app: &mut App| {
+    let open = |app: &mut App| {
         app.open_context_menu(MenuTarget::Tab(target), (20.0, 20.0));
         shoot_if_asked(app, "tab-context-save");
-        app.run_menu_command(MenuCommand::Save);
     };
 
     edit_both(&mut app);
-    save(&mut app);
+    let first = winc_keymap::parse_spec("ctrl+k").unwrap().0;
+    app.input.pending_chord = Some(PendingChord::new(first, app.focus));
+    open(&mut app);
+    app.pointer.modifiers = command_modifiers();
+    let stroke = MenuCommand::Save.shortcut(winc_keymap::Context::Other);
+    let key = PhysicalKey::Code(KeyCode::KeyS);
+    assert!(app.popup_key(&Key::Character("s".into()), key, stroke, false));
+    // 保存后的 Ctrl+W 不能接上先前的 Ctrl+K，误关全部标签。
+    assert!(app.pending_stroke().is_none());
+    // 菜单关闭后，长按保存不能再写活动标签。
+    assert!(app.input.menu_repeat(key, true));
+    assert!(!app.input.menu_repeat(key, false));
+    app.pointer.modifiers = Default::default();
     assert_eq!(dirty(&app), [false, true]);
     assert_eq!(app.editor.active().unwrap().id, active);
 
     edit_both(&mut app);
     app.tabs.marked = vec![target, active];
-    save(&mut app);
+    open(&mut app);
+    app.run_menu_command(MenuCommand::Save);
     assert_eq!(dirty(&app), [false, false]);
     std::fs::remove_dir_all(&dir).unwrap();
 }

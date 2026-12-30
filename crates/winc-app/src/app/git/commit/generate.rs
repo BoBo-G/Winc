@@ -172,12 +172,15 @@ impl App {
             self.notify_with(NoticeKind::Warning, t!("git-generate-unset"), action);
             return;
         };
-        let Some(scopes) = self.commit_scopes() else {
+        let scopes = self.commit_scopes();
+        let Some(first) = scopes.first() else {
             self.notify(NoticeKind::Info, t!("git-generate-nothing"));
             return;
         };
-        let branch = match self.git.status.as_ref().and_then(|s| s.head.as_ref()) {
-            Some(Head::Branch(name)) => Some(name.clone()),
+        // 当前仓库未参与时，分支和提交风格也以第一个实际提交的仓库为准。
+        let repo = first.repo.clone();
+        let branch = match self.status_in(&repo, |s| s.head.clone()).flatten() {
+            Some(Head::Branch(name)) => Some(name),
             _ => None,
         };
         let template = match self.read_commit_prompt() {
@@ -201,12 +204,12 @@ impl App {
         let cancel = Cancel::default();
         generating.running = Some((id, cancel.clone()));
         let sender = self.git.commit.results.0.clone();
-        self.run_git_job(move |git, root| {
+        self.run_git_job(move |git, _| {
             let failed = |message| (message, false);
             let result = git.map_err(failed).and_then(|git| {
-                let changes = changes(git, root, &scopes, &cancel).map_err(failed)?;
+                let changes = changes(git, &scopes, &cancel).map_err(failed)?;
                 let subjects = git
-                    .recent_subjects(root, RECENT_SUBJECTS, &cancel)
+                    .recent_subjects(&repo, RECENT_SUBJECTS, &cancel)
                     .map_err(failed)?;
                 let branch = branch.as_deref();
                 let (system, input) =
@@ -324,16 +327,11 @@ fn prompt(branch: Option<&str>, subjects: &[String], changes: &str) -> String {
 
 /// 返回将要提交的改动：各仓库的统计和补丁，未跟踪的文件写为新增整个文件的补丁；同时提交多个
 /// 仓库时先写仓库名。补丁的篇幅见 [`render`]。
-fn changes(
-    git: &Git,
-    root: &Path,
-    scopes: &[PendingScope],
-    cancel: &Cancel,
-) -> Result<String, String> {
+fn changes(git: &Git, scopes: &[PendingScope], cancel: &Cancel) -> Result<String, String> {
     let mut parts = Vec::new();
     let mut files = 0;
     for scope in scopes {
-        let repo = scope.repo.as_deref().unwrap_or(root);
+        let repo = &scope.repo;
         let limits = PatchLimits {
             stat_files: STAT_FILES,
             keep: FILE_LIMIT,

@@ -2,13 +2,33 @@
 
 use super::*;
 
-impl App {
-    /// 测试用：在 `root` 里提交好了，收下结果。
-    pub(in crate::app) fn committed_in(&mut self, root: &Path) {
-        let outcome = Outcome::Committed(Ok("abc1234".into()), "msg".into(), root.into(), false);
-        let _ = self.git.commit.results.0.send(outcome);
-        self.poll_commit();
-    }
+/// 切换仓库后迟到的结果不能触发新视图的推送，也不能清掉同名的独立草稿。
+#[test]
+fn a_late_commit_cannot_finish_the_next_commit() {
+    let root = std::env::temp_dir().join("winc-delayed-commit");
+    let mut app = App::for_test(Default::default(), Default::default());
+    app.git.root = Some(root.clone());
+    let outcome = Outcome::Committed {
+        result: Ok((root.clone(), "abc1234".into())),
+        message: "msg".into(),
+        root,
+        view_id: app.git.commit.view_id,
+        shared: true,
+        pushes: true,
+    };
+    // 切走再切回同一路径，改为单仓提交。两份草稿的内容相同。
+    app.reset_commit_view();
+    let commit = &mut app.git.commit;
+    commit.drafts.insert(None, "msg".into());
+    commit.message.set_text("msg");
+    commit.busy = true;
+    commit.push_after = true;
+    commit.results.0.send(outcome).unwrap();
+    app.poll_commit();
+    assert!(app.git.branch.running.is_none());
+    assert!(app.git.commit.busy && app.git.commit.push_after);
+    assert_eq!(app.git.commit.message.text(), "msg");
+    assert!(!app.git.commit.drafts.contains_key(&None));
 }
 
 /// `git` 没有写入冲突标记的冲突文件，勾选式和暂存区视图都先询问，取消以后不提交。

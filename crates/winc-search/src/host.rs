@@ -1,9 +1,9 @@
 //! 在远端主机上搜索和列出文件：本机把条件交给远端的服务进程，由它遍历目录、读文件，只把结果
 //! 传回来。
 //!
-//! 服务进程以 [`SEARCH`]、[`FILES`] 或 [`DIRS`] 为参数再次运行自身（见 `search`、`files`、
-//! `dirs`）：条件从标准输入读入，结果逐条写到标准输出，本机随到随读。结果
-//! 按需发送，本机读得慢时远端随之放慢；本机放弃读取时远端的进程被结束，不会留下还在遍历的进程。
+//! 服务进程以 [`COMMANDS`] 中的命令为参数再次运行自身。条件从标准输入读入，结果逐条写到
+//! 标准输出，本机随到随读。结果按需发送，本机读得慢时远端随之放慢；本机放弃读取时远端的进程
+//! 被结束，不会留下还在遍历的进程。
 //!
 //! 条件和结果是紧凑的二进制：整数是小端的 `u32`、`u64`，字节串前面是 `u32` 的长度；每条结果前面
 //! 是 `u32` 的长度。路径是远端主机上的绝对路径，按协议中的写法（见 `winc_backend::host_path`）。
@@ -18,15 +18,22 @@ use crate::walk::Probe;
 /// 服务进程搜索时的参数：`winc-server search`。
 pub const SEARCH: &str = "search";
 /// 服务进程列出文件时的参数：`winc-server files`。
-pub const FILES: &str = "files";
+pub const FILES: &str = winc_backend::remote::FILES;
 /// 服务进程找出递归展开的目录时的参数：`winc-server dirs`。
 pub const DIRS: &str = "dirs";
+/// 服务进程找出工作区全部根目录下要展开的目录时的参数。
+pub const WORKSPACE_DIRS: &str = "workspace-dirs";
 
 /// 服务进程自身的一条命令：读入标准输入中的条件，把结果写到第二个参数。
 pub type Command = fn(&[u8], &mut (dyn Write + Send)) -> io::Result<()>;
 
 /// 服务进程以自身运行的各条命令：参数和实现。
-pub const COMMANDS: [(&str, Command); 3] = [(SEARCH, search), (FILES, files), (DIRS, dirs)];
+pub const COMMANDS: [(&str, Command); 4] = [
+    (SEARCH, search),
+    (FILES, files),
+    (DIRS, dirs),
+    (WORKSPACE_DIRS, workspace_dirs),
+];
 /// 一条结果的长度上限（字节，256 MiB）：读到更长的长度说明数据已损坏，不再读下去。
 ///
 /// 单个文件的结果最多 `MAX_RESULTS` 处，每处的预览有长度上限，远小于此。
@@ -133,9 +140,9 @@ pub enum Record {
     },
     /// 遍历到了 [`Request::skip`] 中的第几个文件。
     Skipped(usize),
-    /// 搜索结束；`truncated` 表示达到了上限，`gave_up` 表示有行因正则回溯过多而放弃。
+    /// 搜索结束，报告上限和正则回溯造成的遗漏。
     End {
-        /// 是否因达到上限而停止。
+        /// 是否有匹配超出上限，或因文件大小限制而未能搜完。
         truncated: bool,
         /// 是否有行因正则回溯过多而放弃查找。
         gave_up: bool,
@@ -563,7 +570,7 @@ pub fn serve(request: &Request, output: impl Write + Send) -> io::Result<()> {
         return Err(error);
     }
     let end = Record::End {
-        truncated: budget.truncated(),
+        truncated: budget.truncated() || budget.skipped(),
         gave_up: matcher.gave_up(),
     };
     send(&end).map_err(|()| io::Error::from(io::ErrorKind::BrokenPipe))
@@ -622,6 +629,87 @@ pub fn dirs(input: &[u8], output: &mut (dyn Write + Send)) -> io::Result<()> {
     descent.exclude.apply()?;
     let path = winc_backend::host_path::native(&descent.path)?;
     let (found, limited) = crate::walk::descend(&path, descent.dirs, descent.entries);
+    write_dirs(output, &found, limited)
+}
+
+/// 递归展开工作区的条件。各个根目录共用一次遍历的上限。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceDescent {
+    /// 工作区文件夹的路径和各自的排除规则。规则可能登记在上级目录。
+    pub folders: Vec<(Vec<u8>, Exclusion)>,
+    /// 是否跳过以点开头的文件和目录。
+    pub hide_hidden: bool,
+    /// 最多找的目录数。
+    pub dirs: usize,
+    /// 最多看的目录项数。
+    pub entries: usize,
+}
+
+impl WorkspaceDescent {
+    /// 编码为写进标准输入的字节。
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Encoder::default();
+        out.flag(self.hide_hidden)
+            .u64(self.dirs as u64)
+            .u64(self.entries as u64)
+            .u64(self.folders.len() as u64);
+        for (path, exclude) in &self.folders {
+            out.bytes(path);
+            exclude.encode(&mut out);
+        }
+        out.0
+    }
+
+    /// 从 [`Self::encode`] 写出的字节还原。
+    ///
+    /// # Errors
+    ///
+    /// 字节不合格式时返回 [`io::ErrorKind::InvalidData`]。
+    pub fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let mut input = Decoder(bytes);
+        let hide_hidden = input.flag()?;
+        let dirs = input.usize()?;
+        let entries = input.usize()?;
+        let mut folders = Vec::new();
+        for _ in 0..input.u64()? {
+            folders.push((input.bytes()?.to_vec(), Exclusion::decode(&mut input)?));
+        }
+        input.finish()?;
+        Ok(Self {
+            folders,
+            hide_hidden,
+            dirs,
+            entries,
+        })
+    }
+}
+
+/// 服务进程的 [`WORKSPACE_DIRS`]。从指定的工作区根目录开始遍历，结果与 [`dirs`] 格式相同。
+///
+/// # Errors
+///
+/// 条件不合格式时返回 [`io::ErrorKind::InvalidData`]；写入失败时返回对应的 `io::Error`。
+pub fn workspace_dirs(input: &[u8], output: &mut (dyn Write + Send)) -> io::Result<()> {
+    let descent = WorkspaceDescent::decode(input)?;
+    let mut folders = Vec::with_capacity(descent.folders.len());
+    for (path, exclude) in descent.folders {
+        exclude.apply()?;
+        folders.push(winc_backend::host_path::native(&path)?);
+    }
+    let (found, limited) = crate::walk::descend_folders(
+        folders.iter().map(|folder| folder.as_path()),
+        descent.hide_hidden,
+        descent.dirs,
+        descent.entries,
+    );
+    write_dirs(output, &found, limited)
+}
+
+fn write_dirs(
+    output: &mut (dyn Write + Send),
+    found: &[std::path::PathBuf],
+    limited: bool,
+) -> io::Result<()> {
     let found: Vec<Vec<u8>> = (found.iter())
         .map(|dir| winc_backend::host_path::wire(dir))
         .collect();
@@ -631,7 +719,7 @@ pub fn dirs(input: &[u8], output: &mut (dyn Write + Send)) -> io::Result<()> {
     output.flush()
 }
 
-/// 读出服务进程的 [`DIRS`] 写出的结果：各级目录在远端主机上的路径，以及是否只找了一部分。
+/// 读出 [`DIRS`] 或 [`WORKSPACE_DIRS`] 的结果，包含远端各级目录的路径和是否达到上限。
 ///
 /// # Errors
 ///

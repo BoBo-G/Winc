@@ -4,7 +4,7 @@
 #![allow(dead_code, reason = "各测试文件只用到其中一部分")]
 
 use std::collections::BTreeMap;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 use ropey::Rope;
 use winc_core::edit::{self, EditKind};
@@ -19,6 +19,8 @@ const HEIGHT: usize = 23;
 pub struct TestHost {
     /// 文本。
     pub rope: Rope,
+    /// 最近一次编译的查找模式。
+    query: Option<Query>,
     /// 主选区。
     pub selection: Selection,
     /// 撤销历史。
@@ -76,6 +78,7 @@ impl TestHost {
     pub fn new(text: &str) -> Self {
         Self {
             rope: Rope::from_str(text),
+            query: None,
             selection: Selection::point(0),
             history: History::default(),
             clipboard: None,
@@ -152,13 +155,13 @@ impl TestHost {
         }
     }
 
-    /// 返回文本中 `query` 的全部匹配（字符偏移），按起点排序。
+    /// 返回区间内 `query` 的全部匹配（字符偏移），按起点排序。
     ///
     /// 每行各自从行首起依次查找：非空的匹配之后从其终点继续，空的匹配之后前进一个字符；匹配
     /// 可以延伸到之后的行。先用 `regex` 编译，其不支持的写法（环视、反向引用）改用
     /// `fancy-regex`。
-    fn matches(&self, query: &Query) -> Vec<(usize, usize)> {
-        let text = self.rope.to_string();
+    fn matches(&self, query: &Query, range: Range<usize>) -> Vec<(usize, usize)> {
+        let text = self.rope.slice(range.clone()).to_string();
         let plain = regex::RegexBuilder::new(&query.regex)
             .case_insensitive(query.ignore_case)
             .multi_line(true)
@@ -201,7 +204,7 @@ impl TestHost {
             }
             start = end + 1;
         }
-        let chars = |byte: usize| text[..byte.min(text.len())].chars().count();
+        let chars = |byte: usize| range.start + text[..byte.min(text.len())].chars().count();
         found
             .into_iter()
             .map(|(s, e)| (chars(s), chars(e)))
@@ -381,10 +384,10 @@ impl Host for TestHost {
 
     fn undo(&mut self) -> bool {
         self.undone += 1;
-        self.others.clear();
         match self.history.undo(&mut self.rope) {
             Some(restored) => {
                 self.selection = restored.selection.clamped(self.rope.len_chars());
+                self.others = restored.extra;
                 true
             }
             None => false,
@@ -393,10 +396,10 @@ impl Host for TestHost {
 
     fn redo(&mut self) -> bool {
         self.undone += 1;
-        self.others.clear();
         match self.history.redo(&mut self.rope) {
             Some(restored) => {
                 self.selection = restored.selection.clamped(self.rope.len_chars());
+                self.others = restored.extra;
                 true
             }
             None => false,
@@ -415,6 +418,18 @@ impl Host for TestHost {
     fn end_group(&mut self) {
         self.groups = self.groups.checked_sub(1).expect("分组的开始与结束成对");
         self.history.end_group();
+    }
+
+    fn break_undo(&mut self) {
+        self.history.seal();
+    }
+
+    fn undo_keeps_empty(&self) -> bool {
+        self.history.undo_keeps_empty()
+    }
+
+    fn note_selections(&mut self, keep_empty: bool) {
+        (self.history).note_selections(self.selection, self.others.clone(), keep_empty);
     }
 
     fn read_only(&self) -> bool {
@@ -456,16 +471,32 @@ impl Host for TestHost {
     }
 
     fn prepare_query(&mut self, query: &Query) -> bool {
-        fancy_regex::Regex::new(&query.regex).is_ok()
+        self.query = fancy_regex::Regex::new(&query.regex)
+            .ok()
+            .map(|_| query.clone());
+        self.query.is_some()
     }
 
     fn find(&mut self, query: &Query, from: usize, forward: bool) -> Option<(usize, usize)> {
-        let matches = self.matches(query);
+        let matches = self.matches(query, 0..self.rope.len_chars());
         if forward {
             matches.into_iter().find(|found| found.0 >= from)
         } else {
             matches.into_iter().rev().find(|found| found.0 < from)
         }
+    }
+
+    fn visit_matches(
+        &self,
+        range: Range<usize>,
+        mut visit: impl FnMut(usize, usize) -> ControlFlow<()>,
+    ) -> Option<()> {
+        for (start, end) in self.matches(self.query.as_ref()?, range) {
+            if visit(start, end).is_break() {
+                break;
+            }
+        }
+        Some(())
     }
 
     fn mark(&self, name: char) -> Option<usize> {
@@ -596,8 +627,8 @@ impl Host for TestHost {
         }
     }
 
-    fn format_lines(&mut self, first: usize, last: usize) -> bool {
-        self.formatted.push((first, last));
+    fn format_lines(&mut self, groups: Vec<(usize, usize)>) -> bool {
+        self.formatted.extend(groups);
         true
     }
 

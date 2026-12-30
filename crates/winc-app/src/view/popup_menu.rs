@@ -246,11 +246,9 @@ fn measure(
                     .subtitle
                     .as_deref()
                     .map_or(0.0, |s| frame.measure(Font::ui(small), s));
-                let key = if key.is_empty() {
-                    0.0
-                } else {
-                    KEY_GAP + frame.measure(Font::ui(small), key)
-                };
+                let key = key.as_ref().map_or(0.0, |(_, text)| {
+                    KEY_GAP + frame.measure(Font::ui(small), text)
+                });
                 (check + row_icon_width(row), title.max(subtitle) + key)
             }
             PopupRow::Submenu { label, .. } => (
@@ -431,7 +429,7 @@ fn draw_level(
                 *checked,
                 *enabled,
                 *danger,
-                key.as_str(),
+                key.as_ref().map_or("", |(_, text)| text.as_str()),
                 false,
             ),
             PopupRow::Submenu {
@@ -489,7 +487,11 @@ fn draw_level(
         let hovered = level.hover == Some(i);
         if hovered {
             let band = rect.inset(ROW_INSET, 1.0);
-            let fill = if danger { p.error } else { p.accent_fill };
+            let fill = if danger {
+                p.danger_fill(false)
+            } else {
+                p.accent_fill
+            };
             frame.rect_clipped(band, RADIUS_ROW, fill, clip);
         }
         let (ink, dim, icon_tint) = if hovered {
@@ -596,7 +598,7 @@ mod tests {
                 tooltip: None,
             },
             icon,
-            key: String::new(),
+            key: None,
             enabled: true,
             checked: false,
             checkable: false,

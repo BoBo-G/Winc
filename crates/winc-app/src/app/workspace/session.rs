@@ -93,7 +93,10 @@ impl App {
             return;
         }
         let target = project.map_or(root.clone(), |project| project.file);
-        let other = self.editor.root().is_some_and(|open| open != root);
+        let other = self
+            .editor
+            .root()
+            .is_some_and(|open| !winc_editor::same_folder(open, &root));
         // 开在另一个窗口里时由 `switch_folder` 切到该窗口。
         let elsewhere = self.link.shared.window_with(&root, self.link.key).is_some();
         if !other || elsewhere {
@@ -195,10 +198,10 @@ impl App {
         match self.editor.root().map(Path::to_path_buf) {
             Some(root) if winc_editor::same_folder(&root, &folder) => {
                 if let Some(project) = &project {
-                    self.apply_project(project);
-                    self.folders_changed();
+                    self.open_project_here(project);
+                } else {
+                    self.show_files();
                 }
-                self.show_files();
             }
             // 终端随原目录一起关掉（标签记入原目录的现场），有程序在运行时先确认。
             Some(_) => {
@@ -376,11 +379,19 @@ impl App {
             }
             None => {}
         }
+        self.restore_search_session(session.as_ref());
+        if self.panels.sidebar.view == SidebarView::Search
+            && !self.panels.global.query.text().is_empty()
+        {
+            self.run_global_search();
+        }
         self.watch_extra_folders();
-        // 目录打开时已查过仓库（`folder_opened`），那时附加的目录还没有恢复，其中的仓库补查一遍。
+        // 目录打开时已查过仓库、开始建文件表（`folder_opened`），那时附加的目录还没有恢复：其中的
+        // 仓库补查一遍，文件表连同这些目录重新建。
         if !self.extra_folders().is_empty() {
             self.git_discover();
             self.git_scan_repositories();
+            self.index_folder();
         }
         // 备份和各标签的文件在后台读：要等备份锁，目录可能在很慢的磁盘上。
         self.disk.restoring = Some(root.clone());
@@ -404,7 +415,15 @@ impl App {
         let session = self.state.session_for(&root).cloned();
         self.restore_group(session.as_ref());
         self.add_idea_modules(&root);
+        self.restore_search_session(session.as_ref());
         self.restore_session_extras(session.as_ref());
+    }
+
+    /// 启动时随无目录窗口的标签恢复侧栏及「已打开的编辑器」面板开关。
+    pub(crate) fn restore_standalone_panels(&mut self, session: &Session) {
+        self.panels.sidebar.visible = !session.sidebar_hidden;
+        self.panels.open_editors.visible = session.open_editors;
+        self.restore_panel_session(session.panel.clone());
     }
 
     /// 恢复会话里的附加状态：LSP 来源映射、工作区最近文件与「已打开的编辑器」面板开关。
@@ -467,6 +486,7 @@ impl App {
         (self.panels.outline).restore(session.as_ref().is_some_and(|s| s.outline_open));
         let sections = session.as_ref().map(|s| s.sections.as_slice());
         self.panels.sections.restore(sections.unwrap_or_default());
+        self.restore_panel_session(session.as_ref().and_then(|s| s.panel.clone()));
         self.restore_aux_session(session.as_ref().and_then(|s| s.aux.as_ref()));
         let run = session
             .as_ref()
@@ -491,11 +511,6 @@ impl App {
         self.reset_folder_views();
         self.watch_folder();
         self.set_sidebar(true);
-        if self.panels.sidebar.view == SidebarView::Search
-            && !self.panels.global.query.text().is_empty()
-        {
-            self.run_global_search();
-        }
         self.update_window_title();
         self.remember_workspace();
     }
@@ -548,6 +563,7 @@ impl App {
         self.panels.global.collapsed.clear();
         self.panels.global.selected = None;
         self.panels.global.due = None;
+        self.clear_search_filters();
         self.panels.global.rebuild_rows();
         self.search_dialog.engine.clear();
         self.search_dialog.due = None;
@@ -704,8 +720,8 @@ impl App {
         self.remember_session();
     }
 
-    /// 退出时记下没有打开目录的窗口中的标签，下次启动时恢复（见 `State::standalone`）；打开了
-    /// 目录或没有可记的标签时返回 `None`。
+    /// 记下没有打开目录的窗口中的标签与侧栏开关，下次启动时恢复（见 `State::standalone`）。
+    /// 打开了目录或没有可记的标签时返回 `None`。
     ///
     /// 远端主机上的文件不记：启动时恢复它们要先连上主机。`check` 的含义见
     /// [`Self::record_session`]。
@@ -720,6 +736,9 @@ impl App {
             languages: tabs.languages,
             encodings: tabs.encodings,
             page_tabs: tabs.pages,
+            sidebar_hidden: !self.panels.sidebar.visible,
+            open_editors: self.panels.open_editors.visible,
+            panel: self.panel_session(),
             ..Session::default()
         })
     }
@@ -811,6 +830,7 @@ impl App {
 
         let terminal = self.terminal_session_with_tabs(&slots);
         let aux = self.aux_session();
+        let search = self.search_filter_session();
         let (run, run_folder) = self.session_run();
         let workspace = self.editor.workspace.as_ref();
         // 第 0 项是打开的目录。
@@ -828,6 +848,7 @@ impl App {
         let outline_open = self.panels.outline.open;
         let open_editors = self.panels.open_editors.visible;
         let sections = self.panels.sections.session();
+        let panel = self.panel_session();
         let locked = (self.editor.documents.iter()).filter(|doc| doc.is_locked());
         let readonly = locked.filter_map(|doc| doc.path.clone()).collect();
         let readonly_all = self.editor.all_locked();
@@ -902,10 +923,12 @@ impl App {
                 outline_open,
                 open_editors,
                 sections,
+                panel,
                 window,
                 panes,
                 repositories,
                 aux,
+                search,
                 page_tabs,
                 lsp_origins,
                 recent_files,
@@ -1058,8 +1081,14 @@ impl App {
         let system_changed = system_recents_changed(&self.state, &state);
         let plugins_changed = self.plugins_wanted() && self.state.plugin_approvals_changed(&state);
         let changelists_changed = self.state.changelists != state.changelists;
+        let log_trunks_changed = self.state.log_trunk_branches != state.log_trunk_branches;
         let history_changed = self.state.search_history != state.search_history;
+        let shared_draft = self.commit_shares_draft();
         self.adopt_state(state);
+        self.switch_commit_draft(shared_draft);
+        if log_trunks_changed {
+            self.sync_log_trunks();
+        }
         if history_changed {
             if self.state.search_history.is_empty() {
                 self.clear_search_history_fields();
@@ -1094,10 +1123,10 @@ impl App {
         #[cfg(any(target_os = "macos", windows))]
         let (folders, files) = (local(&self.state.recent), local(&self.state.recent_files));
         #[cfg(target_os = "macos")]
-        if self.store.state_path.is_some() {
-            let exists = |path: &Path| winc_backend::fs::exists(path);
-            let (folders, files) = crate::recents::dock_entries(&folders, &files, exists);
-            crate::macos::sync_recent_documents(&folders, &files);
+        if self.store.state_path.is_some()
+            && let Some(proxy) = &self.link.proxy
+        {
+            crate::macos::sync_recent_documents(folders, files, proxy.active());
         }
         #[cfg(windows)]
         if let Some(path) = &self.store.state_path {

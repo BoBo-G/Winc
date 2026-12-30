@@ -301,6 +301,10 @@ fn from_helper() -> Vec<FromHelper> {
             tab: 3,
             event: Event::OpenUrl("http://localhost:5000/".into()),
         },
+        FromHelper::Event {
+            tab: 4,
+            event: Event::OpenStdin(b"/tmp/\xff/winc.aB09xz67Yt/stdin".to_vec()),
+        },
         FromHelper::Process {
             tab: 1,
             name: "cargo".into(),

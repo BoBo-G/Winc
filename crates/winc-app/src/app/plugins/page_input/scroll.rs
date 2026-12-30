@@ -31,7 +31,7 @@ impl App {
         }
         for bar in self.preview.pages.bars(doc, revision, view) {
             let Some(id) = &bar.key else { continue };
-            if !bar.clip.contains(x, y) {
+            if bar.across || !bar.clip.contains(x, y) {
                 continue;
             }
             if let Some(pop) = popover
@@ -64,8 +64,33 @@ impl App {
         }
     }
 
+    /// 按横向滚动量 `dx`（逻辑像素，向右滚动为负）滚动页面 `doc` 中位于 (`x`, `y`) 的树形列表，
+    /// 返回该处是否有可以横向滚动的列表。
+    pub(in crate::app) fn scroll_page_across(
+        &mut self,
+        doc: DocumentId,
+        (x, y): (f32, f32),
+        dx: f32,
+    ) -> bool {
+        let popover = self.hits.page_popover_at(x, y).map(|(rect, _)| rect);
+        let (revision, view, ..) = self.page_hit_stamp(doc);
+        let bar = self.preview.pages.bars(doc, revision, view).find(|bar| {
+            bar.across
+                && bar.clip.contains(x, y)
+                && popover.is_none_or(|pop| pop.contains(bar.clip.x + 1.0, bar.clip.y + 1.0))
+        });
+        let Some((id, max)) = bar.and_then(|bar| Some((bar.key.clone()?, bar.max))) else {
+            return false;
+        };
+        if let Some(page) = self.plugin_page_mut(doc) {
+            let next = (page.view.offset(&id, max, false) - dx).clamp(0.0, max);
+            page.view.set_offset(&id, next, max, false);
+        }
+        true
+    }
+
     /// 拖动时只使用按下的轨道，布局变化后不转移到别的容器。
-    pub(in crate::app) fn drag_page_bar(&mut self, bar: Scrollbar, y: f32, grab: f32) {
+    pub(in crate::app) fn drag_page_bar(&mut self, bar: Scrollbar, (x, y): (f32, f32), grab: f32) {
         let mut shown = self.shown_docked_pages();
         shown.extend(self.preview_page());
         shown.extend(self.editor.active().map(|d| d.id));
@@ -79,7 +104,11 @@ impl App {
             else {
                 continue;
             };
-            let offset = scroll_for_thumb(hit.track.y, hit.track.h, hit.thumb.h, y, grab, hit.max);
+            let (track, thumb) = (hit.track, hit.thumb);
+            let offset = match hit.across {
+                true => scroll_for_thumb(track.x, track.w, thumb.w, x, grab, hit.max),
+                false => scroll_for_thumb(track.y, track.h, thumb.h, y, grab, hit.max),
+            };
             let Some(page) = self.plugins.as_mut().and_then(|p| p.pages.get_mut(doc)) else {
                 return;
             };

@@ -5,6 +5,88 @@ use super::*;
 
 use super::super::progress::{Counted, ReadProgress};
 
+fn open_for_load(
+    path: &Path,
+    sniff: usize,
+    progress: Option<&ReadProgress>,
+) -> Result<winc_backend::fs::Opened, OpenError> {
+    let opened = match progress {
+        Some(progress) => {
+            winc_backend::fs::Opened::open_cancellable(path, sniff, &|| progress.is_cancelled())
+        }
+        None => winc_backend::fs::open(path, sniff),
+    }?;
+    if opened.metadata.len > OPEN_LIMIT
+        && (!cfg!(target_pointer_width = "64") || winc_backend::is_remote(path))
+    {
+        return Err(OpenError::TooLarge(opened.metadata.len));
+    }
+    if let Some(progress) = progress {
+        progress.begin(opened.metadata.len);
+    }
+    Ok(opened)
+}
+
+/// 探测后文件可能继续增长。UTF-8 流式构建、指定编码和识别失败后的重读共用同一上限，
+/// 多读一个字节以区分恰好读完和被截断。重读时重新计数。
+fn read_small<T>(
+    opened: &mut winc_backend::fs::Opened,
+    progress: Option<&ReadProgress>,
+    read: impl FnOnce(&mut dyn Read) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut input = Counted {
+        inner: opened.reader()?,
+        progress,
+    }
+    .take(LARGE_FILE + 1);
+    let result = read(&mut input);
+    if input.limit() == 0 {
+        return Err(io::Error::other(t!("editor-original-changed")));
+    }
+    result
+}
+
+fn read_bytes(
+    opened: &mut winc_backend::fs::Opened,
+    progress: Option<&ReadProgress>,
+) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(opened.metadata.len as usize);
+    read_small(opened, progress, |reader| reader.read_to_end(&mut bytes))?;
+    Ok(bytes)
+}
+
+/// 远端分块读取按路径重新打开文件，不能把替换前的首段同替换后的正文交给编辑器。
+/// 本机和一次请求就已读完的远端文件没有这次往返，复核只取元数据和真实路径。
+fn verify_remote_read(
+    path: &Path,
+    expected: Metadata,
+    source: &loaded::Source,
+    progress: Option<&ReadProgress>,
+) -> io::Result<()> {
+    let current = match progress {
+        Some(p) => {
+            winc_backend::fs::Opened::open_for_ranges_cancellable(path, &|| p.is_cancelled())
+        }
+        None => winc_backend::fs::open_for_ranges(path),
+    }?;
+    if current.metadata != expected || loaded::Source::opened(&current) != *source {
+        return Err(io::Error::other(t!("editor-original-changed")));
+    }
+    Ok(())
+}
+
+fn verified_source(
+    path: &Path,
+    opened: &winc_backend::fs::Opened,
+    progress: Option<&ReadProgress>,
+) -> io::Result<loaded::Source> {
+    let source = loaded::Source::opened(opened);
+    if opened.needs_remote_ranges() {
+        verify_remote_read(path, opened.metadata, &source, progress)?;
+    }
+    Ok(source)
+}
+
 /// 读入文件并按 `encoding` 解码（「通过编码重新打开」）。
 ///
 /// 无法解码的字节替换为 U+FFFD，编码记为 `Lossy`；大文件使用支持按块读取的编码。修改时间
@@ -17,30 +99,16 @@ pub(super) fn load_as(
     observe: impl FnOnce(&[u8]),
 ) -> Result<Loaded, OpenError> {
     // 开头两个字节用来判断有没有 UTF-16 的 BOM。
-    let mut opened = winc_backend::fs::open(path, 2)?;
+    let mut opened = open_for_load(path, 2, progress)?;
     let mtime = opened.metadata.modified;
-    if opened.metadata.len > OPEN_LIMIT
-        && (!cfg!(target_pointer_width = "64") || winc_backend::is_remote(path))
-    {
-        return Err(OpenError::TooLarge(opened.metadata.len));
-    }
     if opened.metadata.len > LARGE_FILE {
         if !charset::large_reopen_encoding(encoding) {
             return Err(io::Error::other(t!("editor-large-no-unicode-escapes")).into());
         }
-        if let Some(progress) = progress {
-            progress.begin(opened.metadata.len);
-        }
         return load_large(path, opened, Some(encoding), false, progress);
     }
-    // 读取期间文件可能继续增长，不按小文件的方式无限读入。
-    let mut bytes = Vec::new();
-    (opened.reader()?)
-        .take(LARGE_FILE + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > LARGE_FILE {
-        return Err(io::Error::other(t!("editor-original-changed")).into());
-    }
+    let bytes = read_bytes(&mut opened, progress)?;
+    let source = verified_source(path, &opened, progress)?;
     observe(&bytes);
     // 按 Unicode 转义读：先按文件的编码解码，再把转义换成字符并记录各行原来的写法。依据
     // `java.util.PropertyResourceBundle`，不是合法的 UTF-8 时按 ISO-8859-1 读。
@@ -57,7 +125,7 @@ pub(super) fn load_as(
     let (text, damaged) = charset::decode_as(&bytes, base);
     let rope = Rope::from_str(&text);
     let loaded = Loaded {
-        source: Some(loaded::Source::opened(&opened)),
+        source: Some(source),
         line_ending: LineEnding::detect(&rope),
         text: Content::Rope(rope),
         encoding: if damaged { Encoding::Lossy } else { base },
@@ -209,8 +277,12 @@ fn open_remote_large(
     progress: Option<&ReadProgress>,
 ) -> io::Result<LargeText> {
     let modified = opened.metadata.modified;
+    // 每个字节先从远端复制一次，再从本机副本读取一次。复制完成时索引仍可取消。
+    if let Some(progress) = progress {
+        progress.begin(opened.metadata.len.saturating_mul(2));
+    }
     let (remote, copy) = copy_remote(opened, progress)?;
-    LargeText::open_mirror(remote, copy, modified)
+    LargeText::open_mirror(remote, copy, modified, progress)
 }
 
 /// 把打开的远端文件 `opened` 复制到本机缓存目录中关闭即删除的临时文件，返回远端文件的句柄和
@@ -229,7 +301,7 @@ fn copy_remote(
     mut opened: winc_backend::fs::Opened,
     progress: Option<&ReadProgress>,
 ) -> io::Result<(winc_backend::fs::Handle, std::fs::File)> {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     let block = u64::from(winc_backend::fs::MAX_READ);
     let dir = winc_config::files::cache_dir()
@@ -241,10 +313,16 @@ fn copy_remote(
     let head = opened.reader()?.read(&mut buf)?;
     winc_backend::local::write_at(&copy, 0, &buf[..head])?;
     if let Some(progress) = progress {
+        let bytes = &buf[..head];
+        progress.index_prefix(bytes.strip_prefix(&UTF8_BOM).unwrap_or(bytes));
         progress.add(head as u64);
     }
+    drop(buf);
     let remote = opened.into_handle();
     let next = AtomicU64::new(head as u64);
+    let failed = AtomicBool::new(false);
+    let stopped =
+        || failed.load(Ordering::Relaxed) || progress.is_some_and(ReadProgress::is_cancelled);
     let fetch = || -> io::Result<()> {
         let mut buf = vec![0; block as usize];
         let mut chunk = || -> io::Result<()> {
@@ -253,11 +331,12 @@ fn copy_remote(
                 if at >= size {
                     return Ok(());
                 }
-                if progress.is_some_and(ReadProgress::is_cancelled) {
+                let want = (size - at).min(block) as usize;
+                let read = remote.read_full_cancellable(at, &mut buf[..want], &stopped);
+                if stopped() {
                     return Err(crate::document::progress::cancelled());
                 }
-                let want = (size - at).min(block) as usize;
-                if remote.read_full(at, &mut buf[..want])? < want {
+                if read? < want {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
                 winc_backend::local::write_at(&copy, at, &buf[..want])?;
@@ -266,20 +345,18 @@ fn copy_remote(
                 }
             }
         };
-        // 失败时让其余的线程不再领取新的块。
-        chunk().inspect_err(|_| next.store(size, Ordering::Relaxed))
+        // 首个错误同时中断其他线程的额度和回包等待。按工作序号收结果时不能让取消掩盖原错。
+        let result = chunk();
+        if result.is_err() && failed.swap(true, Ordering::Relaxed) {
+            return Ok(());
+        }
+        result
     };
-    std::thread::scope(|scope| {
-        let helpers: Vec<_> = (1..IN_FLIGHT).map(|_| scope.spawn(fetch)).collect();
-        let mine = fetch();
-        (helpers.into_iter())
-            .map(|helper| {
-                helper
-                    .join()
-                    .unwrap_or_else(|e| std::panic::resume_unwind(e))
-            })
-            .fold(mine, Result::and)
-    })?;
+    // 与其他并发读取共用窗口归属，首段已包含全文的小文件无需分配分块缓冲和线程。
+    let readers = (size - head as u64).div_ceil(block).min(IN_FLIGHT as u64) as usize;
+    crate::background::together(readers, IN_FLIGHT, |_| fetch())
+        .into_iter()
+        .collect::<io::Result<()>>()?;
     Ok((remote, copy))
 }
 
@@ -290,28 +367,18 @@ fn copy_remote(
 /// 保存）等待变长。
 const IN_FLIGHT: usize = 4;
 
-/// 与 [`load`] 相同，但非 UTF-8 的文件优先按 `prefer`（用户通过「通过编码重新打开」选择的编码）
-/// 解码；已读的字节计入 `progress`。
-///
-/// 按文档当前的编码重新读取时传入它，避免自动猜测的编码一旦错误，每次重读都得到乱码。
+/// 与 [`load`] 相同，但非 UTF-8 文件重读时优先沿用上次识别出的编码 `prefer`。
+/// 已读的字节计入 `progress`。
 fn load_with(
     path: &Path,
     allow_binary: bool,
     prefer: Encoding,
     progress: Option<&ReadProgress>,
 ) -> Result<Loaded, OpenError> {
-    let mut opened = winc_backend::fs::open(path, BINARY_SNIFF)?;
+    let mut opened = open_for_load(path, BINARY_SNIFF, progress)?;
     let size = opened.metadata.len;
     let mtime = opened.metadata.modified;
-    if let Some(progress) = progress {
-        progress.begin(size);
-    }
-
-    if size > OPEN_LIMIT && (!cfg!(target_pointer_width = "64") || winc_backend::is_remote(path)) {
-        return Err(OpenError::TooLarge(size));
-    }
     let head = &opened.head;
-    let bom = head.starts_with(&UTF8_BOM);
     let utf16_bom = charset::utf16_bom(head);
 
     let large = size > LARGE_FILE;
@@ -336,20 +403,15 @@ fn load_with(
     // 不带 BOM 的 UTF-16 也可能是合法的 UTF-8（夹着 NUL）：直接整个读入识别编码。
     let read = match utf16_unmarked(head) {
         Some(_) => Err(io::ErrorKind::InvalidData.into()),
-        None => {
-            let inner = opened.reader()?;
-            Rope::from_reader(BufReader::with_capacity(
-                64 << 10,
-                Counted { inner, progress },
-            ))
-        }
+        None => read_small(&mut opened, progress, |reader| {
+            Rope::from_reader(BufReader::with_capacity(64 << 10, reader))
+        }),
     };
     let (rope, encoding) = match read {
         Ok(mut rope) => {
-            if bom {
+            // 以实际读到的内容判定 BOM，避免探测以后文件被截短时删掉正文或越界。
+            let encoding = if rope.get_char(0) == Some('\u{feff}') {
                 rope.remove(..1);
-            }
-            let encoding = if bom {
                 Encoding::Utf8Bom
             } else {
                 Encoding::Utf8
@@ -357,23 +419,18 @@ fn load_with(
             (rope, encoding)
         }
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-            let mut bytes = Vec::with_capacity(size as usize);
-            opened.reader()?.read_to_end(&mut bytes)?;
+            if let Some(progress) = progress {
+                progress.begin(size);
+            }
+            let bytes = read_bytes(&mut opened, progress)?;
             // 二进制文件以文本方式打开：不检测编码，非法字节显示为 U+FFFD。
             if binary {
                 (
                     Rope::from_str(&String::from_utf8_lossy(&bytes)),
                     Encoding::Binary,
                 )
-            } else if let Encoding::Legacy(_) = prefer {
-                // 用户指定了编码：按该编码解码，无法解码的字节替换为 U+FFFD（文档只读）。
-                let (text, damaged) = charset::decode_as(&bytes, prefer);
-                (
-                    Rope::from_str(&text),
-                    if damaged { Encoding::Lossy } else { prefer },
-                )
             } else {
-                let decoded = charset::decode(&bytes);
+                let decoded = charset::decode_preferred(&bytes, prefer);
                 (Rope::from_str(&decoded.text), decoded.encoding)
             }
         }
@@ -383,7 +440,7 @@ fn load_with(
 
     let line_ending = LineEnding::detect(&rope);
     Ok(Loaded {
-        source: Some(loaded::Source::opened(&opened)),
+        source: Some(verified_source(path, &opened, progress)?),
         text: Content::Rope(rope),
         encoding,
         utf16_bom,
@@ -402,12 +459,20 @@ fn load_large(
     detected: bool,
     progress: Option<&ReadProgress>,
 ) -> Result<Loaded, OpenError> {
-    let (len, mtime) = (opened.metadata.len, opened.metadata.modified);
-    let source = Some(loaded::Source::opened(&opened));
+    let metadata = opened.metadata;
+    let (len, mtime) = (metadata.len, metadata.modified);
+    let source = loaded::Source::opened(&opened);
     let utf16_bom = charset::utf16_bom(&opened.head);
     let (large, encoding) = read_large(path, opened, chosen, detected, progress)?;
+    if winc_backend::is_remote(path) {
+        verify_remote_read(path, metadata, &source, progress).inspect_err(|_| {
+            if let Some(progress) = progress {
+                progress.invalidate_prefix();
+            }
+        })?;
+    }
     Ok(Loaded {
-        source,
+        source: Some(source),
         line_ending: if large.is_crlf() {
             LineEnding::CrLf
         } else {
@@ -432,15 +497,19 @@ pub(super) fn read_large(
     progress: Option<&ReadProgress>,
 ) -> io::Result<(LargeText, Encoding)> {
     let wide = utf16_text(&opened.head);
+    let preview = progress.filter(|_| chosen.is_none() && !wide && !looks_binary(&opened.head));
+    if let Some(progress) = preview {
+        progress.enable_prefix(path);
+    }
     let raw = if winc_backend::is_remote(path) {
         open_remote_large(opened, progress)?
     } else {
-        LargeText::open_counting(opened.into_handle(), progress)?
+        LargeText::open_local(opened, progress, preview.is_some())?
     };
     let chosen = chosen.filter(|_| !detected || wide || !raw.is_utf8());
     match chosen {
         Some(Encoding::Binary) => Ok((raw, Encoding::Binary)),
-        Some(Encoding::Utf8) if raw.has_bom() => raw.decode_file(chosen, progress),
+        Some(Encoding::Utf8) if raw.has_bom() => raw.decode_file(chosen, detected, progress),
         Some(Encoding::Utf8 | Encoding::Utf8Bom) if !raw.is_utf8() => Ok((raw, Encoding::Lossy)),
         Some(e @ (Encoding::Utf8 | Encoding::Utf8Bom)) => Ok((raw, e)),
         None if !wide && raw.is_utf8() => {
@@ -452,6 +521,136 @@ pub(super) fn read_large(
             Ok((raw, e))
         }
         None if raw.has_bom() => Ok((raw, Encoding::Lossy)),
-        _ => raw.decode_file(chosen, progress),
+        _ => raw.decode_file(chosen, detected, progress),
     }
+}
+
+/// 首段已到达，随后四路都在等回包。关闭标签或一路短读都不应等到其他分块返回。
+#[cfg(all(test, unix))]
+#[test]
+fn cancelling_a_mirror_stops_all_readers_before_the_server_resumes() {
+    use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+    use winc_backend::remote;
+
+    struct Paused {
+        pipe: io::PipeWriter,
+        gate: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+        start: bool,
+    }
+    impl Write for Paused {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.start)
+                && let Some(gate) = self.gate.lock().unwrap().as_ref()
+            {
+                // 每份许可只放行一帧。发送端丢弃后放行余下应答。
+                let _ = gate.recv();
+            }
+            self.pipe.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.start = true;
+            Ok(())
+        }
+    }
+
+    for cancel in [true, false] {
+        let (requests, to_server) = io::pipe().unwrap();
+        let (replies, from_server) = io::pipe().unwrap();
+        let gate = Arc::new(Mutex::new(None));
+        let output = Paused {
+            pipe: from_server,
+            gate: Arc::clone(&gate),
+            start: true,
+        };
+        std::thread::spawn(move || {
+            let _ = remote::serve(requests, output);
+        });
+        let name = if cancel {
+            "mirror-close"
+        } else {
+            "mirror-short"
+        };
+        let target = winc_backend::Target::new(name).unwrap();
+        remote::register(
+            target.clone(),
+            remote::Connection::over(replies, to_server).unwrap(),
+        );
+        let dir = crate::test_util::scratch(name);
+        let local = dir.join("data");
+        let size = u64::from(winc_backend::fs::MAX_READ) * (1 + IN_FLIGHT as u64);
+        std::fs::File::create(&local)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        let path = winc_backend::virtual_path(&target, local.as_os_str().as_bytes());
+        let progress = ReadProgress::default();
+        let opened = open_for_load(&path, 0, Some(&progress)).unwrap();
+        if !cancel {
+            std::fs::write(&local, []).unwrap();
+        }
+        let (resume, paused) = mpsc::channel();
+        *gate.lock().unwrap() = Some(paused);
+        let before = remote::requests(&target);
+        let (done, result) = mpsc::channel();
+        let worker = progress.clone();
+        std::thread::spawn(move || {
+            let error = copy_remote(opened, cancel.then_some(&worker)).unwrap_err();
+            let _ = done.send(error.kind());
+        });
+        let limit = Instant::now() + Duration::from_secs(5);
+        while remote::requests(&target) < before + IN_FLIGHT as u64 {
+            assert!(Instant::now() < limit, "mirror did not start");
+            std::thread::yield_now();
+        }
+        let expected = if cancel {
+            progress.cancel();
+            assert!(progress.fraction().is_some_and(|p| p > 0.0 && p < 1.0));
+            crate::document::progress::cancelled().kind()
+        } else {
+            resume.send(()).unwrap();
+            io::ErrorKind::UnexpectedEof
+        };
+        let stopped = result.recv_timeout(Duration::from_secs(5));
+        drop(resume);
+        remote::disconnect(&target);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(stopped, Ok(expected));
+    }
+}
+
+/// 首段取自原文件，后续分块取自等长且时间戳相同的替代文件。不得交付混合镜像。
+#[cfg(all(test, unix))]
+#[test]
+fn remote_open_rejects_a_replacement_between_the_prefix_and_remaining_ranges() {
+    use std::os::unix::ffi::OsStrExt;
+    use winc_backend::remote;
+
+    let dir = crate::test_util::scratch("mirror-replaced");
+    let target = crate::test_util::loopback("mirror-replaced");
+    let local = dir.join("events.log");
+    let path = winc_backend::virtual_path(&target, local.as_os_str().as_bytes());
+    let lines = winc_backend::fs::MAX_READ as usize / 4;
+    std::fs::write(&local, "old\n".repeat(lines)).unwrap();
+    let stamp = std::fs::metadata(&local).unwrap().modified().unwrap();
+    let progress = ReadProgress::default();
+    let opened = open_for_load(&path, BINARY_SNIFF, Some(&progress)).unwrap();
+    assert!(opened.needs_remote_ranges());
+    std::fs::rename(&local, dir.join("old")).unwrap();
+    std::fs::write(&local, "new\n".repeat(lines)).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&local)
+        .unwrap()
+        .set_modified(stamp)
+        .unwrap();
+    let Err(OpenError::Io(error)) = load_large(&path, opened, None, true, Some(&progress)) else {
+        panic!("accepted mixed remote mirror")
+    };
+    assert_eq!(error.to_string(), t!("editor-original-changed"));
+    assert!(progress.first_lines(&path).is_none());
+    remote::disconnect(&target);
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -9,14 +9,14 @@ use std::sync::Arc;
 
 use cpui_render::{Color, Direction, Font, FontKind, Rect};
 use winc_core::text::shaping::needs_shaping;
-use winc_preview::markdown::{Align, IMAGE_MARK, Inline, Length, Style};
+use winc_preview::markdown::{Align, IMAGE_MARK, Inline, Length, Style, math};
 
 use super::math::MathBox;
+use super::memo::Piece;
 use super::words;
 use super::{Cx, Flow, Item, Para, Span, TextSlice};
 use crate::ImageSlot;
 
-/// 行内文字拆出的一个单位（一个字、图片、行内代码两边的留白）。
 /// 查找 emoji 序列的起点时向前看的字符数上限（个）：Unicode 推荐的 emoji 序列最长 10 个
 /// 字符（带肤色的多人组合），取 16 留有余量。
 const SEQUENCE_LOOKBACK: usize = 16;
@@ -39,13 +39,21 @@ fn sequence_start(atoms: &[Atom], c: char, run: usize) -> Option<usize> {
     })
 }
 
+/// 已经量好的行内文字，折行时复用字宽和公式排版结果。
+struct Measured {
+    atoms: Vec<Atom>,
+    runs: Vec<RunStyle>,
+    paragraph: Arc<str>,
+}
+
+/// 行内文字拆出的一个单位（字、图片、公式或行内代码两边的留白）。
 struct Atom {
     kind: AtomKind,
-    /// 在整段文字（`atoms` 返回的第三项）中的位置（字节偏移）。
+    /// 在整段文字 `paragraph` 中的位置（字节偏移）。
     paragraph_at: usize,
     /// 宽度（逻辑像素）。
     width: f32,
-    /// 在样式表（`atoms` 返回的第二项）中的序号。
+    /// 在样式表 `runs` 中的序号。
     run: usize,
     /// 这一个前面能不能换行。
     brk: bool,
@@ -255,12 +263,7 @@ impl Cx<'_, '_> {
     }
 
     /// 把行内文字拆成一个个字，量好宽度、标好哪里能换行。
-    fn atoms(
-        &mut self,
-        inline: &Inline,
-        para: Para,
-        room: f32,
-    ) -> (Vec<Atom>, Vec<RunStyle>, Arc<str>) {
+    fn atoms(&mut self, inline: &Inline, para: Para, room: f32) -> Measured {
         let mut atoms: Vec<Atom> = Vec::with_capacity(inline.text.len());
         let mut runs = Vec::new();
         let mut images = inline.images.iter();
@@ -268,14 +271,19 @@ impl Cx<'_, '_> {
             let run = runs.len();
             let st = self.style_of(style, &inline.colors, para);
             runs.push(st);
-            if style.has(Style::MATH) {
-                let tex = &inline.text[range.clone()];
-                let b = self.math(tex, st.font.size, false, st.color);
+            let text = &inline.text[range.clone()];
+            let formula = if style.has(Style::MATH_LABEL) {
+                math::parse_label(text)
+            } else {
+                style.has(Style::MATH).then(|| math::parse(text))
+            };
+            if let Some(node) = formula {
+                let b = self.math(&node, st.font.size, false, st.color);
                 let width = b.w;
                 atoms.push(Atom {
                     kind: AtomKind::Math {
                         b: Arc::new(b),
-                        tex: tex.into(),
+                        tex: text.into(),
                     },
                     paragraph_at: 0,
                     width,
@@ -303,7 +311,7 @@ impl Cx<'_, '_> {
                 });
             }
             let start = range.start;
-            for (i, c) in inline.text[range].char_indices() {
+            for (i, c) in text.char_indices() {
                 // 不对应原文的生成文字（脚注末尾的 ↩）没有原文位置，排出时与正文分为两段。
                 let source = inline
                     .char_source_of(start + i)
@@ -395,7 +403,11 @@ impl Cx<'_, '_> {
                 atoms[i].brk = true;
             }
         }
-        (atoms, runs, paragraph)
+        Measured {
+            atoms,
+            runs,
+            paragraph,
+        }
     }
 
     /// 按绘制的方式量出每个字的宽度：连着的同一样式的字作为一段，按整段文字 `paragraph`
@@ -511,7 +523,34 @@ impl Cx<'_, '_> {
         para: Para,
         out: &mut Vec<Item>,
     ) -> Flow {
-        let (atoms, runs, paragraph) = self.atoms(inline, para, width);
+        let measured = self.atoms(inline, para, width);
+        self.flow_measured(inline, measured, (x, y), width, para, out)
+    }
+
+    /// 先量图中标签，再按自然行宽和上限折行。公式不能拆开，须为整块公式留足宽度。
+    pub(crate) fn fit_label(&mut self, inline: &Inline, para: Para, max: f32) -> (Piece, f32) {
+        let measured = self.atoms(inline, para, max);
+        let (_, line, atom) = measured.widths();
+        let width = line.min(max).max(atom).ceil();
+        let piece = self
+            .isolated(|cx, out| cx.flow_measured(inline, measured, (0.0, 0.0), width, para, out));
+        (piece, width)
+    }
+
+    fn flow_measured(
+        &mut self,
+        inline: &Inline,
+        measured: Measured,
+        (x, y): (f32, f32),
+        width: f32,
+        para: Para,
+        out: &mut Vec<Item>,
+    ) -> Flow {
+        let Measured {
+            atoms,
+            runs,
+            paragraph,
+        } = measured;
         let lines = break_lines(&atoms, width);
         let mut links = inline_links(inline);
         // 没有文字的段落（只有记号的列表项）仍记下原文位置，可编辑的预览中光标落在该行。
@@ -789,10 +828,15 @@ impl Cx<'_, '_> {
 
     /// 返回行内文字的最长词宽、自然行宽和不能拆分或缩小的最大排版单元宽度，单位为逻辑像素。
     pub(crate) fn measure_raw(&mut self, inline: &Inline, para: Para) -> (f32, f32, f32) {
-        let (atoms, _, _) = self.atoms(inline, para, f32::INFINITY);
+        self.atoms(inline, para, f32::INFINITY).widths()
+    }
+}
+
+impl Measured {
+    fn widths(&self) -> (f32, f32, f32) {
         let (mut longest_word, mut word, mut line, mut longest_line) = (0f32, 0f32, 0f32, 0f32);
         let mut widest_atom = 0.0_f32;
-        for atom in &atoms {
+        for atom in &self.atoms {
             if matches!(atom.kind, AtomKind::Newline) {
                 longest_line = longest_line.max(line);
                 line = 0.0;

@@ -28,7 +28,10 @@ impl App {
             self.set_cursor_icon(CursorIcon::Text);
             return;
         }
-        if matches!(self.pointer.drag, Drag::DiffSplit { .. }) {
+        if matches!(
+            self.pointer.drag,
+            Drag::DiffSplit { .. } | Drag::CallDivider { .. }
+        ) {
             self.set_cursor_icon(CursorIcon::ColResize);
             return;
         }
@@ -135,26 +138,27 @@ impl App {
             self.set_cursor_icon(icon);
             return;
         }
-        // 在文件中查找的对话框上：边缘显示改变大小的指针，输入框上显示文本光标，其余位置显示箭头。
-        let edge = match self.pointer.drag {
-            Drag::SearchDialogEdge { edge, .. } => Some(Some(DialogPart::Edge(edge.0, edge.1))),
-            Drag::SearchDialog { .. } => Some(Some(DialogPart::Title)),
-            _ => None,
+        // 复用点击时的命中顺序，避免被浮窗盖住的输入框或边缘改变指针。
+        let target = self.target_at(x, y);
+        let part = match self.pointer.drag {
+            Drag::Floating { edge: (0, 0), .. } => {
+                self.set_cursor_icon(CursorIcon::Grabbing);
+                return;
+            }
+            Drag::Floating { edge, .. } => Some(DialogPart::Edge(edge.0, edge.1)),
+            _ => match target {
+                Target::Picker => self.places_drag_at(x, y).map(|(h, v)| match (h, v) {
+                    (0, 0) => DialogPart::Title,
+                    _ => DialogPart::Edge(h, v),
+                }),
+                Target::SearchDialog(part) | Target::SearchDock(part) => Some(part),
+                _ => None,
+            },
         };
-        let part = edge.unwrap_or_else(|| self.search_dialog_part_at(x, y));
-        if part.is_none()
-            && let Some(docked) = self.docked_part_at(x, y)
-        {
-            let icon = if docked == DialogPart::Query {
-                CursorIcon::Text
-            } else {
-                CursorIcon::Default
-            };
-            self.set_cursor_icon(icon);
-            return;
-        }
         if let Some(part) = part {
             let icon = match part {
+                DialogPart::Title => CursorIcon::Grab,
+                DialogPart::CallDivider => CursorIcon::ColResize,
                 DialogPart::Edge(0, _) => CursorIcon::NsResize,
                 DialogPart::Edge(_, 0) => CursorIcon::EwResize,
                 DialogPart::Edge(h, v) if h == v => CursorIcon::NwseResize,
@@ -168,10 +172,9 @@ impl App {
 
         // 源代码、差异、Markdown 预览和日志详情仅在最上层的目标为文字时显示文本光标；拖选差异、
         // 预览和日志详情期间保持显示。
-        let target = self.target_at(x, y);
         let in_text = ((self.active_shows_text() && self.layout.text.contains(x, y)
             || self.over_diff_text(x, y))
-            && x < self.layout.editor.right() - SCROLLBAR_HIT
+            && x < self.layout.editor.right() - self.layout.scrollbar_hit()
             || self.over_merge_side_text(x, y))
             && matches!(
                 target,
@@ -187,11 +190,13 @@ impl App {
                 self.pointer.drag,
                 Drag::LogText
                     | Drag::MarkdownText
+                    | Drag::Table { card: true, .. }
                     | Drag::DiffSelect { .. }
                     | Drag::DiffSelectRead { .. }
                     | Drag::MergeSelectSide { .. }
                     | Drag::DiffColumns { .. }
             )
+            || matches!(target, Target::Table) && self.preview.table_layout.over_text(x, y)
             || matches!(target, Target::MarkdownText(None))
             || (matches!(target, Target::LogText) && self.log_text_at(x, y, false).is_some());
 

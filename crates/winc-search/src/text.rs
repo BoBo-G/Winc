@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::sync::{OnceLock, RwLock};
 
 mod large;
+pub(crate) use large::Blocks;
 pub use large::{DecodedFile, Decoding, FileEncoding, decode_file, file_encoding};
 
 /// 文件的编码。
@@ -335,26 +336,87 @@ fn decode_legacy_with_fallbacks<'a>(
     region: Option<&str>,
     fallbacks: &[&'static encoding_rs::Encoding],
 ) -> Decoded<'a> {
-    for &codec in fallbacks {
+    let try_decode = |codec: &'static encoding_rs::Encoding| {
         if codec == encoding_rs::UTF_8 {
-            continue;
+            return None;
         }
-        if let Some(text) = codec.decode_without_bom_handling_and_without_replacement(bytes) {
-            return Decoded {
-                text: Cow::Owned(text.into_owned()),
-                encoding: Encoding::Legacy(codec),
-            };
+        let text = codec.decode_without_bom_handling_and_without_replacement(bytes)?;
+        Some(Decoded {
+            text,
+            encoding: FallbackEncoding::for_bytes(codec, bytes),
+        })
+    };
+    if let Some(decoded) = fallbacks.iter().copied().find_map(try_decode) {
+        return decoded;
+    }
+    let (sample, last) = detection_sample(bytes);
+    try_decode(guess_legacy(sample, last, region)).unwrap_or_else(|| lossy(bytes))
+}
+
+/// 重读非 UTF-8 文件时沿用上次识别出的旧式编码，无法解码的内容以替换字符显示并标为只读。
+/// 没有可沿用的编码时按 [`decode`] 识别。用户明确选择的编码走 [`decode_as`]。
+pub fn decode_preferred(bytes: &[u8], prefer: Encoding) -> Decoded<'_> {
+    let Encoding::Legacy(codec) = prefer else {
+        return decode(bytes);
+    };
+    let (text, damaged) = codec.decode_without_bom_handling(bytes);
+    let encoding = if damaged {
+        Encoding::Lossy
+    } else {
+        FallbackEncoding::for_bytes(codec, bytes)
+    };
+    Decoded { text, encoding }
+}
+
+/// GBK 解码器也接受 GB18030 的四字节序列，但 GBK 编码器无法写回这些字符。
+/// 仅对无损解码的内容采用判断结果，普通 GBK 文件仍按 GBK 保存。
+struct FallbackEncoding {
+    encoding: Encoding,
+    /// 上一字节是多字节字符的首字节，可能位于上一块末尾。
+    lead: bool,
+}
+
+impl FallbackEncoding {
+    fn new(encoding: Encoding) -> Self {
+        Self {
+            encoding,
+            lead: false,
         }
     }
 
-    let (sample, last) = detection_sample(bytes);
-    let encoding = guess_legacy(sample, last, region);
-    match encoding.decode_without_bom_handling_and_without_replacement(bytes) {
-        Some(text) if encoding != encoding_rs::UTF_8 => Decoded {
-            text: Cow::Owned(text.into_owned()),
-            encoding: Encoding::Legacy(encoding),
-        },
-        _ => lossy(bytes),
+    /// 整份文件已按 `codec` 无损解码，确定写回时使用的编码。
+    fn for_bytes(codec: &'static encoding_rs::Encoding, bytes: &[u8]) -> Encoding {
+        let mut fallback = Self::new(Encoding::Legacy(codec));
+        fallback.feed(bytes);
+        fallback.encoding
+    }
+
+    fn feed(&mut self, mut bytes: &[u8]) {
+        if self.encoding != Encoding::Legacy(encoding_rs::GBK) || (!self.lead && bytes.is_ascii()) {
+            return;
+        }
+        while let Some((&first, rest)) = bytes.split_first() {
+            if self.lead {
+                // 上一块以首字节结束，当前字节是第二字节。
+                self.lead = false;
+            } else if first <= 0x80 {
+                // ASCII 和 0x80（欧元符号）各占一个字节，连续的 ASCII 一起跳过。
+                bytes = &rest[encoding_rs::Encoding::ascii_valid_up_to(rest)..];
+                continue;
+            } else {
+                bytes = rest;
+            }
+            let Some((&second, tail)) = bytes.split_first() else {
+                self.lead = true;
+                return;
+            };
+            // 解码器校验完整序列。双字节字符的第二字节不会是数字。
+            if second.is_ascii_digit() {
+                self.encoding = Encoding::Legacy(encoding_rs::GB18030);
+                return;
+            }
+            bytes = tail;
+        }
     }
 }
 
@@ -387,7 +449,7 @@ const DETECT_SAMPLE: usize = 64 << 10;
 /// 纯 ASCII 的部分不提供区分编码的信息，跳过；保留所在行的行首，使非 ASCII 字符前后的拉丁字母
 /// 仍参与判断。
 fn detection_sample(bytes: &[u8]) -> (&[u8], bool) {
-    let first = bytes.iter().position(|b| !b.is_ascii()).unwrap_or(0);
+    let first = encoding_rs::Encoding::ascii_valid_up_to(bytes);
     let start = memchr::memrchr(b'\n', &bytes[..first]).map_or(0, |i| i + 1);
     let start = sample_start(start as u64, first as u64) as usize;
     let end = bytes.len().min(start + DETECT_SAMPLE);
@@ -404,10 +466,17 @@ fn sample_start(line_start: u64, first: u64) -> u64 {
 /// GBK、Big5 等编码的字节恰好构成合法 UTF-8 多字节字符的情况很少，单字节编码（如 Windows 1252）
 /// 的非 ASCII 字节几乎都构不成；8 倍用于容忍少量拼接、截断造成的损坏。该倍数取自调参，作用范围
 /// 限于打开文件时的编码猜测。
-fn mostly_utf8(bytes: &[u8]) -> bool {
+fn mostly_utf8(mut bytes: &[u8]) -> bool {
     let mut counts = Utf8Counts::default();
-    counts.feed(bytes, true);
-    counts.mostly()
+    while !bytes.is_empty() {
+        let n = bytes.len().min(DETECT_SAMPLE);
+        let used = counts.feed(&bytes[..n], n == bytes.len());
+        bytes = &bytes[used..];
+        if !counts.could_be_mostly_utf8(bytes.len() as u64) {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Default)]
@@ -417,8 +486,10 @@ struct Utf8Counts {
 }
 
 impl Utf8Counts {
-    fn mostly(&self) -> bool {
-        self.good >= 8 * self.bad
+    /// 每个非 ASCII 的 UTF-8 字符至少占两个字节。即使剩余字节全是双字节字符也达不到
+    /// 比例时，可以直接尝试回退编码。块尾未处理的半个字符计入剩余字节。
+    fn could_be_mostly_utf8(&self, remaining: u64) -> bool {
+        self.good + remaining / 2 >= 8 * self.bad
     }
 
     /// 返回完整处理的字节数；块尾尚未结束的 UTF-8 字符留给下一块。

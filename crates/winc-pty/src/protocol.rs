@@ -19,7 +19,7 @@ pub const MAGIC: [u8; 8] = *b"winc-pty";
 /// 协议版本号。
 ///
 /// 消息的格式每变化一次加一。
-pub const VERSION: u32 = 16;
+pub const VERSION: u32 = 17;
 /// 一条消息的长度上限（字节，64 MiB）。
 ///
 /// 超过上限的消息视为对方出错并断开连接，避免一个错误的长度使对端分配数 GB 内存。
@@ -411,6 +411,8 @@ pub enum Event {
     },
     /// 远端终端请求在本机浏览器中打开网址（OSC 777）。
     OpenUrl(String),
+    /// 远端 `winc -` 的标准输入管道绝对路径。内容应放入未命名文档，不能作为普通文件打开。
+    OpenStdin(Vec<u8>),
     /// Kitty 图形协议事件（传图、放置、删除）。
     Graphics(GraphicsEvent),
 }
@@ -565,6 +567,12 @@ pub enum GraphicsEvent {
     Delete(ImageDelete),
 }
 
+/// `winc` 命令打开请求的 OSC 内容上限（字节，32 KiB）。
+///
+/// Linux 的 `PATH_MAX` 为 4096 字节，百分号编码后不超过 3 倍，连同其他字段不到 13 KiB；
+/// 超出上限的请求不是集成脚本发出的。
+pub(crate) const MAX_OPEN: usize = 32 << 10;
+
 /// 是否为打开请求接受的远端路径：绝对路径，不含 `..` 段和控制字符。
 ///
 /// 字节中的 ASCII 控制字符一律拒绝；能按 UTF-8 解码时同样拒绝 C1 等其他控制字符。
@@ -573,6 +581,23 @@ pub fn is_remote_open_path(path: &[u8]) -> bool {
         && !path.split(|&b| b == b'/').any(|part| part == b"..")
         && !path.iter().any(u8::is_ascii_control)
         && !std::str::from_utf8(path).is_ok_and(|s| s.chars().any(char::is_control))
+}
+
+/// 只接受集成脚本临时目录中的标准输入管道名。路径格式不证明文件类型，也不授权删除。
+pub fn is_remote_stdin_path(path: &[u8]) -> bool {
+    if path.len() > MAX_OPEN || !is_remote_open_path(path) {
+        return false;
+    }
+    let mut parts = path[1..].rsplit(|&b| b == b'/');
+    if parts.next() != Some(b"stdin".as_slice()) {
+        return false;
+    }
+    let Some(id) = parts.next().and_then(|dir| dir.strip_prefix(b"winc.")) else {
+        return false;
+    };
+    id.len() == 10
+        && id.iter().all(u8::is_ascii_alphanumeric)
+        && parts.all(|part| !part.is_empty() && part != b".")
 }
 
 /// 是否为远端 `$BROWSER` 请求接受的网址：非空、不超过 2048 字节、不含控制字符、空白、`"` 或

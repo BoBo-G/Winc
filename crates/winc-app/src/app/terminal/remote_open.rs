@@ -57,6 +57,22 @@ impl App {
         })
     }
 
+    /// 没有连接时文件和管道都无法读取，避免留下空标签。
+    fn connected_terminal(
+        &mut self,
+        id: u16,
+    ) -> Option<(winc_backend::Target, winc_backend::remote::Session)> {
+        let target = self.terminal_open_target(id)?;
+        let Some(session) = winc_backend::remote::Session::capture(&target) else {
+            self.notify(
+                NoticeKind::Error,
+                t!("workspace-remote-lost", host = target.display_name()),
+            );
+            return None;
+        };
+        Some((target, session))
+    }
+
     /// 终端报告的绝对路径属于启动时连接的主机。独立远端终端用自己的目录解析相对路径。
     pub(in crate::app) fn terminal_root(&self, id: u16) -> Option<PathBuf> {
         let pane = self.terminal_pane(id)?;
@@ -117,21 +133,13 @@ impl App {
         line: u64,
         col: u64,
     ) {
-        let Some(target) = self.terminal_open_target(id) else {
-            return;
-        };
         // 辅助进程已校验路径；主程序仍逐项核对，不依赖对端的实现。
         if !winc_pty::protocol::is_remote_open_path(path) {
             return;
         }
-        // 连接已断开时不打开：否则会留下一个无法读取的空标签页。
-        if !winc_backend::remote::is_connected(&target) {
-            self.notify(
-                NoticeKind::Error,
-                t!("workspace-remote-lost", host = target.display_name()),
-            );
+        let Some((target, _)) = self.connected_terminal(id) else {
             return;
-        }
+        };
 
         let path = winc_backend::virtual_path(&target, path);
         if directory {
@@ -144,6 +152,18 @@ impl App {
             winc_editor::goto::TargetPos::point(line, col)
         });
         self.open_path_or_new(&path, pos);
+        self.raise();
+    }
+
+    /// 标准输入只能从原终端所在的主机读取，不把管道路径交给普通文件或保存流程。
+    pub(super) fn terminal_stdin(&mut self, id: u16, path: &[u8]) {
+        if !winc_pty::protocol::is_remote_stdin_path(path) {
+            return;
+        }
+        let Some((_, session)) = self.connected_terminal(id) else {
+            return;
+        };
+        self.open_remote_stdin(session, path);
         self.raise();
     }
 

@@ -78,6 +78,6 @@ impl App {
 
     pub(super) fn apply_completion_snippet(&mut self, cursor: Cursor, snippet: &SnippetEntry) {
         self.insert_parsed_snippet(snippet.body(), Some(cursor.start..cursor.head), Vec::new());
-        self.lsp.completion.seen = self.editor.active().map(completion_position);
+        self.lsp.completion.seen = self.typed_document().map(completion_position);
     }
 }

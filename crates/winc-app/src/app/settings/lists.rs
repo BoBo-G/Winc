@@ -5,17 +5,10 @@ use winc_editor::DEFAULT_EXCLUDE;
 use super::*;
 
 impl App {
-    /// 重新列出调试页的各行：插件提供的适配器的类型。
-    pub(in crate::app) fn refresh_debug_rows(&mut self) {
-        let types = self.contributions().map(|active| active.debugger_types());
-        let types = types.into_iter().flatten().map(winc_layout::kept).collect();
-        self.settings.listed.debug_adapters = types;
-    }
-
     /// 设置停在不再列出的页时改到「模块」页；放弃尚未提交的输入，避免半截文字写入配置。
     pub(in crate::app) fn leave_unlisted_settings_page(&mut self) {
         let page = self.settings.selected.page();
-        if self.settings.open && !SettingsPage::listed(self.settings_modules()).any(|p| p == page) {
+        if self.settings.open && !self.settings_modules().for_page(page, true) {
             self.settings_cancel_field();
             self.settings_show_page(SettingsPage::Modules);
         }
@@ -143,14 +136,6 @@ impl App {
             }
         }
         winc_editor::encoding::set_fallback_encodings(codecs);
-    }
-
-    /// 离开提交成功的输入框，回到设置列表。
-    fn settings_close_field(&mut self) {
-        self.settings.editing = None;
-        self.settings.editing_original = None;
-        self.settings.error = None;
-        self.set_focus(Focus::Settings);
     }
 }
 

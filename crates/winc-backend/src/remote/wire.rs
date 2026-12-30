@@ -16,7 +16,12 @@ use crate::fs::{Kind, Metadata, Stamp, Unix};
 /// 不一致说明远端的程序不是这一版安装包上传的。
 ///
 /// 只在已发布的版本之后帧的格式或含义有变化时加一，与本程序的版本号无关。
-pub(crate) const VERSION: u32 = 6;
+pub(crate) const VERSION: u32 = 7;
+
+pub(super) fn version_mismatch() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "protocol version mismatch")
+}
+
 /// 普通保存超过此字节数后，双方启用分块确认。
 pub(super) const UPLOAD_MAX: usize = 64 << 20;
 /// 输出按需发送的命令尚未被读走的输出的上限（字节，256 KiB）。
@@ -24,6 +29,8 @@ pub(super) const UPLOAD_MAX: usize = 64 << 20;
 /// 对端发出该字节数之后等本机读走再发（[`kind::CREDIT`]），未读的输出不会在本机越积越多，
 /// 也不会在高延迟或丢包的 SSH 连接发送缓冲中堆积数 MiB 导致前台目录列表、打开文件被队头阻塞。
 pub(crate) const WINDOW: usize = 256 << 10;
+/// 列出工作区文件的服务进程子命令。
+pub const FILES: &str = "files";
 /// 端口转发上传方向每帧至少消耗的流控额度（4 KiB），确保即便发送 1 字节小包也无法撑爆服务端有界队列。
 pub(crate) const TUNNEL_UPLOAD_CHARGE: usize = 4096;
 /// 一次读取请求最多返回的字节数（字节，1 MiB）。
@@ -102,8 +109,8 @@ pub(crate) mod kind {
     pub(crate) const SAVE_BEGIN: u8 = 16;
     /// 保存的一段内容。受版本约束或超过内存额度时以空的 `CHUNK` 确认收到该段。
     pub(crate) const SAVE_DATA: u8 = 17;
-    /// 结束一次保存：载荷是是否写入（`u8`，为 0 时丢弃已收到的内容）。应答是结果（`u8`，见
-    /// [`SAVED`] 等）。为 [`SAVED`] 时其后是写入后的文件信息。
+    /// 提交普通保存：载荷是 [`SAVE_RESOLVED`] 和可选的写入条件。应答是结果（`u8`，见
+    /// [`SAVED`] 等）。为 [`SAVED`] 时其后是写入后的文件信息和解析出的路径。
     /// 受版本约束时载荷为内容为空的限时文件写入请求，应答仅含文件信息。
     pub(crate) const SAVE_END: u8 = 18;
     /// 提交保存并在文件信息后返回解析出的路径。可附上传前的存在标志和已有文件的信息。
@@ -260,6 +267,13 @@ impl Writer {
         self
     }
 
+    fn stamp(self, value: Option<Stamp>) -> Self {
+        let stamp = value.unwrap_or(Stamp { secs: 0, nanos: 0 });
+        self.flag(value.is_some())
+            .u64(stamp.secs.cast_unsigned())
+            .u32(stamp.nanos)
+    }
+
     /// 写出带长度前缀的字节串。字节串的长度受 [`MAX_FRAME`] 约束，远小于 `u32` 的范围。
     pub(crate) fn bytes(mut self, value: &[u8]) -> Self {
         self.0
@@ -305,6 +319,16 @@ impl<'a> Reader<'a> {
         Ok(u64::from_le_bytes(bytes))
     }
 
+    fn stamp(&mut self) -> io::Result<Option<Stamp>> {
+        let present = self.u8()?;
+        let secs = self.u64()?.cast_signed();
+        let nanos = self.u32()?;
+        if present > 1 || nanos >= 1_000_000_000 {
+            return Err(invalid("invalid file timestamp"));
+        }
+        Ok((present != 0).then_some(Stamp { secs, nanos }))
+    }
+
     pub(crate) fn bytes(&mut self) -> io::Result<&'a [u8]> {
         let len = self.u32()? as usize;
         self.take(len)
@@ -325,57 +349,94 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// 普通保存与受限写入共用写入条件，区分不检查、仅新建和核对已有文件。
+pub(super) fn write_expected(out: Writer, expected: Option<&Option<Metadata>>) -> Writer {
+    match expected {
+        None => out,
+        Some(None) => out.flag(false),
+        Some(Some(metadata)) => write_metadata(out.flag(true), metadata),
+    }
+}
+
+/// 版本字段省略时不做检查，显式标记文件不存在时只允许新建。
+pub(super) fn read_expected(input: &mut Reader<'_>) -> io::Result<Option<Option<Metadata>>> {
+    if !input.has_more() {
+        return Ok(None);
+    }
+    match input.u8()? {
+        0 => Ok(Some(None)),
+        1 => Ok(Some(Some(read_metadata(input)?))),
+        _ => Err(invalid("invalid file version flag")),
+    }
+}
+
 /// 把文件信息写入 `out`。
-pub(crate) fn write_metadata(out: Writer, metadata: &Metadata) -> Writer {
-    let stamp = metadata.modified.unwrap_or(Stamp { secs: 0, nanos: 0 });
+pub(super) fn write_metadata(out: Writer, metadata: &Metadata) -> Writer {
     let unix = metadata.unix.unwrap_or(Unix {
         mode: 0,
         uid: 0,
         nlink: 0,
-        dev: 0,
-        ino: 0,
     });
+    let (volume, file) = metadata.identity.unwrap_or_default();
     out.u8(kind_byte(metadata.kind))
         .u64(metadata.len)
-        .u8(u8::from(metadata.modified.is_some()))
-        .u64(stamp.secs.cast_unsigned())
-        .u32(stamp.nanos)
+        .stamp(metadata.modified)
         .u8(u8::from(metadata.readonly))
         .u8(u8::from(metadata.unix.is_some()))
         .u32(unix.mode)
         .u32(unix.uid)
         .u64(unix.nlink)
-        .u64(unix.dev)
-        .u64(unix.ino)
+        .u64(volume)
+        .u64(file)
+        .stamp(metadata.changed)
+}
+
+/// 打开、解析和保存回执都必须返回主机绝对路径。
+pub(super) fn absolute_path(raw: &[u8]) -> io::Result<&[u8]> {
+    if !raw.starts_with(b"/") || raw.contains(&0) {
+        return Err(invalid("invalid file path"));
+    }
+    Ok(raw)
+}
+
+/// 普通保存与受限上传均按实际写出的字节数核实结果。
+pub(super) fn read_written(input: &mut Reader<'_>, length: u64) -> io::Result<Metadata> {
+    let metadata = read_metadata(input)?;
+    if !metadata.is_file() || metadata.len != length {
+        return Err(invalid("saved file does not match upload"));
+    }
+    Ok(metadata)
+}
+
+/// `METADATA` 和 `SYMLINK_METADATA` 的完整应答，包括 `BATCH` 内的单项应答。
+pub(super) fn metadata_reply(payload: &[u8]) -> io::Result<Metadata> {
+    let mut input = Reader::new(payload);
+    let metadata = read_metadata(&mut input)?;
+    input.finish()?;
+    Ok(metadata)
 }
 
 /// 从 `input` 读出文件信息。
-pub(crate) fn read_metadata(input: &mut Reader<'_>) -> io::Result<Metadata> {
+pub(super) fn read_metadata(input: &mut Reader<'_>) -> io::Result<Metadata> {
     let kind = read_kind(input.u8()?)?;
     let len = input.u64()?;
-    let has_modified = input.u8()? != 0;
-    let stamp = Stamp {
-        secs: input.u64()?.cast_signed(),
-        nanos: input.u32()?,
-    };
+    let modified = input.stamp()?;
     let readonly = input.u8()? != 0;
     let has_unix = input.u8()? != 0;
     let unix = Unix {
         mode: input.u32()?,
         uid: input.u32()?,
         nlink: input.u64()?,
-        dev: input.u64()?,
-        ino: input.u64()?,
     };
-    if stamp.nanos >= 1_000_000_000 {
-        return Err(invalid("nanoseconds out of range"));
-    }
+    let identity = (input.u64()?, input.u64()?);
     Ok(Metadata {
         kind,
         len,
-        modified: has_modified.then_some(stamp),
+        modified,
+        changed: input.stamp()?,
         readonly,
         unix: has_unix.then_some(unix),
+        identity: (has_unix || identity != (0, 0)).then_some(identity),
     })
 }
 
@@ -443,6 +504,7 @@ pub(crate) fn decode_error(payload: &[u8]) -> io::Error {
     let parsed = (|| {
         let code = usize::from(input.u8()?);
         let message = String::from_utf8_lossy(input.bytes()?).into_owned();
+        input.finish()?;
         Ok::<_, io::Error>((code, message))
     })();
     match parsed {

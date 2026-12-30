@@ -4,6 +4,36 @@ use super::*;
 
 use winc_i18n::t;
 
+/// 文件内容看不出缩进时，按用户设置和语言默认值选择。
+fn default_indent(unit: &str, spaces: Option<bool>, width: Option<usize>) -> Indent {
+    let language = Indent::of_unit(unit);
+    if !spaces.unwrap_or(matches!(language, Indent::Spaces(_))) {
+        return Indent::Tabs;
+    }
+    let size = match language {
+        Indent::Spaces(n) => n,
+        Indent::Tabs => 4,
+    };
+    Indent::Spaces(width.unwrap_or(size).clamp(1, 8))
+}
+
+impl crate::Editor {
+    /// 返回尚未打开的文件按语言和用户设置应采用的一级缩进和 Tab 宽度（显示列）。
+    pub fn default_indentation(&self, language: &winc_syntax::Language) -> (Indent, usize) {
+        let defaults = self
+            .language_defaults
+            .as_ref()
+            .and_then(|t| t.get(language.id));
+        let (spaces, width) = self.indent_defaults;
+        let spaces = spaces.or_else(|| defaults.and_then(|d| d.insert_spaces));
+        let tab_width = defaults.and_then(|d| d.tab_width).unwrap_or(self.tab_width);
+        (
+            default_indent(language.indent_unit, spaces, width),
+            tab_width,
+        )
+    }
+}
+
 impl Document {
     /// 返回该文件的一级缩进。
     ///
@@ -14,27 +44,12 @@ impl Document {
             return indent;
         }
         let found = self.detected_indent.unwrap_or_else(|| {
-            let spaces = self
-                .defaults
-                .user_insert_spaces
-                .or(self.editor_defaults().insert_spaces);
-            let lang = Indent::of_unit(self.highlighter.language().indent_unit);
-            match spaces {
-                Some(false) => Indent::Tabs,
-                Some(true) => {
-                    let width = self.defaults.user_indent_width.unwrap_or(match lang {
-                        Indent::Spaces(n) => n,
-                        Indent::Tabs => 4,
-                    });
-                    Indent::Spaces(width.clamp(1, 8))
-                }
-                None => match lang {
-                    Indent::Spaces(n) => {
-                        Indent::Spaces(self.defaults.user_indent_width.unwrap_or(n).clamp(1, 8))
-                    }
-                    Indent::Tabs => Indent::Tabs,
-                },
-            }
+            let (spaces, width) = self.indent_defaults();
+            default_indent(
+                self.highlighter.language().indent_unit,
+                spaces.or(self.editor_defaults().insert_spaces),
+                width,
+            )
         });
         self.editorconfig.indent(found).unwrap_or(found)
     }

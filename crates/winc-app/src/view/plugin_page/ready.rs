@@ -137,9 +137,16 @@ pub(super) fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, 
         if old.edit != view.edit.0 && old.edit + 1 != view.edit.0 {
             unchanged = false;
         }
+        // 组字不改变正文的版本，开始、更新和取消组字时同样核对高度。
+        let composing = typing.as_deref().is_some_and(|id| {
+            let lines = measure.wraps.get(id).and_then(|c| c.lines.as_ref());
+            !measure.app.ime.field_preedit.is_empty()
+                || lines.is_some_and(|lines| lines.preedit.is_some())
+        });
         if old.edit != view.edit.0
             || previous.as_deref() != typing.as_deref()
             || view.reveal.is_some()
+            || composing
         {
             let edited = (old.edit != view.edit.0)
                 .then_some(view.edit.1.as_deref())
@@ -175,6 +182,7 @@ pub(super) fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, 
                 && !app.page_scrolling(&view)
             {
                 old.remember(
+                    &tree,
                     &mut view,
                     previous_scroll,
                     typing.as_deref().or(focus.as_deref()),
@@ -187,8 +195,11 @@ pub(super) fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, 
             layout
         }
     };
-    if layout.pending || fold_animating {
+    if layout.pending {
         app.request_redraw();
+    }
+    if fold_animating {
+        app.keep_page_moving();
     }
     layout.pane = pane;
     layout.background = background;
@@ -262,7 +273,7 @@ pub(super) fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, 
                     }
                 }
                 let target = match &page.view.reveal {
-                    Some(Reveal::Node(id))
+                    Some(Reveal::Node(id) | Reveal::Top(id))
                         if (!layout.pending || layout.placed(&tree, id))
                             && !wraps.get(id).is_some_and(FieldPaint::wrapping) =>
                     {
@@ -275,7 +286,8 @@ pub(super) fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, 
                         .get(id)
                         .and_then(|cache| cache.reveal_caret(inputs.get_mut(cache.index)?));
                     page.view.anchors.clear();
-                    layout.reveal(page, id, caret, (area.h, pad_top, pad_bottom));
+                    let start = matches!(target, Some(Reveal::Top(_)));
+                    layout.reveal(page, id, caret, (area.h, pad_top, pad_bottom), start);
                 }
             }
             controls = std::mem::take(&mut page.controls);
@@ -287,9 +299,6 @@ pub(super) fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, 
         }
         None => 0.0,
     };
-    if primary && !layout.pending {
-        app.page_scroll_state(doc, layout.max_scroll - scroll <= area.h, &mut bars);
-    }
     let thumb = bars.show(app, None, area, area, scroll, layout.max_scroll);
     // 滚动位置取整到物理像素，触控板的小数位移不使文字逐帧模糊。
     let scroll = (scroll * frame.scale()).round() / frame.scale();
@@ -307,6 +316,7 @@ pub(super) fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, 
         labels: std::mem::take(&mut layout.labels),
         readouts: std::mem::take(&mut layout.readouts),
         left,
+        right: left + width,
         area,
         ring: area,
         focus,
@@ -387,6 +397,9 @@ pub(super) fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, 
         paint.drawing_float = false;
     }
     paint.bars.finish();
+    if paint.save_offsets {
+        app.page_scroll_state(doc, &mut paint.bars);
+    }
     layout.bars = paint.bars;
     layout.resident = paint.resident;
     if let Some(page) = app.plugin_page_mut(doc) {

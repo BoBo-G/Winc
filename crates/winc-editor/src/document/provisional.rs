@@ -4,10 +4,9 @@
 
 use ropey::Rope;
 use winc_config::AutoPairs;
-use winc_core::edit::Transaction;
+use winc_core::edit::{EditKind, Transaction};
 use winc_core::{Lines, Selection};
 
-use crate::editing::folding::Tracked;
 use crate::{Command, Document};
 
 impl Document {
@@ -90,20 +89,8 @@ impl Document {
     ///
     /// 选区夹取到文本范围内，其余选区随版本号变化失效；调用方随后设置需要的选区。
     pub fn end_provisional(&mut self) {
-        let mut text = Tracked {
-            text: &mut self.text,
-            folds: &mut self.folds,
-            bookmarks: &mut self.bookmarks,
-            whole: &mut self.whole,
-            marks: &mut self.marks,
-            parked: &mut self.parked,
-            lsp: &mut self.lsp,
-            inlays: &mut self.inlays,
-            run: &mut self.run,
-            snippet: &mut self.snippet_edits,
-            hold: false,
-        };
-        let result = self.history.end_provisional(&mut text);
+        let (mut text, history) = self.tracked(EditKind::Other, false);
+        let result = history.end_provisional(&mut text);
         drop(text);
         if let Some(first) = result {
             self.after_change(first);

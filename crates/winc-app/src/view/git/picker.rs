@@ -1008,7 +1008,16 @@ fn draw_log_choices(app: &App, frame: &mut Frame<'_>, parts: &PickerParts) {
             ),
         }
         let label = item.label(list.pill);
-        if let LogChoice::Value(item) = item
+        let root = match item {
+            LogChoice::Repository { root, .. } => Some(root),
+            LogChoice::Reference { key: (i, _), .. } => Some(&list.roots[*i]),
+            _ => None,
+        };
+        if let Some(root) = root {
+            super::log::repository_dot(app, frame, root, x + 3.0, line.row, line.clip);
+            x += 12.0;
+        }
+        if let LogChoice::Value(item) | LogChoice::Reference { key: (_, item), .. } = item
             && list.pill == LogPill::Branch
         {
             use crate::icons::RefMark;
@@ -1023,9 +1032,6 @@ fn draw_log_choices(app: &App, frame: &mut Frame<'_>, parts: &PickerParts) {
             };
             icons::ref_icon(frame, mark, (x + 6.0, line.cy), line.dim, line.clip);
             x += 18.0;
-        } else if let LogChoice::Repository { root, .. } = item {
-            super::log::repository_dot(app, frame, root, x + 3.0, line.row, line.clip);
-            x += 12.0;
         }
         line.draw_name(app, frame, (x, line.right()), label, line.text);
     }

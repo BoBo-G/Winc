@@ -26,7 +26,7 @@ fn partner(c: char) -> Option<(char, bool)> {
 }
 
 /// `%`：返回光标处或其右侧第一个括号所配对的括号的位置。
-pub(super) fn matching(text: &impl Lines, from: usize) -> Option<usize> {
+pub(crate) fn matching(text: &impl Lines, from: usize) -> Option<usize> {
     let (line, col) = text.pos_to_line_col(from);
     let chars = line_chars(text, line);
     let (at, start, (target, backward)) = chars

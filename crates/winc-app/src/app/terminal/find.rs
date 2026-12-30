@@ -163,7 +163,7 @@ impl App {
             return;
         };
         let (id, history) = (tab.id, tab.history);
-        let selected = tab.selection_range();
+        let selected = tab.selection_range().map(|range| (range.from, range.to));
         let matched = (t.find.as_ref().filter(|f| f.tab == id))
             .and_then(|f| f.matches.get(f.current?).copied());
         let seed = selected
@@ -199,6 +199,7 @@ impl App {
         if let Some(find) = &mut t.find {
             match seed {
                 Some(seed) => {
+                    let seed = winc_editor::literal_query(seed, find.options.regex);
                     find.near = selected.map(|(from, _)| from);
                     find.field.set_text(&seed);
                 }

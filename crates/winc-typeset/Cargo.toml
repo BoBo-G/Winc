@@ -12,6 +12,7 @@ homepage.workspace = true
 winc-emoji.workspace = true
 winc-preview.workspace = true
 cpui-render.workspace = true
+cpui-icons.workspace = true
 winc-syntax.workspace = true
 winc-core.workspace = true
 winc-i18n.workspace = true

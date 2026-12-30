@@ -37,7 +37,7 @@ pub(super) struct Pending {
     pub(super) plugin: String,
     id: u64,
     pub(super) tab: DocumentId,
-    file: PathBuf,
+    pub(super) file: PathBuf,
     to: Option<PathBuf>,
     version: u64,
     local_revision: u64,
@@ -50,6 +50,8 @@ pub(super) struct Pending {
     after: After,
     pub(super) deferred: Vec<DeferredClose>,
     disk: DiskVersion,
+    /// 局部改动的偏移始终相对于本次保存开始时的原件，包括另存为和重试。
+    pub(super) basis: Option<fs::Metadata>,
     stage: Option<Box<staged::Output>>,
     token: Option<String>,
     /// 发出请求时有效的工作区和目标连接。
@@ -82,13 +84,19 @@ impl Pending {
             .map(|_| self.to.as_deref().unwrap_or(&self.file))
     }
 
+    /// 放弃期间只允许重新读入用户已确认放弃的那一版。
+    pub(super) fn reverting(&self, app: &App) -> bool {
+        self.token.is_none() && Instant::now() < self.until && self.current(app)
+    }
+
     /// 保存标识、所属进程、文件和有效期必须同时匹配。
     pub(super) fn writer(
-        &self,
+        &mut self,
         plugin: &str,
         token: &str,
         path: &Path,
         received: Instant,
+        continuation: bool,
     ) -> Option<(DiskVersion, std::sync::Weak<AtomicBool>, Instant)> {
         if self.stage.is_some()
             || self.plugin != plugin
@@ -99,7 +107,12 @@ impl Pending {
         {
             return None;
         }
-        self.written.store(false, Ordering::Release);
+        // 交给宿主写入后，即使插件能自行写文件，也须等宿主实际发布后才能确认保存。
+        if continuation {
+            self.written.store(false, Ordering::Release);
+        } else {
+            self.written = Arc::default();
+        }
         Some((self.disk.clone(), Arc::downgrade(&self.written), self.until))
     }
 }
@@ -710,6 +723,9 @@ impl App {
 
     /// 放弃只需本地确认，进程可以在短暂的等待期内恢复自己的状态。
     pub(in crate::app) fn discard_pages(&mut self, mut prompt: SavePrompt) {
+        for &(id, _) in &prompt.dirty {
+            self.cancel_auto_save(id);
+        }
         let remaining = prompt.dirty.len();
         prompt.dirty.append(&mut prompt.confirmed);
         self.continue_discard(Discard {
@@ -798,6 +814,7 @@ impl App {
             return Some(after);
         };
         let mut direct = false;
+        let mut basis = None;
         if saving {
             if plugins
                 .code
@@ -810,9 +827,10 @@ impl App {
             let Some(spec) = plugins.active.code.get(&open.plugin) else {
                 return Some(after);
             };
-            direct = !staged
-                && spec.grants.contains(&Permission::AllFiles)
-                && disk.try_lock().is_ok_and(|version| version.unread());
+            if !staged && let Ok(version) = disk.try_lock() {
+                direct = spec.grants.contains(&Permission::AllFiles) && version.unread();
+                basis = version.metadata().copied();
+            }
         }
         let (path, remote) = place::file_fields(Some(target));
         if path == Json::Null && remote == Json::Null {
@@ -857,6 +875,7 @@ impl App {
             deferred: Vec::new(),
             stage: staged.then(|| Box::new(staged::Output::new(process.generation, barrier))),
             disk,
+            basis,
             token,
             receipt,
             written: Arc::new(AtomicBool::new(direct)),

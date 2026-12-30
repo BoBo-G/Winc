@@ -2,12 +2,16 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::wire::{self, Frame, Reader, Writer, kind};
-use super::{Connection, Exec, Unavailable, connection, finish, unavailable};
+use super::{Connection, Exec, connection, finish, schedule, session};
 use crate::Target;
+
+#[cfg(test)]
+mod tests;
 
 /// 在远端运行、输出随到随读的命令，由 [`spawn`] 启动。
 ///
@@ -29,6 +33,8 @@ pub struct Running {
     limit: Option<usize>,
     /// 已读走、还没有告诉对端的输出字节数。
     taken: usize,
+    /// 仅文件枚举需要按连接负载和收取速度调整预读。
+    listing: Option<ListingCredit>,
     /// 命令已结束时为其退出码（被信号结束时是 `None`）。
     code: Option<Option<i32>>,
     /// 读取等待的最后期限，见 [`Running::read_until`]。
@@ -36,12 +42,76 @@ pub struct Running {
     submission: Option<Instant>,
 }
 
+/// 文件枚举的常规返还粒度。保留至少一次返还所需的空间，不阻断服务端的 16 KiB 分块。
+const STEP: usize = schedule::SHORT as usize / 2;
+
+struct ListingCredit {
+    /// 从总窗口中暂扣的额度，初始只允许一页在途。
+    held: usize,
+    /// 从发出请求到空输出帧的往返时间。
+    round_trip: Duration,
+    since: Instant,
+    first: usize,
+    limit: usize,
+}
+
+impl ListingCredit {
+    fn new() -> Self {
+        Self {
+            held: wire::WINDOW - schedule::SHORT as usize,
+            round_trip: Duration::ZERO,
+            since: Instant::now(),
+            first: 0,
+            limit: wire::WINDOW,
+        }
+    }
+
+    fn begin(&mut self, len: usize) {
+        if len == 0 {
+            self.round_trip = self.since.elapsed();
+        } else if len < STEP && !self.round_trip.is_zero() {
+            // 从首帧到达开始测量，避免把启动子进程和扫描首个目录计入传输时间。
+            self.since = Instant::now();
+            self.first = len;
+        }
+    }
+
+    fn threshold(&self) -> usize {
+        STEP.min((wire::WINDOW - self.held) / 2)
+    }
+
+    fn grant(&mut self, taken: usize, shared: usize) -> usize {
+        if self.first != 0 {
+            let first = std::mem::take(&mut self.first);
+            // 只在首段独占连接时估算。预读覆盖一个往返能读走的数据再加一次返还，
+            // 避免只消费 32 KiB 就把余下 224 KiB 一起压入慢速 SSH 的发送队列。
+            if shared == wire::WINDOW {
+                let bytes = (taken - first) as u128 * self.round_trip.as_nanos()
+                    / self.since.elapsed().as_nanos().max(1);
+                let ahead = bytes.min(wire::WINDOW as u128) as usize;
+                self.limit = (ahead + STEP)
+                    .next_multiple_of(STEP)
+                    .clamp(STEP * 2, wire::WINDOW);
+            }
+        }
+        // 慢连接上有前台争用时再让出半页。下一次按实际剩余窗口的一半返还。
+        let window = if shared == STEP * 2 && self.limit == STEP * 2 {
+            STEP
+        } else {
+            shared.min(self.limit)
+        };
+        let available = self.held + taken;
+        self.held = available.min(wire::WINDOW - window);
+        available - self.held
+    }
+}
+
 impl Running {
     pub(super) fn new(
         connection: Arc<Connection>,
         id: u32,
         replies: mpsc::Receiver<Frame>,
-        limit: Option<usize>,
+        exec: &Exec,
         submission: Option<Instant>,
     ) -> Self {
         Self {
@@ -52,8 +122,10 @@ impl Running {
             stderr: Vec::new(),
             errors: None,
             received: 0,
-            limit,
+            limit: exec.limit,
             taken: 0,
+            listing: (exec.program == wire::SELF && exec.args == [wire::FILES.as_bytes()])
+                .then(ListingCredit::new),
             code: None,
             deadline: submission,
             submission,
@@ -97,27 +169,42 @@ impl Running {
         }
     }
 
-    /// 读走了 `count` 字节的输出：累计到半个 [`wire::WINDOW`] 时告诉对端可以再发同样多的字节。
-    ///
-    /// 攒到一半再发：如果每读一次就发一帧，帧数与读取的次数一样多。
-    fn release(&mut self, count: usize) -> io::Result<()> {
+    /// 普通命令攒够半个窗口归还。枚举在归还时重新检查并发的前台读取与其他目录。
+    fn release(&mut self, count: usize, cancelled: Option<&dyn Fn() -> bool>) -> io::Result<()> {
         self.taken += count;
-        if self.taken < wire::WINDOW / 2 || self.code.is_some() {
+        if self.code.is_some() {
             return Ok(());
         }
-        let credit = Writer::default().u32(self.taken as u32).finish();
         let link = &self.connection.link;
-        if let Some(deadline) = self.submission {
-            link.enqueue(kind::CREDIT, self.id, credit, deadline, &|| false)?;
+        let grant = match &mut self.listing {
+            Some(credit) if self.taken >= credit.threshold() => {
+                let window = link.reads.get_or_init(Default::default).listing_window();
+                credit.grant(self.taken, window)
+            }
+            None if self.taken >= wire::WINDOW / 2 => self.taken,
+            _ => return Ok(()),
+        };
+        self.taken = 0;
+        if grant == 0 {
+            return Ok(());
+        }
+        let credit = Writer::default().u32(grant as u32).finish();
+        if self.submission.is_some() || cancelled.is_some() {
+            link.enqueue(
+                kind::CREDIT,
+                self.id,
+                credit,
+                self.submission,
+                cancelled.unwrap_or(&|| false),
+            )?;
         } else {
             link.write(kind::CREDIT, self.id, &credit)?;
         }
-        self.taken = 0;
         Ok(())
     }
 
     /// 收下一帧：输出累积起来，最后一帧记下退出码。
-    fn accept(&mut self, frame: Frame) -> io::Result<()> {
+    fn accept(&mut self, frame: Frame, cancelled: Option<&dyn Fn() -> bool>) -> io::Result<()> {
         if frame.kind != kind::CHUNK {
             let reply = match finish(frame) {
                 Ok(reply) => reply,
@@ -144,9 +231,16 @@ impl Running {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         match stream {
-            kind::STDOUT => self.stdout.0.extend_from_slice(data),
+            kind::STDOUT => {
+                if self.received == data.len()
+                    && let Some(credit) = &mut self.listing
+                {
+                    credit.begin(data.len());
+                }
+                self.stdout.0.extend_from_slice(data);
+            }
             kind::STDERR => {
-                self.release(data.len())?;
+                self.release(data.len(), cancelled)?;
                 match &mut self.errors {
                     Some(sink) => sink(data),
                     None => self.stderr.extend_from_slice(data),
@@ -220,11 +314,19 @@ impl Stopper {
 
 impl io::Read for Running {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.read_cancellable(buf, &|| false)
+        self.read_inner(buf, None)
     }
 }
 
 impl Running {
+    /// 从可取消的流中解码记录，等待下一帧时也能取消。取消后结束读取，避免 `read_exact` 重试。
+    pub fn cancellable(self, cancel: &AtomicBool) -> impl io::Read + '_ {
+        Cancellable {
+            running: self,
+            cancel,
+        }
+    }
+
     /// 在每帧之间检查取消状态。
     ///
     /// # Errors
@@ -235,8 +337,16 @@ impl Running {
         buf: &mut [u8],
         cancelled: &dyn Fn() -> bool,
     ) -> io::Result<usize> {
+        self.read_inner(buf, Some(cancelled))
+    }
+
+    fn read_inner(
+        &mut self,
+        buf: &mut [u8],
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> io::Result<usize> {
         loop {
-            if cancelled() {
+            if cancelled.is_some_and(|stop| stop()) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             if self.deadline.is_some_and(|at| Instant::now() >= at) {
@@ -251,28 +361,21 @@ impl Running {
                     data.clear();
                     *taken = 0;
                 }
-                self.release(count)?;
+                self.release(count, cancelled)?;
                 return Ok(count);
             }
             if self.code.is_some() || buf.is_empty() {
                 return Ok(0);
             }
-            let frame = match self.deadline {
-                None => self
-                    .replies
-                    .recv()
-                    .map_err(|_| unavailable(Unavailable::Lost))?,
-                Some(deadline) => super::session::receive(&self.replies, deadline, cancelled)?,
-            };
-            self.accept(frame)?;
+            let frame = session::wait_reply(&self.replies, self.deadline, cancelled)?;
+            self.accept(frame, cancelled)?;
         }
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if self.code.is_none() {
-            self.connection.link.forget(self.id);
+        if self.code.is_none() && self.connection.link.forget(self.id) {
             self.connection.link.cancel(self.id);
         }
     }
@@ -293,13 +396,66 @@ pub fn spawn(dir: &Path, exec: &Exec) -> io::Result<Running> {
 }
 
 /// 在 `target` 上启动 `exec`，见 [`spawn`]。
-pub(super) fn start(target: &Target, mut exec: Exec) -> io::Result<Running> {
-    let connection = connection(target)?;
+pub(super) fn start(target: &Target, exec: Exec) -> io::Result<Running> {
+    dispatch(connection(target)?, exec, None)
+}
+
+pub(super) fn dispatch(
+    connection: Arc<Connection>,
+    mut exec: Exec,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> io::Result<Running> {
     let cwd = std::mem::take(&mut exec.cwd);
     exec.set_directory(connection.host(), cwd);
     // 输出随到随读的命令没有答复输入请求的一方。
     exec.ask = false;
     exec.paced = true;
-    let (id, replies) = connection.link.send(kind::EXEC, &exec.encode())?;
-    Ok(Running::new(connection, id, replies, exec.limit, None))
+    let (id, replies) = connection
+        .link
+        .submit(kind::EXEC, exec.encode(), None, cancelled)?;
+    Ok(Running::new(connection, id, replies, &exec, None))
+}
+
+/// 以工作区枚举的共享额度执行 `files`。完整遍历持有名额直到消费完毕，增量探测可独立启动。
+/// 等待首条结果或分段期间也会检查 `cancel`，离开读取回调时统一结束未完成的命令。
+///
+/// # Errors
+///
+/// 连接不可用、排队时取消或提交失败时返回错误。提交后的错误由 `read` 处理。
+pub fn with_listing<T>(
+    dir: &Path,
+    input: Vec<u8>,
+    full: bool,
+    cancel: &AtomicBool,
+    read: impl FnOnce(&mut dyn io::Read) -> T,
+) -> io::Result<T> {
+    let at = crate::locate(dir).ok_or(io::ErrorKind::InvalidInput)?;
+    let connection = connection(&at.target)?;
+    let cancelled = || cancel.load(Ordering::Relaxed);
+    let _slot = connection.link.admit_listing(full, &cancelled)?;
+    if cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let mut exec = Exec::this_server().arg(wire::FILES).stdin(input);
+    exec.cwd = at.path;
+    let running = dispatch(Arc::clone(&connection), exec, Some(&cancelled))?;
+    Ok(read(&mut running.cancellable(cancel)))
+}
+
+struct Cancellable<'a> {
+    running: Running,
+    cancel: &'a AtomicBool,
+}
+
+impl io::Read for Cancellable<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let cancelled = || self.cancel.load(Ordering::Relaxed);
+        match self.running.read_cancellable(buf, &cancelled) {
+            // read_exact 遇到 Interrupted 会重试，主动取消必须结束本条结果的解码。
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                Err(io::ErrorKind::ConnectionAborted.into())
+            }
+            result => result,
+        }
+    }
 }

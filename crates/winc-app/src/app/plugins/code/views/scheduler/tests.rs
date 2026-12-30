@@ -45,6 +45,10 @@ fn older_ink_confirmation_does_not_discard_a_new_version() {
 }
 
 fn page() -> (App, DocumentId) {
+    page_with(NODE, 1)
+}
+
+fn page_with(node: &str, count: usize) -> (App, DocumentId) {
     let mut app = App::for_test(Editor::default(), Config::default());
     app.plugins = Some(Box::default());
     app.code_fake_start(PLUGIN, "test");
@@ -53,7 +57,6 @@ fn page() -> (App, DocumentId) {
     let (doc, _) = app
         .open_page_tab(PLUGIN, "list", Some(&path), "ink")
         .unwrap();
-    let node = NODE;
     app.code_message(
         PLUGIN,
         &format!(r#"{{"method":"winc/render","params":{{"page":"list","nodes":[{{"type":"input","id":"cell"}},{node}]}}}}"#),
@@ -68,8 +71,9 @@ fn page() -> (App, DocumentId) {
     )
     .unwrap();
     let m = &mut app.views_mut().unwrap().mounts[0];
+    let sheet = Json::parse(r#"{"width":600,"height":800}"#).unwrap();
     m.book = Book::read(
-        &Json::parse(r#"{"pages":[{"width":600,"height":800}]}"#).unwrap(),
+        &Json::object([("pages", Json::Array(vec![sheet; count]))]),
         &spec,
     );
     m.origin = Some(Default::default());
@@ -80,6 +84,66 @@ fn page() -> (App, DocumentId) {
     )));
     app.sync_ink(doc, 0, false);
     (app, doc)
+}
+
+/// 一次跨页标注必须完整入队，失败时保留选区及先前的编辑。
+#[test]
+fn cross_page_markup_is_atomic() {
+    let (mut app, doc) = page_with(
+        r#"{"type":"documentView","id":"ink","height":320,"version":1,"formats":["rgbaBase64"],"features":["annotations","text"],"tools":[{"kind":"highlight"}]}"#,
+        3,
+    );
+    let spec = app.views().unwrap().mounts[0].spec.clone();
+    let area = Rect::new(0., 0., 364., 320.);
+    app.paint_document(doc, &"ink".into(), &spec, (area, area, 1.), |_, _| {})
+        .unwrap();
+    app.finish_document_frame();
+    app.pointer.mouse = (82., 82.);
+    let value = Json::parse(r#"{"start":0,"next":null,"text":"x","runs":[{"start":0,"end":1,"line":0,"level":0,"direction":"ltr","quad":[0,0,1,0,1,1,0,1],"clusters":[[1,0,1]]}]}"#).unwrap();
+    let load = |app: &mut App, index, geometry| {
+        let key = text::Key {
+            index,
+            start: 0,
+            geometry,
+        };
+        let mut layer = Box::<text::Layer>::default();
+        layer.extend(&value, key, 3).unwrap();
+        let v = app.views_mut().unwrap();
+        v.mounts[0].accept(layer, key, &mut v.layers);
+    };
+    let mark = |app: &mut App| {
+        assert!(app.press_document(doc));
+        app.views_mut().unwrap().mounts[0].text.selection = Some(((0, 0), (2, 1)));
+        app.release_document(doc);
+        let m = &app.views().unwrap().mounts[0];
+        (
+            m.edit.as_ref().unwrap().queue.len(),
+            m.text.selection.is_some(),
+        )
+    };
+    load(&mut app, 0, true);
+    load(&mut app, 2, true);
+    assert_eq!(mark(&mut app), (0, true));
+    load(&mut app, 1, false);
+    assert_eq!(mark(&mut app), (0, true));
+    load(&mut app, 1, true);
+    let e = app.views_mut().unwrap().mounts[0].edit.as_mut().unwrap();
+    for _ in 0..31 {
+        assert!(e.push(Operation {
+            kind: "undo",
+            index: 0,
+            mark: None,
+            delta: (0., 0.)
+        }));
+    }
+    assert_eq!(mark(&mut app), (31, true));
+    app.views_mut().unwrap().mounts[0]
+        .edit
+        .as_mut()
+        .unwrap()
+        .queue
+        .clear();
+    assert_eq!(mark(&mut app), (3, false));
 }
 
 /// 窗格宽度不同时，首个批注落点和两组图块均属于同一个快照。

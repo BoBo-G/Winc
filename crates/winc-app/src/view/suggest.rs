@@ -35,6 +35,15 @@ const DIR_GAP: f32 = 8.0;
 /// 此宽度约容纳省略号和 3 个字符，更窄时说明无法辨认。
 const MIN_DETAIL: f32 = 24.0;
 
+/// 补全列表可用的范围：光标在编辑区中时为编辑区，在侧栏或底部面板的代码框中时为整个窗口。
+fn area(app: &App, caret: Rect) -> Rect {
+    if app.layout.editor.contains(caret.x, caret.y) {
+        app.layout.editor
+    } else {
+        app.layout.window
+    }
+}
+
 /// 绘制补全列表（开着、有文件时），记下卡片和各行的位置。
 ///
 /// 语言服务器候选的一行为图标、名称、紧随名称的淡色补充和靠右的淡色类型；选中项有说明时，在
@@ -74,7 +83,7 @@ pub(super) fn draw_suggest(app: &mut App, frame: &mut Frame<'_>) {
             frame.measure(font(size), &name) + suffix + dir
         })
         .fold(0.0, f32::max);
-    let area = app.layout.editor;
+    let area = area(app, caret);
     let min_w = if quick { grid_width() } else { WIDTH.0 };
     let w = (text_x + widest + PAD + ROW_INSET)
         .clamp(min_w, WIDTH.1)

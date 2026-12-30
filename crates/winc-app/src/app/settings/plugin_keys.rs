@@ -7,12 +7,14 @@ use winc_layout::KeyRows;
 impl App {
     /// `row` 是否为插件为内置命令或内联片段指定、不能在页面中修改的行。
     pub(crate) fn row_fixed(&self, row: RowId) -> bool {
-        match row {
-            RowId::Action(_) => false,
-            RowId::Plugin(index) => {
-                (self.plugin_key_rows().rows.get(index)).is_none_or(|row| row.target.is_none())
-            }
-        }
+        matches!(row, RowId::Plugin(index) if self.editable_plugin_scope(index).is_none())
+    }
+
+    /// 可修改的插件行有对应的配置项，生效范围由插件指定。
+    pub(super) fn editable_plugin_scope(&self, index: usize) -> Option<When> {
+        let rows = self.plugin_key_rows().rows;
+        let row = rows.get(index)?;
+        row.target.as_ref().map(|_| row.when)
     }
 
     /// 返回 `row` 一行当前生效的全部键。
@@ -42,16 +44,6 @@ impl App {
         }
     }
 
-    /// 返回插件行的生效范围。
-    pub(super) fn row_scope(&self, row: RowId) -> When {
-        match row {
-            RowId::Action(action) => action.unbound_scope(),
-            RowId::Plugin(index) => {
-                (self.plugin_key_rows().rows.get(index)).map_or(When::Global, |row| row.when)
-            }
-        }
-    }
-
     /// 返回「插件」一组中可以修改的各行的命令名。
     pub(super) fn plugin_row_targets(&self) -> Vec<String> {
         let rows = self.plugin_key_rows().rows;
@@ -60,7 +52,7 @@ impl App {
 
     /// 返回新按下的快捷键会取代的插件行在插件快捷键行列表中的序号：这些行的键与新键抢同一个键，
     /// 保存后不再生效。
-    pub(crate) fn key_edit_plugin_conflicts(&self) -> Vec<usize> {
+    fn key_edit_plugin_conflicts(&self) -> Vec<usize> {
         let Some(edit) = self.settings.key_edit.as_ref() else {
             return Vec::new();
         };
@@ -68,15 +60,13 @@ impl App {
             return Vec::new();
         };
         let rows = self.plugin_key_rows().rows;
-        let scopes = self.row_scopes(&winc_keymap::current(), edit.row);
         (rows.iter().enumerate())
             .filter(|&(index, row)| {
                 edit.row != RowId::Plugin(index)
-                    && row.keys.iter().any(|&keys| {
-                        scopes
-                            .iter()
-                            .any(|&when| winc_keymap::conflicts((keys, row.when), (new, when)))
-                    })
+                    && row
+                        .keys
+                        .iter()
+                        .any(|&keys| edit.conflicts(keys, row.when, new))
             })
             .map(|(index, _)| index)
             .collect()
@@ -93,12 +83,13 @@ impl App {
     }
 
     /// 返回新按下的快捷键会取代的命令和插件行的名称，供冲突说明使用。
-    pub(crate) fn key_edit_conflict_names(&self) -> Vec<String> {
+    pub(crate) fn key_edit_conflict_names(&self, conflicts: &[Action]) -> Vec<String> {
         let rows = self.plugin_key_rows().rows;
         let plugins = self.key_edit_plugin_conflicts().into_iter();
         let plugins = plugins.filter_map(|index| Some(rows.get(index)?.title.to_string()));
-        (self.key_edit_conflicts().into_iter())
-            .map(|action: Action| action.title().to_owned())
+        conflicts
+            .iter()
+            .map(|action| action.title().to_owned())
             .chain(plugins)
             .collect()
     }

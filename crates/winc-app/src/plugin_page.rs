@@ -12,7 +12,7 @@ use winc_typeset::{LaidBlock, Memo};
 mod bars;
 mod center;
 mod scroll;
-pub(crate) use bars::PageBars;
+pub(crate) use bars::{PageBars, PageScroll};
 mod code;
 mod controls;
 mod flow;

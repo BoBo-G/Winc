@@ -3,7 +3,7 @@
 
 use super::*;
 use winc_preview::image::Picture;
-use winc_preview::table::Table;
+use winc_preview::table::{Area, Table};
 
 /// 可预览文件的种类，见 `Document::preview_kind`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,6 +111,8 @@ pub struct TableView {
     ///
     /// 选区是以两者为对角的区域，打开时选中 A1。
     pub selection: ((usize, usize), (usize, usize)),
+    /// 当前格内的选字（起点、终点、是否在卡片中）。按原文字节偏移记录，两端重合时仍复制整格。
+    pub text_selection: Option<(usize, usize, bool)>,
     /// 当前格卡片（完整显示单元格中未显示全的文字）的滚动位置（逻辑像素）。
     pub card_scroll: f32,
     /// 当前格的卡片是否已按 Esc 收起；切换到另一格时重新显示。
@@ -136,6 +138,7 @@ impl TableView {
             sheet: 0,
             scroll: (0.0, 0.0),
             selection: ((0, 0), (0, 0)),
+            text_selection: None,
             card_scroll: 0.0,
             card_closed: false,
             bar_scroll: 0.0,
@@ -168,6 +171,23 @@ impl TableView {
         })
     }
 
+    /// 单元格 `cell` 覆盖的区域（显示行号）。排序或筛选后不再合并单元格。
+    pub fn cell_area(&self, cell: (usize, usize)) -> Area {
+        if !self.is_filtered_or_sorted()
+            && let Some(sheet) = self.table().and_then(|t| t.sheets.get(self.sheet))
+            && let Some(merged) = sheet.merge_at(cell.0, cell.1)
+        {
+            return merged;
+        }
+        Area::spanning(cell, cell)
+    }
+
+    /// 当前格内非空文字选区对应的原文字节范围。
+    pub fn selected_bytes(&self) -> Option<std::ops::Range<usize>> {
+        let (a, b, _) = self.text_selection?;
+        (a != b).then_some(a.min(b)..a.max(b))
+    }
+
     /// 当前工作表是否处于筛选或排序状态。
     pub fn is_filtered_or_sorted(&self) -> bool {
         self.visible_rows.is_some()
@@ -193,6 +213,10 @@ impl TableView {
 
     /// 采用可见行映射 `rows`，并修正越界的选区。
     fn show_rows(&mut self, rows: Option<Arc<[usize]>>) {
+        // 重新读取、切表或筛选排序后，同一显示位置的文字可能已经变化。
+        self.text_selection = None;
+        self.card_scroll = 0.0;
+        self.card_closed = false;
         self.visible_rows = rows;
         let max_row = self
             .table()

@@ -315,20 +315,15 @@ impl App {
     /// 折叠时选中的行改为它最上一级的那一行：其余的都折进去了，看不见。
     pub(in crate::app) fn toggle_all_results(&mut self) {
         let g = &mut self.panels.global;
-        let top = g.selected_row().map(|mut i| {
-            while let Some(parent) = g.parent_row(i) {
-                i = parent;
-            }
-            i
-        });
-        let top = top
-            .and_then(|i| g.row_path(g.rows()[i]))
-            .map(Path::to_path_buf);
         if g.all_collapsed() {
             g.collapsed.clear();
         } else {
+            g.selected = g
+                .selected_row()
+                .and_then(|i| g.rows[..=i].iter().rfind(|&&row| g.row_depth(row) == 0))
+                .and_then(|&row| g.row_path(row))
+                .map(|path| (path.to_path_buf(), None));
             g.collapsed = g.foldable_paths().cloned().collect();
-            g.selected = top.map(|path| (path, None));
         }
         g.rebuild_rows();
         g.scroll = 0.0;

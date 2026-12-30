@@ -122,6 +122,7 @@ impl App {
             caches: crate::app::editor::EditorCaches {
                 sticky_cache: std::collections::HashMap::new(),
                 wraps: Arc::default(),
+                wrap_match: None,
                 compares: Default::default(),
                 minimap: Default::default(),
                 max_scroll_x: None,
@@ -177,6 +178,7 @@ impl App {
                 outline: OutlineState::default(),
                 open_editors: Default::default(),
                 sections: Default::default(),
+                saved_panel: None,
                 sizes_due: false,
             },
             scroll: crate::app::scroll::ScrollState {
@@ -285,6 +287,8 @@ impl App {
                 frame_log: crate::frame_log::FrameLog::from_env(),
                 presented: 0,
                 dirty: true,
+                page_moving: false,
+                page_spinning: false,
                 incremental: Default::default(),
                 after_paint: None,
             },

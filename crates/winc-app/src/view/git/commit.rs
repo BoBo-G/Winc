@@ -104,6 +104,8 @@ pub(in crate::view) fn draw_commit(app: &mut App, frame: &mut Frame<'_>) -> Opti
     if !moving && app.git.status.is_some() {
         app.git.commit.scroll = app.git.commit.scroll.min(app.commit_max_scroll());
     }
+    // 摘要可在绘制期间被后台替换，记下绘制前的版本。
+    let summaries = app.git.summaries_version();
     let mut hits = Vec::new();
     draw_header(app, frame, &parts, &mut hits);
     let animate = app.animate_commit_names();
@@ -176,6 +178,7 @@ pub(in crate::view) fn draw_commit(app: &mut App, frame: &mut Frame<'_>) -> Opti
     let caret = draw_compose(app, frame, &parts, wrap, &mut hits);
     app.hits.commit = hits;
     app.git.commit.hits_generation = app.git.generation;
+    app.git.commit.hits_summaries = summaries;
     app.git.commit.history.hits_drawn();
     caret
 }
@@ -1122,6 +1125,12 @@ fn commit_button_text(app: &App) -> String {
     };
     match app.commit_scope().filter(|_| !busy && done.is_none()) {
         Some(CommitScope::Staged(count)) => t!("git-commit-button-files", count = count),
+        Some(CommitScope::StagedIn { repositories, .. }) => {
+            t!("git-commit-button-repositories", count = repositories)
+        }
+        Some(CommitScope::All(_)) if app.commit_shows_others() => {
+            t!("git-commit-button-all-current").to_owned()
+        }
         Some(CommitScope::All(_)) => t!("git-commit-button-all").to_owned(),
         Some(CommitScope::Nothing) | None => text,
     }

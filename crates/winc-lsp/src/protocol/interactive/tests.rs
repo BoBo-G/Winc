@@ -73,3 +73,26 @@ fn code_actions_handle_null_edit_and_require_explicit_fix_all_kind() {
         !(actions.iter()).any(|a| a.can_apply_within("source.organizeImports", true, |_| false))
     );
 }
+
+/// 跨文件的向下调用容易把调用点行号误用于被调用者文件；反方向则要用返回项的文件。
+#[test]
+fn call_sites_stay_in_the_callers_document() {
+    let span = r#"{"start":{"line":2,"character":0},"end":{"line":2,"character":4}}"#;
+    let root = format!(r#"[{{"name":"main","uri":"file:///a.rs","range":{span}}}]"#);
+    let roots = call_items(Value::parse(&root).unwrap(), None).unwrap();
+    let item = format!(r#"{{"name":"draw","uri":"file:///b.rs","range":{span},"data":42}}"#);
+    for (incoming, field, uri) in [
+        (true, "from", "file:///b.rs"),
+        (false, "to", "file:///a.rs"),
+    ] {
+        let edge = format!(
+            r#"[{{"{field}":{item},"fromRanges":[{{"start":{{"line":8,"character":4}},"end":{{"line":8,"character":8}}}},{span}]}}]"#
+        );
+        let edges = call_items(Value::parse(&edge).unwrap(), Some(incoming)).unwrap();
+        let targets: Vec<_> = edges[0].targets(Some(&roots[0]), incoming).collect();
+        assert_eq!(edges[0].original, item);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].uri, uri);
+        assert_eq!(targets[0].selection.start.line, 8);
+    }
+}

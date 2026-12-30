@@ -422,6 +422,9 @@ impl App {
                 let (x, y) = self.pointer.mouse;
                 if !self.press_page_code(doc) {
                     self.click_field(x, y);
+                    if self.link_modifier() {
+                        self.code_box_definition();
+                    }
                 }
                 return;
             }
@@ -655,7 +658,7 @@ impl App {
             && matches!(&page.state, PageState::Ready(tree) if tree.revision == layout.key.revision)
         {
             let (pad_top, pad_bottom) = page_pad(page);
-            layout.reveal(page, key, None, (area.h, pad_top, pad_bottom));
+            layout.reveal(page, key, None, (area.h, pad_top, pad_bottom), false);
         } else {
             page.view.reveal = Some(Reveal::Node(key.to_owned()));
         }

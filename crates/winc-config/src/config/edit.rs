@@ -1,4 +1,4 @@
-//! 在原配置的字节范围内修改服务器配置，保留其他条目和注释。
+//! 在原配置的字节范围内修改语言服务器和调试设置，保留其他条目和注释。
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
@@ -33,7 +33,7 @@ pub struct Backup {
     pub comments: bool,
 }
 
-/// 服务器命令的修改与磁盘上的内容冲突，是 [`Config::save_to`] 返回的错误的内层错误。
+/// 工具设置的修改与磁盘上的内容冲突，是 [`Config::save_to`] 返回的错误的内层错误。
 #[derive(Debug)]
 pub struct CommandConflict {
     message: String,
@@ -49,7 +49,7 @@ impl std::fmt::Display for CommandConflict {
 impl std::error::Error for CommandConflict {}
 
 impl CommandConflict {
-    /// 给 [`prepare_command_save`] 的错误附上文件 `text` 中的配置。
+    /// 给写入冲突附上文件 `text` 中的配置。
     pub(super) fn wrap(error: &io::Error, text: &str) -> io::Error {
         io::Error::other(Self {
             message: error.to_string(),
@@ -62,10 +62,20 @@ impl CommandConflict {
         error.get_ref()?.downcast_ref()
     }
 
-    /// 放弃 `config` 相对 `base` 对服务器命令的修改，两者都改用磁盘上的值，其他修改保留。
+    /// 放弃 `config` 相对 `base` 对工具命令和调试适配器的修改，两者都改用磁盘上的值，其他修改保留。
     ///
     /// 主机表整体写回，因此主机的命令冲突时整个主机表都改用磁盘上的值，以免覆盖文件中的主机。
     pub fn discard(&self, config: &mut Config, base: &mut Config) {
+        if config.debug_languages != base.debug_languages
+            || config.debug_adapters != base.debug_adapters
+        {
+            for current in [&mut *config, &mut *base] {
+                current
+                    .debug_languages
+                    .clone_from(&self.disk.debug_languages);
+                current.debug_adapters.clone_from(&self.disk.debug_adapters);
+            }
+        }
         if config.lsp_commands != base.lsp_commands {
             config.lsp_commands.clone_from(&self.disk.lsp_commands);
             base.lsp_commands.clone_from(&self.disk.lsp_commands);
@@ -357,6 +367,143 @@ fn host_commands(config: &Config) -> impl Iterator<Item = (&str, &Commands)> {
 
 fn conflict(field: &str) -> io::Error {
     io::Error::other(t!("config-lsp-edit-conflict", field = field))
+}
+
+/// 同一次操作可以新增适配器命令并为语言选择它。只替换改过的条目，保留别的语言和手写注释。
+/// 返回修改后的原文和已计入这两项的新基准，以便其余修改按通常方式写回。
+pub(super) fn prepare_debug_save(
+    config: &Config,
+    base: &Config,
+    text: &str,
+) -> io::Result<Option<(String, Config)>> {
+    if config.debug_languages == base.debug_languages
+        && config.debug_adapters == base.debug_adapters
+    {
+        return Ok(None);
+    }
+    let (Some(disk), _) = Config::parse_at(std::path::Path::new("config.json"), text, false) else {
+        // 无法解析原文件，沿用整份备份后写回的流程。
+        return Ok(None);
+    };
+    let root = tree::parse(text).ok_or_else(|| conflict("debug"))?;
+    let debug = root.get("debug");
+    let mut edits = Vec::new();
+    let mut tables = Vec::new();
+    for (field, before, after, current) in [
+        (
+            "languages",
+            &base.debug_languages,
+            &config.debug_languages,
+            &disk.debug_languages,
+        ),
+        (
+            "adapters",
+            &base.debug_adapters,
+            &config.debug_adapters,
+            &disk.debug_adapters,
+        ),
+    ] {
+        if before == after {
+            continue;
+        }
+        let table = debug.and_then(|debug| debug.get(field));
+        let members = match table {
+            Some(node) => node
+                .members()
+                .ok_or_else(|| conflict(&format!("debug.{field}")))?,
+            None => &[],
+        };
+        // 一次找齐改动项的全部别名。重置整张表时也只需逐个解析一次语言名。
+        let mut changes: BTreeMap<_, _> = before
+            .keys()
+            .chain(after.keys())
+            .filter(|key| before.get(*key) != after.get(*key))
+            .map(|key| (key.as_str(), Vec::new()))
+            .collect();
+        for member in members {
+            let mut key = member.key.as_str();
+            if field == "languages"
+                && let Some(language) = winc_syntax::find(key)
+            {
+                key = language.id;
+            }
+            if let Some(matches) = changes.get_mut(key) {
+                // 同一语言可有多个别名。即使一个别名能解析，也不能覆盖另一个尚未写完的值。
+                if field == "languages" {
+                    let node = member
+                        .value
+                        .as_ref()
+                        .ok_or_else(|| conflict("debug.languages"))?;
+                    if text.get(node.start..node.end) != Some("false")
+                        && !node
+                            .as_str()
+                            .map(str::trim)
+                            .is_some_and(Config::valid_debug_adapter)
+                    {
+                        return Err(conflict(&format!("debug.languages.{}", member.key)));
+                    }
+                }
+                matches.push(member);
+            }
+        }
+        let mut removed = Vec::new();
+        let mut added = Vec::new();
+        for (key, matches) in changes {
+            let old = before.get(key);
+            let new = after.get(key);
+            let existing = matches.iter().max_by_key(|m| &m.key);
+            let value = current.get(key);
+            if existing.is_some() && value.is_none() || value != old && value != new {
+                return Err(conflict(&format!("debug.{field}.{key}")));
+            }
+            if value == new {
+                continue;
+            }
+            let Some(new) = new else {
+                removed.extend(matches.into_iter().map(|m| m.key.as_str()));
+                continue;
+            };
+            let value = if new == super::NO_TOOL {
+                "false".to_owned()
+            } else {
+                quoted(new)
+            };
+            if let Some(node) = existing.and_then(|m| m.value.as_ref()) {
+                edits.push((node.start..node.end, value));
+            } else {
+                added.push(format!("{}: {value}", quoted(key)));
+            }
+        }
+        if let Some(table) = table {
+            if !removed.is_empty() {
+                remove(text, table, &removed, &mut edits).ok_or_else(|| conflict("debug"))?;
+            }
+            if !added.is_empty() {
+                let at = table.start + 1;
+                let comma = if removed.len() == members.len() {
+                    ""
+                } else {
+                    ", "
+                };
+                edits.push((at..at, format!("{}{comma}", added.join(", "))));
+            }
+        } else if !added.is_empty() {
+            tables.push(format!("{}: {{{}}}", quoted(field), added.join(", ")));
+        }
+    }
+    if !tables.is_empty() {
+        let fields = tables.join(", ");
+        match debug {
+            Some(debug) => insert(debug, fields, &mut edits),
+            None => insert(&root, format!("\"debug\": {{{fields}}}"), &mut edits),
+        }
+        .ok_or_else(|| conflict("debug"))?;
+    }
+    let text = checked(text, &mut edits).ok_or_else(|| conflict("debug"))?;
+    let mut updated = base.clone();
+    updated.debug_languages.clone_from(&config.debug_languages);
+    updated.debug_adapters.clone_from(&config.debug_adapters);
+    Ok(Some((text, updated)))
 }
 
 /// 对 `lsp.servers` 按服务器合并，保留文件中其他服务器以及原有的未知字段。

@@ -15,11 +15,16 @@ use winc_editor::{Bookmarks, Document};
 use super::*;
 use crate::app::plugins::file_pages::FilePage;
 
+mod incremental;
+
 /// 文档修改后到写入备份之间的等待时间（内容不超过 [`BACKUP_SMALL`] 时）。
 ///
 /// 从第一次出现待写备份起计时，持续输入时不会被推迟，因此约每隔该时长写一次。内容大时等得
 /// 更久，见 [`backup_delay`]。
 const BACKUP_DELAY: Duration = Duration::from_secs(1);
+
+/// 索引可能在普通备份到期前完成。首笔输入在下一次事件循环空闲时提交，随后合并短时间内的编辑。
+const PREFIX_DELAY: Duration = Duration::from_millis(250);
 
 /// 内容不超过该大小（字节）时按 [`BACKUP_DELAY`] 的间隔写一次。
 const BACKUP_SMALL: usize = 4 << 20;
@@ -56,6 +61,13 @@ pub struct BackupState {
     names: HashMap<DocumentId, String>,
     /// 有待写、待删的备份时，统一处理的时刻。
     due: Option<Instant>,
+    /// 只依赖磁盘原文的增量恢复，不能当作可直接热退出的完整备份。
+    incremental: incremental::Recovery,
+    /// 首段和增量单独调度，不因正在输入短文本而提前重写其他标签的大份备份。
+    prefix_due: Option<Instant>,
+    prefixes: HashSet<DocumentId>,
+    /// 已合入的大文件编号 → （合入后的版本、无路径首段）。仍需确认保存整个大文件。
+    merged: HashMap<DocumentId, (u64, Box<Document>)>,
     /// 后台正在写的一批备份；写完后返回写入失败的文档及原因。
     pub(crate) job: Option<mpsc::Receiver<Vec<(DocumentId, String)>>>,
     /// 是否已经提示过写入失败，避免每秒重复提示。
@@ -69,6 +81,73 @@ pub struct BackupState {
     /// 锁为 `None` 表示该目录已被另一个 winc 进程打开：本进程不读、不写、不删那里的备份，
     /// 退出时仍然询问。
     lock: Option<(PathBuf, Option<backup::Lock>)>,
+}
+
+impl BackupState {
+    /// 只安排时间，不在输入路径中等待锁或写文件。重复操作不向后推迟到期时刻。
+    pub(in crate::app) fn prefix_changed(&mut self, id: DocumentId, immediate: bool) {
+        if self.root.is_none() {
+            return;
+        }
+        self.schedule_prefix(id, Instant::now(), immediate);
+    }
+
+    fn schedule_prefix(&mut self, id: DocumentId, now: Instant, immediate: bool) {
+        self.prefixes.insert(id);
+        let due = if immediate { now } else { now + PREFIX_DELAY };
+        self.prefix_due = Some(self.prefix_due.map_or(due, |old| old.min(due)));
+    }
+
+    /// 合入成功后由全文的增量接管同一个文件。不能备份增量时才保留无路径的首段。
+    pub(in crate::app) fn merged_prefix(&mut self, file: &Document, mut draft: Document) {
+        if self.root.is_none() || !draft.is_dirty() || !file.is_dirty() {
+            return;
+        }
+        if Backups::wanted(file) {
+            self.names.remove(&draft.id);
+            self.prefixes.remove(&draft.id);
+            if let Some(mut old) = self.written.remove(&draft.id) {
+                old.revision = None;
+                old.incremental = true;
+                self.written.insert(file.id, old);
+            }
+            self.prefix_changed(file.id, true);
+            return;
+        }
+        self.prefix_changed(draft.id, true);
+        // 撤销已归入大文件的一次事务，备份无需再持有输入过程中的历史。
+        draft.history = Default::default();
+        draft.history.mark_unsaved();
+        self.merged
+            .insert(file.id, (file.history.version(), Box::new(draft)));
+    }
+
+    /// 保存、撤销或继续编辑后，片段已经不再代表该版本，不能在将来恢复过期内容。
+    fn expire_prefixes(&mut self, editor: &Editor, now: Instant) {
+        // 切换语法也改变 revision，只按正文的历史版本判断。
+        self.merged.retain(|&id, (version, draft)| {
+            let current = editor.document(id).is_some_and(|doc| {
+                doc.is_large() && doc.is_dirty() && doc.history.version() == *version
+            });
+            if !current {
+                self.prefixes.insert(draft.id);
+                self.prefix_due = Some(now);
+            }
+            current
+        });
+    }
+
+    fn clear_prefix_schedule(&mut self) {
+        self.prefix_due = None;
+        self.prefixes.clear();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackupMode {
+    Regular,
+    Prefixes,
+    Quit,
 }
 
 /// [`App::backup_plan`] 的结果：要写的备份（文档、版本号、快照）、要删除的备份文件（所属的
@@ -87,8 +166,10 @@ struct Written {
     ///
     /// 备份文件名由该路径算出，路径变了（另存为、改名）时就要换到新的备份文件。
     source: Option<PathBuf>,
-    /// 写入时的文档版本号（`revision`）。
-    revision: u64,
+    /// 写入时的文档版本号（`revision`）。未命名备份写入失败时保留文件位置以便清理，版本置空。
+    revision: Option<u64>,
+    /// 增量依赖原文件，不能单独恢复为未命名文本。
+    incremental: bool,
     /// 写入的头（光标位置、标签序号等，见 [`Snapshot::header`]）；启动时恢复的备份为 `None`。
     header: Option<String>,
 }
@@ -98,7 +179,9 @@ impl Written {
     ///
     /// 只比较已有的值，不计算备份文件名的哈希，也不分配内存，每次事件之后都可以调用。
     fn current(&self, doc: &Document, dir: &Path) -> bool {
-        self.revision == doc.revision && self.source == doc.path && self.file.parent() == Some(dir)
+        self.revision == Some(doc.revision)
+            && self.source == doc.path
+            && self.file.parent() == Some(dir)
     }
 }
 
@@ -107,6 +190,10 @@ impl Written {
 pub(crate) struct Restored {
     /// 已恢复的文档及其备份文件。备份改为恢复到未命名标签时，还有它原来对应的文件。
     backups: Vec<(DocumentId, PathBuf, Option<PathBuf>)>,
+    /// 挂在待加载文档上的备份；真正核对原文并重放后才交给正常的备份清理流程。
+    pending: HashMap<DocumentId, PathBuf>,
+    /// 已打开的文档不能被覆盖，保留增量并告知用户。
+    skipped: Vec<PathBuf>,
     /// 磁盘上的文件在此期间被其他程序修改过的文档名。
     conflicts: Vec<String>,
     /// 占用的备份目录及其锁（见 `BackupState::lock`）。
@@ -262,6 +349,10 @@ pub(crate) fn prepare_restore(
     let size = |path: &Path| winc_backend::fs::metadata(path).map(|m| m.len);
     let saved = (saved.into_iter())
         .map(|backup| {
+            // 增量依赖原文件；激活标签时在同一次后台读取中核对来源并重放。
+            if backup.is_incremental() {
+                return (backup, None);
+            }
             // 对应的文件已不存在时只读正文。
             let file = backup
                 .path
@@ -321,6 +412,16 @@ pub(crate) fn restore_prepared(
     let mut put_back =
         |editor: &mut Editor, saved: (backup::Backup, Option<backup::BackupRead>)| {
             let (mut backup, read) = saved;
+            if backup.is_incremental() {
+                let Some(index) = editor.restore_pending_backup(&backup) else {
+                    restored.skipped.push(backup.file);
+                    return None;
+                };
+                restored
+                    .pending
+                    .insert(editor.documents[index].id, backup.file);
+                return Some(index);
+            }
             let moved = backup.path.take_if(|path| {
                 !dirty.is_empty()
                     && (dirty.contains(path) || dirty.contains(&editor.document_path(path)))
@@ -468,9 +569,7 @@ pub(crate) fn restore_prepared(
     restored
 }
 
-/// 启动时恢复上次的现场，并立即读取当前标签，使第一帧即显示其内容。
-///
-/// 当前标签是大文件时不读，留给窗口在后台读取（见 [`App::load_at_launch`]）。
+/// 启动时恢复上次的现场、备份和编码选择，之后才开始读取当前标签。
 pub(crate) fn restore_launch(
     editor: &mut Editor,
     session: Option<&Session>,
@@ -493,12 +592,7 @@ pub(crate) fn restore_launch(
         }
     }
     let prepared = prepare_restore(editor.root(), session, root);
-    let restored = restore_prepared(editor, session, prepared, plugins);
-    let path = editor.active().and_then(|d| d.path.as_deref());
-    if !path.is_some_and(winc_editor::opens_as_large) {
-        editor.load_active();
-    }
-    restored
+    restore_prepared(editor, session, prepared, plugins)
 }
 
 #[cfg(test)]
@@ -594,6 +688,10 @@ impl App {
         if let Some(lock) = restored.lock {
             self.adopt_lock(lock);
         }
+        self.backup.incremental.pending.extend(restored.pending);
+        for file in restored.skipped {
+            self.warn_incremental_recovery(&file);
+        }
         self.watch_document_dirs();
         let pages = (restored.pages.into_iter()).map(|(id, page)| (id, Some(page)));
         self.wait_for_pages(pages);
@@ -631,25 +729,6 @@ impl App {
         }
     }
 
-    /// 返回第 `index` 个文档的备份文件路径；未命名文档在第一次调用时分配备份文件名。
-    ///
-    /// # Panics
-    ///
-    /// `index` 超出 `documents` 的范围时 panic。
-    fn backup_file(&mut self, backups: &Backups, index: usize) -> PathBuf {
-        let doc = &self.editor.documents[index];
-        let name = if doc.path.is_none() {
-            self.backup
-                .names
-                .entry(doc.id)
-                .or_insert_with(backup::untitled_name)
-                .as_str()
-        } else {
-            ""
-        };
-        backups.file_for(doc, name)
-    }
-
     /// 记下文档 `id` 已按版本号 `revision` 备份到 `file`，同时记下文档此刻的路径（见
     /// [`Written`]）。
     fn mark_written(
@@ -659,11 +738,12 @@ impl App {
         revision: u64,
         header: Option<String>,
     ) {
-        let source = self.editor.document(id).and_then(|d| d.path.clone());
+        let doc = self.editor.document(id);
         let written = Written {
             file,
-            source,
-            revision,
+            source: doc.and_then(|d| d.path.clone()),
+            revision: Some(revision),
+            incremental: doc.is_some_and(Document::is_large),
             header,
         };
         self.backup.written.insert(id, written);
@@ -671,9 +751,9 @@ impl App {
 
     /// 返回要写的备份、要删除的备份文件，以及无需重写、原样保留的备份所属的文档。
     ///
-    /// `force` 为 `true` 时（退出、关闭窗口），内容没有修改的文档在光标位置、标签顺序等头部信息
+    /// `mode` 为 [`BackupMode::Quit`] 时（退出、关闭窗口），内容没有修改的文档在光标位置、标签顺序等头部信息
     /// 变化时也重写；头部也相同时原样保留，不重写正文（正文可能很大，写入耗时与大小成正比）。
-    fn backup_plan(&mut self, force: bool) -> BackupPlan {
+    fn backup_plan(&mut self, mode: BackupMode) -> BackupPlan {
         let mut writes = Vec::new();
         let mut removes = Vec::new();
         let mut unchanged = Vec::new();
@@ -681,10 +761,32 @@ impl App {
             return (writes, removes, unchanged);
         };
 
-        for index in 0..self.editor.documents.len() {
-            let doc = &self.editor.documents[index];
+        let documents = self
+            .editor
+            .documents
+            .iter()
+            .chain(self.disk.loads.prefix_documents())
+            .chain(self.backup.merged.values().map(|(_, doc)| doc.as_ref()));
+        let mut open = HashSet::with_capacity(self.editor.documents.len());
+        let selected =
+            |id: &DocumentId| mode != BackupMode::Prefixes || self.backup.prefixes.contains(id);
+        for (index, doc) in documents.enumerate() {
             let id = doc.id;
-            if !Backups::wanted(doc) {
+            open.insert(id);
+            if !selected(&id) {
+                continue;
+            }
+            // 只放弃已确认的版本。其他窗口退出前又产生的修改仍须备份。
+            let discarded = self.closing.quit_requested
+                && self
+                    .closing
+                    .approved
+                    .contains(&(id, self.close_revision(doc)));
+            if discarded || !Backups::wanted(doc) {
+                // 超限或冲突时保留最后一份有效增量，明确放弃时才清除。
+                if !discarded && doc.is_large() && doc.is_dirty() {
+                    continue;
+                }
                 if let Some(old) = self.backup.written.remove(&id) {
                     removes.push((id, old.file));
                 }
@@ -692,21 +794,40 @@ impl App {
             }
             let current =
                 (self.backup.written.get(&id)).is_some_and(|w| w.current(doc, backups.dir()));
-            if !force && current {
+            if mode != BackupMode::Quit && current {
                 continue;
             }
-            let file = self.backup_file(&backups, index);
-            let doc = &self.editor.documents[index];
+            let name = if doc.path.is_none() {
+                self.backup
+                    .names
+                    .entry(id)
+                    .or_insert_with(backup::untitled_name)
+                    .as_str()
+            } else {
+                ""
+            };
+            let Some(mut snapshot) = backups.snapshot(doc, name, index) else {
+                continue;
+            };
+            if doc.is_large() {
+                // 每份增量独占一个文件。即使同一路径已有冲突快照或刚取得锁，也不能覆盖它。
+                // 合入首段时原子替换原来的无路径备份，中止时只可能看到旧首段或新增量。
+                snapshot.file = self
+                    .backup
+                    .written
+                    .get(&id)
+                    .filter(|w| w.file.parent() == Some(backups.dir()) && w.incremental)
+                    .map_or_else(
+                        || backups.dir().join(backup::untitled_name()),
+                        |w| w.file.clone(),
+                    );
+            }
             // 路径变化（另存为、改名、切换目录）时，删除旧路径下的备份。
             if let Some(old) = self.backup.written.get(&id)
-                && old.file != file
+                && old.file != snapshot.file
             {
                 removes.push((id, old.file.clone()));
             }
-            let name = self.backup.names.get(&id).map_or("", String::as_str);
-            let Some(snapshot) = backups.snapshot(doc, name, index) else {
-                continue;
-            };
             let header = self
                 .backup
                 .written
@@ -720,12 +841,11 @@ impl App {
         }
 
         // 已关闭的标签：删除其备份，并清除名称记录。
-        let open: HashSet<DocumentId> = self.editor.documents.iter().map(|d| d.id).collect();
         let closed: Vec<DocumentId> = self
             .backup
             .written
             .keys()
-            .filter(|id| !open.contains(id))
+            .filter(|id| selected(id) && !open.contains(id))
             .copied()
             .collect();
         for id in closed {
@@ -748,13 +868,26 @@ impl App {
         };
         let backups = Backups::new(root, self.editor.root());
         let mut tracked = 0;
-        let changed = self.editor.documents.iter().any(|doc| {
+        let mut documents = self
+            .editor
+            .documents
+            .iter()
+            .chain(self.disk.loads.prefix_documents())
+            .chain(self.backup.merged.values().map(|(_, doc)| doc.as_ref()));
+        let changed = documents.any(|doc| {
             let wanted = Backups::wanted(doc);
+            if !wanted && self.backup.incremental.needs_warning(doc) {
+                return true;
+            }
             match self.backup.written.get(&doc.id) {
                 None => wanted,
                 Some(written) => {
                     tracked += 1;
-                    !wanted || !written.current(doc, backups.dir())
+                    if wanted {
+                        !written.current(doc, backups.dir())
+                    } else {
+                        !doc.is_large() || !doc.is_dirty()
+                    }
                 }
             }
         });
@@ -772,7 +905,7 @@ impl App {
                 self.backup
                     .written
                     .get(&doc.id)
-                    .is_none_or(|written| written.revision != doc.revision)
+                    .is_none_or(|written| written.revision != Some(doc.revision))
             })
             .filter_map(|doc| doc.text().rope().map(|rope| rope.len_bytes()))
             .max()
@@ -796,26 +929,35 @@ impl App {
         if self.closing.quit_requested {
             return None;
         }
+        self.backup.expire_prefixes(&self.editor, now);
         if !self.backup_pending() {
             self.backup.due = None;
+            self.backup.clear_prefix_schedule();
             return None;
         }
         // 后台仍在写上一批：写完时 `UserEvent::BackedUp` 唤醒界面，收下结果以后再来这里。
         if self.backup.job.is_some() {
             return None;
         }
-        let Some(due) = self.backup.due else {
-            return Some(self.schedule_backup(now));
-        };
-        if now < due {
+        self.schedule_incremental(now);
+        let due = self.backup.due.unwrap_or_else(|| self.schedule_backup(now));
+        let mode = if now >= due {
+            self.backup.due = None;
+            BackupMode::Regular
+        } else if let Some(prefix_due) = self.backup.prefix_due {
+            if now < prefix_due {
+                return Some(prefix_due.min(due));
+            }
+            BackupMode::Prefixes
+        } else {
             return Some(due);
-        }
-        self.backup.due = None;
+        };
 
-        let (writes, removes, _) = self.backup_plan(false);
+        let (writes, removes, _) = self.backup_plan(mode);
+        self.backup.clear_prefix_schedule();
         // 备份锁被其他实例占用时按原间隔重试，无需派发空任务再唤醒界面。
         if writes.is_empty() && removes.is_empty() {
-            return Some(self.schedule_backup(now));
+            return Some(self.backup.due.unwrap_or_else(|| self.schedule_backup(now)));
         }
         for (id, revision, snapshot) in &writes {
             let header = Some(snapshot.header().to_owned());
@@ -849,14 +991,21 @@ impl App {
         self.backup_failed(failed.unwrap_or_default());
     }
 
-    /// 处理写入失败的备份 `failed`：清除这些文档的已写记录以便下次重写，并只在第一次失败时
+    /// 处理写入失败的备份 `failed`：使这些文档的已写记录失效以便下次重写，并只在第一次失败时
     /// 提示用户。
     fn backup_failed(&mut self, failed: Vec<(DocumentId, String)>) {
         let Some((_, reason)) = failed.first().cloned() else {
             return;
         };
         for (id, _) in &failed {
-            self.backup.written.remove(id);
+            // 未命名文档和增量独占备份文件。原子替换失败后旧文件仍在，不能在撤销或放弃后遗留。
+            if let Some(written) = self.backup.written.get_mut(id)
+                && (written.source.is_none() || written.incremental)
+            {
+                written.revision = None;
+            } else {
+                self.backup.written.remove(id);
+            }
         }
         if !self.backup.warned {
             self.backup.warned = true;
@@ -873,8 +1022,13 @@ impl App {
     /// 只看内存里的状态，不碰磁盘；每处理完一批事件都调用。
     pub(crate) fn kept_on_quit(&self, doc: &winc_editor::Document) -> bool {
         self.config.hot_exit != Some(false)
+            && !doc.is_large()
             && Backups::wanted(doc)
-            && self.backup.written.contains_key(&doc.id)
+            && self
+                .backup
+                .written
+                .get(&doc.id)
+                .is_some_and(|w| w.revision.is_some())
     }
 
     /// 退出前备份全部未保存的内容：等待后台正在写的一批完成，再同步写入内容或头部有变化的文档
@@ -888,7 +1042,8 @@ impl App {
             self.backup.kept = Some(HashSet::new());
             return HashSet::new();
         }
-        let (writes, removes, unchanged) = self.backup_plan(true);
+        self.backup.expire_prefixes(&self.editor, Instant::now());
+        let (writes, removes, unchanged) = self.backup_plan(BackupMode::Quit);
         let mut done: HashSet<DocumentId> = unchanged.into_iter().collect();
         let mut failed = Vec::new();
         for (id, revision, snapshot) in writes {
@@ -909,6 +1064,11 @@ impl App {
             .collect();
         remove_stale(removes, &wrote, &failed);
         self.backup_failed(failed);
+        // 首段和增量仅用于意外中止后的恢复。正常退出时整份文件仍须保存或明确放弃。
+        done.retain(|id| !self.backup.written.get(id).is_some_and(|w| w.incremental));
+        for (_, draft) in self.backup.merged.values() {
+            done.remove(&draft.id);
+        }
         self.backup.kept = Some(done.clone());
         done
     }
@@ -923,6 +1083,11 @@ impl App {
     ///
     /// `kept` 中的备份留到下次启动时恢复。
     pub(super) fn quit_backups(&mut self) {
+        // 无目录窗口可能未经热退出备份而直接关闭，先等在途的原子改名完成再删。
+        self.collect_backups(true);
+        // 已确认保存或放弃，不能在 prepare_exit 时再把内存里的旧片段写回去。
+        self.backup.merged.clear();
+        self.backup.clear_prefix_schedule();
         let kept = self.backup.kept.take().unwrap_or_default();
         let gone: Vec<DocumentId> = self
             .backup
@@ -958,7 +1123,10 @@ impl App {
     pub(super) fn leave_backups_on_disk(&mut self) {
         self.collect_backups(true);
         self.backup.written.clear();
+        self.backup.incremental = Default::default();
         self.backup.names.clear();
+        self.backup.merged.clear();
+        self.backup.clear_prefix_schedule();
         self.backup.kept = None;
         self.backup.due = None;
         self.release_folder_lock();
@@ -991,7 +1159,11 @@ impl App {
         if doc.terminal {
             return None;
         }
-        let backed_up = self.backup.written.contains_key(&doc.id);
+        let backed_up = self
+            .backup
+            .written
+            .get(&doc.id)
+            .is_some_and(|w| w.revision.is_some());
         if !backed_up && !self.editor.has_tab(doc.id) {
             return None;
         }

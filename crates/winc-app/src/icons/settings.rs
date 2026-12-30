@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// 恢复一组设置，环形箭头与单项恢复的折返箭头区分。
+pub fn reset_all(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
+    draw(frame, Icon::RotateCcw, center, 12.0, STROKE, color, clip);
+}
+
 /// 绘制锁图标，9×12：线条风格，锁梁加圆角的锁身，锁身中间一道短竖线是锁孔。
 pub fn lock(frame: &mut Frame<'_>, center: (f32, f32), color: Color, clip: Rect) {
     draw(

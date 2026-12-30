@@ -296,6 +296,11 @@ impl App {
                 return Hover::MarkdownToc(crate::app::preview::markdown::TocTarget::Divider);
             }
             Drag::DiffSplit { .. } => return Hover::None,
+            Drag::CallDivider { .. } => {
+                return Hover::SearchDock(
+                    crate::app::workspace::search_dialog::DialogPart::CallDivider,
+                );
+            }
             _ if self.tree_dragging().is_some()
                 || self.commit_dragging().is_some()
                 || self.tab_dragging() =>
@@ -316,6 +321,7 @@ impl App {
             Target::Conflict(action) => Hover::ConflictButton(action),
             Target::SearchDialog(part) => Hover::SearchDialog(part),
             Target::SearchDock(part) => Hover::SearchDock(part),
+            Target::Picker if self.places_edge(x, y).is_some() => Hover::None,
             Target::Picker
                 if let Some(&(_, part)) =
                     (self.hits.picker_parts.iter()).find(|(rect, _)| rect.contains(x, y)) =>
@@ -501,8 +507,7 @@ impl App {
 
     /// `(x, y)` 是否在浮于编辑区和侧栏之上的快速打开面板或在文件中查找的对话框上。
     pub(in crate::app) fn on_floating_panel(&self, x: f32, y: f32) -> bool {
-        (self.overlays.picker.open && self.layout.picker.contains(x, y))
-            || self.search_dialog_part_at(x, y).is_some()
+        self.over_picker(x, y) || self.search_dialog_part_at(x, y).is_some()
     }
 
     /// `(x, y)` 是否在盖住窗格和终端的面板上：快速打开面板、查找对话框或最大化的 Git 面板。
@@ -637,7 +642,7 @@ impl App {
                 .map_or(Target::Blocked, |&(_, action)| Target::Conflict(action));
         }
         // 快速打开面板位于编辑区和侧栏之上；结果列表的滚动条位于行的右端，先于行判断。
-        if self.overlays.picker.open && l.picker.contains(x, y) {
+        if self.over_picker(x, y) {
             return (self.list_scrollbar_at(Scrollbar::Picker, x, y)).unwrap_or(Target::Picker);
         }
         // 在文件中查找的对话框浮在编辑区和侧栏之上。

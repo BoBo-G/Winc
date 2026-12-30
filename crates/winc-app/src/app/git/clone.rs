@@ -13,6 +13,7 @@ use winc_i18n::t;
 
 use super::branch::Then;
 use super::form::{FormKind, FormPlan};
+use crate::app::workspace::picker::home_dir;
 use crate::app::{App, TextField, UserEvent};
 use winc_layout::DialogPart;
 
@@ -51,12 +52,6 @@ fn check_target(dir: &Path) -> CloneTarget {
     } else {
         CloneTarget::Free
     }
-}
-
-/// 返回当前用户的主目录；相应的环境变量未设置时返回 `None`。
-pub(in crate::app) fn home_dir() -> Option<PathBuf> {
-    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    std::env::var_os(name).map(PathBuf::from)
 }
 
 fn disconnected_wsl(path: &Path) -> Option<winc_backend::Location> {

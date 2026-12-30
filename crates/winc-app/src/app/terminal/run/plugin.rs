@@ -329,13 +329,9 @@ impl App {
             .transpose()
             .map_err(|message| Halt::Failed(message.to_owned()))?;
         let entry = RunEntry {
-            folder,
-            config,
-            detected: false,
-            install: None,
             plugin: Some(Box::new(command.clone())),
-            debug: false,
-            code: false,
+            latex_root: command.latex_root(at.file),
+            ..RunEntry::new(folder, config)
         };
         Ok((entry, background))
     }
@@ -403,7 +399,14 @@ impl App {
         let live = LiveOutput::new(command.mask.clone());
         let running = &mut self.plugin_runtime.command_runs.running;
         let title = &entry.config.name;
-        let (run, cancel) = running.start((plugin, id), title, terminal, live.clone());
+        self.preview.latex.plugin_run(&entry);
+        let (run, cancel) = running.start(
+            (plugin, id),
+            title,
+            terminal,
+            live.clone(),
+            entry.latex_root.clone(),
+        );
         command.started = StartedRun {
             run,
             plugin: plugin.to_owned(),
@@ -434,6 +437,13 @@ impl App {
             let _ = proxy.send_event(UserEvent::PluginCommandFinished(Box::new(done)));
         });
         true
+    }
+}
+
+impl crate::app::terminal::TerminalPanel {
+    /// 等着在终端中启动的运行配置。
+    pub(in crate::app) fn queued_runs(&self) -> impl Iterator<Item = &RunEntry> {
+        self.run_queue.iter().map(|start| &start.entry)
     }
 }
 

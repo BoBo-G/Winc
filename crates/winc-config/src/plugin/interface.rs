@@ -38,11 +38,13 @@ pub enum MenuLocation {
     Stash,
     /// 提交视图中的仓库。
     Repository,
+    /// 右键点按终端栏「+」按钮弹出的菜单。
+    Terminal,
 }
 
 impl MenuLocation {
     /// 插件菜单位置的数量。
-    pub const COUNT: usize = Self::Repository as usize + 1;
+    pub const COUNT: usize = Self::Terminal as usize + 1;
 
     /// 清单中 `where` 的写法。
     pub fn name(self) -> &'static str {
@@ -66,6 +68,7 @@ impl MenuLocation {
             "tag" => Self::Tag,
             "stash" => Self::Stash,
             "repository" => Self::Repository,
+            "terminal" => Self::Terminal,
             _ => return None,
         })
     }

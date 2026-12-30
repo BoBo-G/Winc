@@ -14,6 +14,7 @@ pub(super) fn encode(out: &mut String, id: RequestId, uri: &str, request: &Inter
         Q::Folding => "textDocument/foldingRange",
         Q::PrepareRename(_) => "textDocument/prepareRename",
         Q::Highlights(_) => "textDocument/documentHighlight",
+        Q::SelectionRanges(_) => "textDocument/selectionRange",
         Q::LinkedEditing(_) => "textDocument/linkedEditingRange",
         Q::Rename { .. } => "textDocument/rename",
         Q::Actions { .. } => "textDocument/codeAction",
@@ -24,12 +25,18 @@ pub(super) fn encode(out: &mut String, id: RequestId, uri: &str, request: &Inter
         Q::InlayHints(_) => "textDocument/inlayHint",
         Q::Diagnostics(_) => "textDocument/diagnostic",
         Q::PrepareTypeHierarchy(_) => "textDocument/prepareTypeHierarchy",
+        Q::PrepareCallHierarchy(_) => "textDocument/prepareCallHierarchy",
+        Q::Calls { incoming, item } => {
+            let method = if *incoming {
+                "callHierarchy/incomingCalls"
+            } else {
+                "callHierarchy/outgoingCalls"
+            };
+            hierarchy(out, id, method, &item.original);
+            return;
+        }
         Q::TypeHierarchySupertypes(item) => {
-            let _ = write!(
-                out,
-                r#"{{"jsonrpc":"2.0","id":{id},"method":"typeHierarchy/supertypes","params":{{"item":{}}}}}"#,
-                item.original
-            );
+            hierarchy(out, id, "typeHierarchy/supertypes", &item.original);
             return;
         }
         Q::WorkspaceSymbols(query) => {
@@ -121,7 +128,15 @@ pub(super) fn encode(out: &mut String, id: RequestId, uri: &str, request: &Inter
         Q::PrepareRename(pos)
         | Q::Highlights(pos)
         | Q::LinkedEditing(pos)
+        | Q::PrepareCallHierarchy(pos)
         | Q::PrepareTypeHierarchy(pos) => named_position(out, *pos),
+        Q::SelectionRanges(positions) => {
+            for (i, pos) in positions.iter().enumerate() {
+                out.push_str(if i == 0 { r#","positions":["# } else { "," });
+                position(out, *pos);
+            }
+            out.push(']');
+        }
         Q::Rename {
             position: pos,
             name,
@@ -268,6 +283,13 @@ pub(super) fn edit_reply(out: &mut String, id: ServerRequestId, result: Result<(
         json::string(out, &reason);
     }
     out.push_str("}}");
+}
+
+fn hierarchy(out: &mut String, id: RequestId, method: &str, item: &str) {
+    let _ = write!(
+        out,
+        r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{{"item":{item}}}}}"#
+    );
 }
 
 #[cfg(test)]

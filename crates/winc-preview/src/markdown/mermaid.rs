@@ -2,11 +2,12 @@
 //!
 //! 支持的图：流程图（`graph`、`flowchart`，含 `subgraph`）、状态图（`stateDiagram`）、时序图
 //! （`sequenceDiagram`）、饼图（`pie`）、类图（`classDiagram`）、实体关系图（`erDiagram`）、
-//! 思维导图（`mindmap`）、Git 提交图（`gitGraph`）和甘特图（`gantt`）。样式设置与点击事件被
-//! 忽略，其余种类的图返回 [`Diagram::Unsupported`]。
+//! 思维导图（`mindmap`）、Git 提交图（`gitGraph`）、甘特图（`gantt`）和架构图（`architecture-beta`）。
+//! 忽略样式设置与点击事件，其余种类的图返回 [`Diagram::Unsupported`]。
 
 use std::collections::HashMap;
 
+pub mod architecture;
 mod class;
 mod er;
 mod gantt;
@@ -38,7 +39,9 @@ pub enum Diagram {
     Git(Git),
     /// 甘特图。
     Gantt(Gantt),
-    /// 识别出种类但尚未支持绘制的图，内容为种类名（如 `classDiagram`）。
+    /// 架构图。
+    Architecture(architecture::Architecture),
+    /// 识别出种类但尚未支持绘制的图，内容为种类名（如 `radar-beta`）。
     Unsupported(String),
 }
 
@@ -131,13 +134,22 @@ pub enum Head {
     Cross,
 }
 
+/// 流程图中连线指向的实体。子图的连线止于外框，不产生同名节点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Endpoint {
+    /// 节点在 [`Flow::nodes`] 中的序号。
+    Node(usize),
+    /// 子图在 [`Flow::groups`] 中的序号。
+    Group(usize),
+}
+
 /// 流程图的一条连线。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Edge {
-    /// 起点在 [`Flow::nodes`] 中的序号。
-    pub from: usize,
-    /// 终点在 [`Flow::nodes`] 中的序号。
-    pub to: usize,
+    /// 连线起点。
+    pub from: Endpoint,
+    /// 连线终点。
+    pub to: Endpoint,
     /// 连线上的文字，可以为空。
     pub label: String,
     /// 线型样式。
@@ -172,6 +184,22 @@ pub struct Flow {
     pub edges: Vec<Edge>,
     /// `subgraph` 的外框。
     pub groups: Vec<Group>,
+}
+
+impl Flow {
+    /// 端点 `end` 是否位于子图 `g` 内部。成员完全相同时，先声明的子图在外层。
+    pub fn group_contains(&self, g: usize, end: Endpoint) -> bool {
+        let outer = &self.groups[g].members;
+        let has = |n| outer.binary_search(&n).is_ok();
+        match end {
+            Endpoint::Node(n) => has(n),
+            Endpoint::Group(i) => {
+                let inner = &self.groups[i].members;
+                (outer.len() > inner.len() || (outer.len() == inner.len() && g < i))
+                    && inner.iter().copied().all(has)
+            }
+        }
+    }
 }
 
 /// 时序图的参与者。
@@ -288,7 +316,7 @@ pub fn to_markdown(source: &str) -> String {
 
 /// 解析一段 mermaid 源码，源码中第一个非空、非注释的行决定图的种类。
 ///
-/// 无法识别的图返回 `None`，包括连线数超过上限或连线连到子图而拒绝绘制的流程图。
+/// 无法识别的图或超过规模上限的图返回 `None`。
 pub fn parse(source: &str) -> Option<Diagram> {
     // 保留行首空白：思维导图按缩进确定层级，其余种类的图使用去掉首尾空白的行。
     let raw: Vec<&str> = source
@@ -346,9 +374,12 @@ pub fn parse(source: &str) -> Option<Diagram> {
             gantt.title = gantt.title.or(title);
             Diagram::Gantt(gantt)
         }
+        "architecture-beta" | "architecture" => {
+            Diagram::Architecture(architecture::parse(args, &rest)?)
+        }
         "journey" | "timeline" | "quadrantChart" | "requirementDiagram" | "C4Context"
         | "sankey-beta" | "xychart-beta" | "block-beta" | "packet-beta" | "kanban"
-        | "architecture-beta" | "radar-beta" => Diagram::Unsupported(kind.to_owned()),
+        | "radar-beta" => Diagram::Unsupported(kind.to_owned()),
         _ => return None,
     })
 }
@@ -369,13 +400,124 @@ fn unquote(s: &str) -> &str {
         .unwrap_or(s)
 }
 
-/// 返回节点或连线上的显示文字：去掉引号和 Markdown 字符串的反引号，把 `<br>` 与实体转成文字。
+/// 从 `start` 开始找未转义的引号或 `$$`。`\$$$` 中的后两个美元符号仍可结束公式。
+fn marker(text: &str, start: usize, mark: &str) -> Option<usize> {
+    text[start..]
+        .match_indices(&mark[..1])
+        .map(|(i, _)| start + i)
+        .find(|&i| text[i..].starts_with(mark) && !super::syntax::escaped(&text[..i]))
+}
+
+/// 双引号或 `$$` 在 `at` 处成对出现时，返回结束标记之后的字节偏移。
+fn span_end(text: &str, at: usize) -> Option<usize> {
+    let mark = match text.as_bytes()[at] {
+        b'"' => "\"",
+        b'$' if text[at..].starts_with("$$") => "$$",
+        _ => return None,
+    };
+    if super::syntax::escaped(&text[..at]) {
+        return None;
+    }
+    marker(text, at + mark.len(), mark).map(|i| i + mark.len())
+}
+
+/// 未加引号的公式不能跨过标签边界。`\sqrt[3]{x}` 中成对的括号属于公式，
+/// `A[$$x] --> B[$$y$$]` 中的第一个 `]` 则结束 A 的标签。
+fn graph_span_end(text: &str, at: usize) -> Option<usize> {
+    let end = span_end(text, at)?;
+    if text.as_bytes()[at] == b'"' {
+        return Some(end);
+    }
+    let tex = &text[at + 2..end - 2];
+    let mut depth = 0_usize;
+    for (i, ch) in tex.match_indices(['(', ')', '[', ']', '{', '}', '|', '>']) {
+        if super::syntax::escaped(&tex[..i]) {
+            continue;
+        }
+        match ch {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => depth = depth.checked_sub(1)?,
+            // 两条连线之间也可能没有节点括号，如 `A -->|$$x| B -->|$$y$$| C`。
+            "|" | ">" if depth == 0 && (ch == "|" || tex[..i].ends_with(['-', '='])) => {
+                let node = tex[i + 1..].trim_start();
+                let n = id_end(node);
+                let rest = node[n..].trim_start();
+                if n > 0 && (rest.starts_with(';') || edge_body_len(rest).is_some()) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    // 边上的单个竖线也可能是公式符号；后面还出现未闭合的节点括号才是跨标签。
+    if depth > 0
+        && ["|", "--", "==", ".-"]
+            .into_iter()
+            .any(|mark| tex.contains(mark))
+    {
+        return None;
+    }
+    Some(end)
+}
+
+/// 依次给出标签中的文字和公式。缺失右侧 `$$` 时保留余下的原文，避免把 `\neq` 转成换行。
+fn label_parts(text: &str, mut visit: impl FnMut(&str, bool)) {
+    let mut start = 0;
+    while let Some(at) = marker(text, start, "$$") {
+        if at > start {
+            visit(&text[start..at], false);
+        }
+        let end = marker(text, at + 2, "$$").map_or(text.len(), |i| i + 2);
+        visit(&text[at..end], true);
+        start = end;
+    }
+    if start < text.len() {
+        visit(&text[start..], false);
+    }
+}
+
+/// 将标签分成正文和公式，无法排版的公式保留原文和标记。
+pub fn label_inline(text: &str) -> super::Inline {
+    use super::{Inline, Run, Style};
+
+    let mut end = 0;
+    let mut runs = Vec::new();
+    label_parts(text, |part, math| {
+        // 相邻两段公式各自排版，不合并同样式的段。
+        end += part.len();
+        runs.push(Run {
+            end,
+            style: Style {
+                flags: if math { Style::MATH_LABEL } else { 0 },
+                ..Style::default()
+            },
+        });
+    });
+    Inline {
+        text: text.to_owned(),
+        runs,
+        ..Inline::default()
+    }
+}
+
+/// 去掉引号和 Markdown 字符串的反引号。公式中的 `\neq`、`*` 等保留给 TeX 解析。
 fn label(raw: &str) -> String {
-    let s = unquote(raw.trim());
-    let s = s
-        .strip_prefix('`')
-        .and_then(|s| s.strip_suffix('`'))
-        .unwrap_or(s);
+    let plain = unquote(raw.trim());
+    let marked = plain.strip_prefix('`').and_then(|s| s.strip_suffix('`'));
+    let s = marked.unwrap_or(plain);
+    let mut out = String::with_capacity(s.len());
+    label_parts(s, |part, math| {
+        if math {
+            out.push_str(part);
+        } else {
+            out.push_str(&label_text(part, marked.is_some()));
+        }
+    });
+    out.trim().to_owned()
+}
+
+/// 将公式以外的换行和实体转成显示文字。
+fn label_text(s: &str, marked: bool) -> String {
     let mut out = s
         .replace("<br/>", "\n")
         .replace("<br />", "\n")
@@ -390,10 +532,10 @@ fn label(raw: &str) -> String {
         out = out.replace(entity, c);
     }
     // 去掉了首尾反引号的 Markdown 字符串里，粗体和斜体记号不参与显示。
-    if s.len() != unquote(raw.trim()).len() {
-        out = out.replace("**", "").replace('*', "");
+    if marked {
+        out.retain(|c| c != '*');
     }
-    out.trim().to_owned()
+    out
 }
 
 fn direction(s: &str) -> Dir {
@@ -419,22 +561,28 @@ const MAX_EVENTS: usize = 500;
 
 /// 解析流程图的正文，画不出时返回 `None`（见 [`FlowBuilder::finish`]）。
 fn flowchart(dir: Dir, lines: &[&str]) -> Option<Flow> {
-    let mut b = FlowBuilder {
-        flow: Flow {
-            dir,
-            nodes: Vec::new(),
-            edges: Vec::new(),
-            groups: Vec::new(),
-        },
-        open: Vec::new(),
-        ids: HashMap::new(),
-        subgraphs: Vec::new(),
-        members: 0,
-        overflow: false,
-    };
+    let mut b = FlowBuilder::new(dir);
+    // 边可以写在子图声明之前。先收集所有子图名，使解析边时即可区分节点与子图。
+    let declarations = lines
+        .iter()
+        .filter(|l| l.contains("subgraph"))
+        .flat_map(|line| split_statements(line))
+        .filter_map(|s| subgraph(s.trim()));
+    for (g, (id, _)) in declarations.enumerate() {
+        if g >= MAX_GROUPS {
+            return None;
+        }
+        if !id.is_empty() && id_end(id) == id.len() {
+            // 同名子图可以并列显示，但不能凭名字决定连到哪一个。
+            b.subgraphs
+                .entry(id.to_owned())
+                .and_modify(|g| *g = None)
+                .or_insert(Some(g));
+        }
+    }
     for line in lines {
         for statement in split_statements(line) {
-            if b.overflow {
+            if b.invalid {
                 return None;
             }
             b.statement(statement.trim());
@@ -449,7 +597,6 @@ fn split_statements(line: &str) -> Vec<&str> {
     let bytes = line.as_bytes();
     let mut parts = Vec::new();
     let mut start = 0;
-    let mut in_quote = false;
     let mut in_pipe = false;
     let mut round = 0_usize;
     let mut square = 0_usize;
@@ -457,19 +604,11 @@ fn split_statements(line: &str) -> Vec<&str> {
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
-        if in_quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_quote = false;
-            }
-            i += 1;
+        if let Some(end) = graph_span_end(line, i) {
+            i = end;
             continue;
         }
         match b {
-            b'"' => in_quote = true,
             b'|' if round == 0 && square == 0 && curly == 0 => in_pipe = !in_pipe,
             b'(' if !in_pipe => round += 1,
             b')' if !in_pipe => round = round.saturating_sub(1),
@@ -503,34 +642,98 @@ fn closes_entity(before: &str) -> bool {
     !tail.is_empty() && tail.len() <= 10 && tail.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+/// `subgraph id [标题]`、`subgraph id["标题"]`、`subgraph 标题`。
+fn subgraph(s: &str) -> Option<(&str, &str)> {
+    if s.split_whitespace().next()? != "subgraph" {
+        return None;
+    }
+    let rest = s["subgraph".len()..].trim();
+    Some(match rest.find('[') {
+        Some(i) if rest.ends_with(']') => (rest[..i].trim(), &rest[i + 1..rest.len() - 1]),
+        _ => (rest, rest),
+    })
+}
+
 struct FlowBuilder {
     flow: Flow,
     /// 尚未遇到 `end` 的 `subgraph`，内容为 [`Flow::groups`] 的序号，用于确定嵌套层级。
     open: Vec<usize>,
     /// 节点名到 [`Flow::nodes`] 中序号的对应关系。
-    ///
     ids: HashMap<String, usize>,
-    /// `subgraph` 的名字。
-    subgraphs: Vec<String>,
+    /// `subgraph` 名到 [`Flow::groups`] 中序号的对应关系。
+    subgraphs: HashMap<String, Option<usize>>,
     members: usize,
-    overflow: bool,
+    invalid: bool,
 }
 
 impl FlowBuilder {
-    /// 整理子图成员并返回流程图。连线超过 `MAX_EDGES` 条，或有节点与子图同名（连线连到子图，
-    /// 布局只能连到节点）时返回 `None`。
+    fn new(dir: Dir) -> Self {
+        Self {
+            flow: Flow {
+                dir,
+                nodes: Vec::new(),
+                edges: Vec::new(),
+                groups: Vec::new(),
+            },
+            open: Vec::new(),
+            ids: HashMap::new(),
+            subgraphs: HashMap::new(),
+            members: 0,
+            invalid: false,
+        }
+    }
+
+    /// 整理子图成员。空子图没有可供连线的外框。
     fn finish(mut self) -> Option<Flow> {
-        let named = |n: &Node| self.subgraphs.contains(&n.id);
-        if self.overflow || self.flow.edges.len() > MAX_EDGES || self.flow.nodes.iter().any(named) {
+        if self.invalid || self.flow.edges.len() > MAX_EDGES {
             return None;
         }
-        // 子图的成员也算进外面的子图。
-        let groups = &mut self.flow.groups;
-        for g in groups.iter_mut() {
+        // 删除空框后更新子图序号。成员在读取节点时已计入它的所有外层子图。
+        let mut kept = 0;
+        let mut remap = Vec::with_capacity(self.flow.groups.len());
+        self.flow.groups.retain_mut(|g| {
+            let keep = !g.members.is_empty();
+            remap.push(keep.then_some(kept));
+            kept += usize::from(keep);
             g.members.sort_unstable();
             g.members.dedup();
+            keep
+        });
+        let mut linked = false;
+        for edge in &mut self.flow.edges {
+            for end in [&mut edge.from, &mut edge.to] {
+                if let Endpoint::Group(i) = end {
+                    *i = remap[*i]?;
+                    linked = true;
+                }
+            }
         }
-        self.flow.groups.retain(|g| !g.members.is_empty());
+        if !linked {
+            return Some(self.flow);
+        }
+        // 框与自身成员间没有层间空隙，按外部连线排版会穿过框内节点。
+        let internal = |a, b| matches!(a, Endpoint::Group(g) if self.flow.group_contains(g, b));
+        if self
+            .flow
+            .edges
+            .iter()
+            .any(|e| internal(e.from, e.to) || internal(e.to, e.from))
+        {
+            return None;
+        }
+        // 连线需要确定的外框。由大到小分配节点，同一子图的成员应当有相同的外层。
+        // 若两个框只共享部分成员，拆出局部方向的子图时可能让另一个框失去全部成员。
+        let mut groups: Vec<_> = self.flow.groups.iter().collect();
+        groups.sort_unstable_by_key(|g| std::cmp::Reverse(g.members.len()));
+        let mut owner = vec![None; self.flow.nodes.len()];
+        for (i, group) in groups.into_iter().enumerate() {
+            let parent = owner[group.members[0]];
+            for &m in &group.members {
+                if owner[m].replace(i) != parent {
+                    return None;
+                }
+            }
+        }
         Some(self.flow)
     }
 
@@ -540,7 +743,7 @@ impl FlowBuilder {
             Some(&i) => i,
             None => {
                 if self.flow.nodes.len() >= MAX_NODES {
-                    self.overflow = true;
+                    self.invalid = true;
                     return 0;
                 }
                 self.flow.nodes.push(Node {
@@ -554,7 +757,7 @@ impl FlowBuilder {
             }
         };
         if self.members.saturating_add(self.open.len()) > MAX_GROUP_MEMBERS {
-            self.overflow = true;
+            self.invalid = true;
             return i;
         }
         for &g in &self.open {
@@ -568,33 +771,20 @@ impl FlowBuilder {
         if s.is_empty() {
             return;
         }
-        let word = s.split_whitespace().next().unwrap_or("");
-        match word {
-            "subgraph" => {
-                if self.flow.groups.len() >= MAX_GROUPS || self.open.len() >= MAX_NESTING {
-                    self.overflow = true;
-                    return;
-                }
-                let rest = s["subgraph".len()..].trim();
-                // `subgraph id [标题]`、`subgraph id["标题"]`、`subgraph 标题`。
-                let (id, title) = match rest.find('[') {
-                    Some(i) if rest.ends_with(']') => {
-                        (rest[..i].trim(), &rest[i + 1..rest.len() - 1])
-                    }
-                    _ => (rest, rest),
-                };
-                if !id.is_empty() && !id.contains(char::is_whitespace) {
-                    self.subgraphs.push(id.to_owned());
-                }
-                let title = label(title);
-                self.flow.groups.push(Group {
-                    title,
-                    members: Vec::new(),
-                    dir: None,
-                });
-                self.open.push(self.flow.groups.len() - 1);
+        if let Some((_, title)) = subgraph(s) {
+            if self.open.len() >= MAX_NESTING {
+                self.invalid = true;
                 return;
             }
+            self.flow.groups.push(Group {
+                title: label(title),
+                members: Vec::new(),
+                dir: None,
+            });
+            self.open.push(self.flow.groups.len() - 1);
+            return;
+        }
+        match s.split_whitespace().next().unwrap_or("") {
             "end" => {
                 self.open.pop();
                 return;
@@ -627,7 +817,7 @@ impl FlowBuilder {
                 for &to in &next {
                     // 已经超过上限，整张图不画（见 [`FlowBuilder::finish`]），不必再生成。
                     if self.flow.edges.len() > MAX_EDGES {
-                        self.overflow = true;
+                        self.invalid = true;
                         return;
                     }
                     self.flow.edges.push(Edge {
@@ -643,7 +833,7 @@ impl FlowBuilder {
     }
 
     /// `A & B[文字] & C` 这样的一组节点，返回序号和后面剩下的。
-    fn nodes<'s>(&mut self, s: &'s str) -> Option<(Vec<usize>, &'s str)> {
+    fn nodes<'s>(&mut self, s: &'s str) -> Option<(Vec<Endpoint>, &'s str)> {
         let mut out = Vec::new();
         let mut rest = s.trim_start();
         loop {
@@ -658,24 +848,34 @@ impl FlowBuilder {
     }
 
     /// 一个节点：名字，后面可以跟形状括号和文字、`:::类名`。
-    fn one_node<'s>(&mut self, s: &'s str) -> Option<(usize, &'s str)> {
+    fn one_node<'s>(&mut self, s: &'s str) -> Option<(Endpoint, &'s str)> {
         let end = id_end(s);
         if end == 0 {
             return None;
         }
         let id = &s[..end];
         let mut rest = &s[end..];
-        let i = self.node(id);
-        if let Some((shape, text, after)) = shape(rest) {
-            let node = &mut self.flow.nodes[i];
-            node.shape = shape;
-            node.label = label(text);
-            rest = after;
-        }
+        let endpoint = if let Some(&g) = self.subgraphs.get(id) {
+            // 连线目标必须唯一，显式声明的节点也不能和子图同名。
+            let Some(g) = g.filter(|_| shape(rest).is_none()) else {
+                self.invalid = true;
+                return None;
+            };
+            Endpoint::Group(g)
+        } else {
+            let i = self.node(id);
+            if let Some((shape, text, after)) = shape(rest) {
+                let node = &mut self.flow.nodes[i];
+                node.shape = shape;
+                node.label = label(text);
+                rest = after;
+            }
+            Endpoint::Node(i)
+        };
         if let Some(after) = rest.strip_prefix(":::") {
             rest = &after[id_end(after)..];
         }
-        Some((i, rest))
+        Some((endpoint, rest))
     }
 }
 
@@ -696,6 +896,26 @@ fn id_end(s: &str) -> usize {
         end = i + c.len_utf8();
     }
     end
+}
+
+/// 节点和边标签的结束标记。跳过引号和公式中的同名标记。
+fn label_end(text: &str, close: &str) -> Option<usize> {
+    let mut i = text.len() - text.trim_start().len();
+    if text[i..].starts_with('"') {
+        i = span_end(text, i)?;
+    }
+    while i < text.len() {
+        if text.as_bytes()[i] == b'$'
+            && let Some(end) = graph_span_end(text, i)
+        {
+            i = end;
+        } else if text.as_bytes()[i..].starts_with(close.as_bytes()) {
+            return Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 /// 节点名字后面的形状括号：形状、里面的文字、后面剩下的。
@@ -721,26 +941,27 @@ fn shape(s: &str) -> Option<(Shape, &str, &str)> {
         let Some(after) = s.strip_prefix(open) else {
             continue;
         };
-        // 文字里有引号时，引号里的括号不算。
-        let text_end = if after.trim_start().starts_with('"') {
-            let start = after.find('"')? + 1;
-            start + after[start..].find('"')? + 1
-        } else {
-            0
-        };
-        let Some(i) = after[text_end..].find(close).map(|i| i + text_end) else {
+        let Some(i) = label_end(after, close) else {
             continue;
         };
         // `[/文字/]` 和 `[/文字\]` 开头一样：找到的收尾里面不能再有另一种收尾。
-        if (open == "[/" || open == "[\\") && after[..i].contains(['/', '\\']) && text_end == 0 {
+        if open == "[/" || open == "[\\" {
             let other = if close.starts_with('/') { "\\]" } else { "/]" };
-            if after.find(other).is_some_and(|j| j < i) {
+            if label_end(&after[..i], other).is_some() {
                 continue;
             }
         }
         return Some((shape, &after[..i], &after[i + close.len()..]));
     }
     None
+}
+
+/// 连线开头的线身长度，不含两端的箭头。
+fn edge_body_len(s: &str) -> Option<usize> {
+    let len = s
+        .find(|c: char| !matches!(c, '-' | '=' | '.' | '~'))
+        .unwrap_or(s.len());
+    (len >= 2).then_some(len)
 }
 
 /// 一条连线（及上面的文字）：样子和后面剩下的。
@@ -757,12 +978,7 @@ fn edge(s: &str) -> Option<(Edge, &str)> {
             break;
         }
     }
-    let body_len = rest
-        .find(|c: char| !matches!(c, '-' | '=' | '.' | '~'))
-        .unwrap_or(rest.len());
-    if body_len < 2 && !rest.starts_with("-.") {
-        return None;
-    }
+    let body_len = edge_body_len(rest)?;
     let mut body = rest[..body_len].to_owned();
     rest = &rest[body_len..];
     let mut head = arrow_head(&mut rest);
@@ -785,7 +1001,7 @@ fn edge(s: &str) -> Option<(Edge, &str)> {
     // `-->|文字|`。
     let trimmed = rest.trim_start();
     if let Some(after) = trimmed.strip_prefix('|')
-        && let Some(end) = after.find('|')
+        && let Some(end) = label_end(after, "|")
     {
         text = label(&after[..end]);
         rest = &after[end + 1..];
@@ -802,8 +1018,8 @@ fn edge(s: &str) -> Option<(Edge, &str)> {
     let dashes = body.chars().filter(|&c| c == '-' || c == '=').count();
     Some((
         Edge {
-            from: 0,
-            to: 0,
+            from: Endpoint::Node(0),
+            to: Endpoint::Node(0),
             label: text,
             line,
             head,
@@ -840,10 +1056,8 @@ fn closing(s: &str, open: &str) -> Option<(usize, usize)> {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i + 1 < bytes.len() {
-        if bytes[i] == b'"'
-            && let Some(end) = s[i + 1..].find('"')
-        {
-            i += end + 2;
+        if let Some(end) = graph_span_end(s, i) {
+            i = end;
             continue;
         }
         let len = match open {
@@ -879,19 +1093,7 @@ fn closing(s: &str, open: &str) -> Option<(usize, usize)> {
 /// 解析状态图的正文，排成流程图：状态是圆角框，`[*]` 是开始、结束的圆点，`state X { … }`
 /// 是外面的框；连线超过 [`MAX_EDGES`] 条时返回 `None`。
 fn state(lines: &[&str]) -> Option<Flow> {
-    let mut b = FlowBuilder {
-        flow: Flow {
-            dir: Dir::Down,
-            nodes: Vec::new(),
-            edges: Vec::new(),
-            groups: Vec::new(),
-        },
-        open: Vec::new(),
-        ids: HashMap::new(),
-        subgraphs: Vec::new(),
-        members: 0,
-        overflow: false,
-    };
+    let mut b = FlowBuilder::new(Dir::Down);
     // `[*]` 在每层框里各是一对开始、结束。
     let mut scope = String::new();
     let state_node = |b: &mut FlowBuilder, name: &str, scope: &str, start: bool| -> usize {
@@ -913,7 +1115,7 @@ fn state(lines: &[&str]) -> Option<Flow> {
     };
     let mut scopes: Vec<String> = Vec::new();
     for line in lines {
-        if b.overflow || b.flow.edges.len() > MAX_EDGES {
+        if b.invalid || b.flow.edges.len() > MAX_EDGES {
             return None;
         }
         let line = line.trim();
@@ -980,8 +1182,8 @@ fn state(lines: &[&str]) -> Option<Flow> {
             let from = state_node(&mut b, from.trim(), &scope, true);
             let to = state_node(&mut b, to.trim(), &scope, false);
             b.flow.edges.push(Edge {
-                from,
-                to,
+                from: Endpoint::Node(from),
+                to: Endpoint::Node(to),
                 label: label(text),
                 line: Line::Solid,
                 head: Head::Arrow,

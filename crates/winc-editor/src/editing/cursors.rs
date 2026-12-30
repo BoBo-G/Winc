@@ -24,7 +24,7 @@ use crate::Document;
 use crate::document::content::Content;
 use crate::document::measure;
 use crate::editing::command::{Command, STATE_SCAN};
-use crate::editing::folding::{Tracked, settle};
+use crate::editing::folding::settle;
 use crate::editing::search::MAX_MATCHES;
 
 /// 主选区以外的其余选区（多光标）。
@@ -835,19 +835,7 @@ impl Document {
             let Some(transaction) = transaction else {
                 continue;
             };
-            transaction.apply(&mut Tracked {
-                text: &mut self.text,
-                folds: &mut self.folds,
-                bookmarks: &mut self.bookmarks,
-                whole: &mut self.whole,
-                marks: &mut self.marks,
-                parked: &mut self.parked,
-                lsp: &mut self.lsp,
-                inlays: &mut self.inlays,
-                run: &mut self.run,
-                snippet: &mut self.snippet_edits,
-                hold: true,
-            });
+            transaction.apply(&mut self.tracked(transaction.kind, true).0);
             typing &= transaction.kind == EditKind::Typing;
             first = first.min(transaction.first_offset());
 
@@ -880,10 +868,10 @@ impl Document {
             changes,
             before,
             merged[primary],
-            if typing {
-                EditKind::Typing
-            } else {
-                EditKind::Other
+            match command {
+                Command::CopyLines { down } => EditKind::CopyLines { down },
+                _ if typing => EditKind::Typing,
+                _ => EditKind::Other,
             },
         );
         if record_extra {

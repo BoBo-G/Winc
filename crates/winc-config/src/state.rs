@@ -114,8 +114,8 @@ pub struct State {
     pub places: Vec<(PathBuf, FilePlace)>,
     /// 每个目录上次的现场，最近的在前，每个目录一条，最多 [`MAX_SESSIONS`] 条。
     pub sessions: Vec<Session>,
-    /// 没有打开目录的窗口中的标签，下次启动时恢复，现场的 `folder` 为空。退出时取自当前窗口，运行中
-    /// 窗口失去焦点时取自当前窗口，它打开了目录时取自最近用过的一个。
+    /// 没有打开目录的窗口中的标签与侧栏开关，下次启动时恢复，现场的 `folder` 为空。退出时取自当前
+    /// 窗口，运行中窗口失去焦点时取自当前窗口，它打开了目录时取自最近用过的一个。
     pub standalone: Option<Session>,
     /// 上次退出时记下的目录；没有可恢复的目录时为 `None`。
     pub last: Option<PathBuf>,
@@ -133,9 +133,12 @@ pub struct State {
     pub commit_sort: String,
     /// 提交视图是否在当前仓库的更改之后列出打开的目录中其他仓库的更改。
     ///
-    /// `None`（没有选过）时由提交视图的样式决定：勾选式列出，暂存区视图只显示当前仓库。所有
-    /// 窗口共用，下次启动沿用。
+    /// `None`（默认）列出全部仓库，暂存区布局只提交当前仓库；`Some(true)` 还一并提交其他仓库
+    /// 已暂存的更改；`Some(false)` 只列出当前仓库。所有窗口共用，下次启动沿用。
     pub commit_all_repositories: Option<bool>,
+    /// 提交视图列出多个仓库时是否一律按仓库列表的顺序排列，默认为否：没有更改的仓库收在末尾的一组
+    /// 里。所有窗口共用，下次启动沿用。
+    pub commit_ungrouped_repositories: bool,
     /// Git 日志左侧是否显示分支面板；`None`（没有选过）时显示。所有窗口共用，下次启动沿用。
     pub log_branches: Option<bool>,
     /// Git 日志是否显示提交详情栏，`None`（没有选过）时显示。所有窗口共用，下次启动沿用。
@@ -178,6 +181,9 @@ pub struct State {
     /// 各仓库收藏的 Git 分支：键为仓库根目录，值为 `(是否远程, 分支名)` 列表；所有窗口共用，
     /// 下次启动沿用。
     pub favorite_branches: BTreeMap<PathBuf, Vec<(bool, String)>>,
+    /// 各仓库在 Git 提交图中固定到最左侧的主干分支：键为仓库根目录，值为 `(是否远程, 分支名)`；
+    /// 所有窗口共用，下次启动沿用。
+    pub log_trunk_branches: BTreeMap<PathBuf, (bool, String)>,
     /// 各仓库的自定义本地变更列表与勾选式提交下的勾选状态；键为仓库根目录，仅保存在本机。
     pub changelists: BTreeMap<PathBuf, RepoChangelists>,
     /// 文件树是否隐藏以 `.` 开头的隐藏文件与目录；默认显示（`false`），仅作用于文件树视图，
@@ -349,12 +355,14 @@ pub struct Session {
     pub encodings: Vec<(PathBuf, String)>,
     /// 窗口是否把全部标签设为只读。
     pub readonly_all: bool,
-    /// 侧栏是否收起；没有记录过的目录为 `false`，打开时显示文件树。
+    /// 侧栏是否收起。没有记录时，有目录的窗口默认展开，无目录的窗口默认收起。
     pub sidebar_hidden: bool,
     /// 左侧文件树下方的大纲是否展开；没有记录过的目录为 `false`。
     pub outline_open: bool,
     /// 文件树下方展开着的插件收缩栏。
     pub sections: Vec<SessionSection>,
+    /// 插件面板中展开着的页面，`None` 表示面板收起。
+    pub panel: Option<SessionSection>,
     /// 左侧文件树上方的「已打开的编辑器」面板是否显示；默认关闭。
     pub open_editors: bool,
     /// 开着这个目录的窗口关闭时的大小和位置；没有记录时用 [`State::window`]。
@@ -365,12 +373,44 @@ pub struct Session {
     pub repositories: SessionRepositories,
     /// 辅助栏；没有辅助标签时为 `None`。
     pub aux: Option<AuxSession>,
+    /// 侧栏全局搜索的文件筛选条件与选项；全为默认值时为 `None`。
+    pub search: Option<SearchSession>,
     /// `tabs` 中以插件的文件页面打开的标签。
     pub page_tabs: Vec<file_pages::PageTab>,
     /// 工作区外经 LSP 导航打开的文件及其借用的来源工作区根目录。
     pub lsp_origins: Vec<(PathBuf, PathBuf)>,
     /// 该目录中最近打开过的文件（含已关闭文件），按最近优先排列，供 `⌘E` / `⌘P` 跨重启使用。
     pub recent_files: Vec<PathBuf>,
+}
+
+/// 现场里侧栏全局搜索的文件筛选条件与选项。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SearchSession {
+    /// 「包含」文件筛选的文字。
+    pub include: String,
+    /// 「排除」文件筛选的文字。
+    pub exclude: String,
+    /// 在多根项目中从文件树查找时所选的根。
+    pub mask_root: Option<PathBuf>,
+    /// 是否暂不应用「包含」里的文件掩码。
+    pub mask_off: bool,
+    /// 是否也搜索被忽略的文件。
+    pub include_ignored: bool,
+    /// 是否只在打开的文件中搜索。
+    pub open_only: bool,
+    /// 「包含」「排除」筛选行是否展开。
+    pub details_open: bool,
+}
+
+impl SearchSession {
+    /// 所有筛选条件和选项是否都处于默认空状态。
+    pub fn is_empty(&self) -> bool {
+        self.include.is_empty()
+            && self.exclude.is_empty()
+            && !self.include_ignored
+            && !self.open_only
+            && !self.details_open
+    }
 }
 
 /// 现场里的终端面板：各标签的工作目录（按标签栏中的顺序）、正在看的标签、面板开着没有。
@@ -649,6 +689,10 @@ impl State {
             .unwrap_or_default()
             .to_owned();
         state.commit_all_repositories = root.get("commitAllRepositories").and_then(Json::as_bool);
+        state.commit_ungrouped_repositories = root
+            .get("commitUngroupedRepositories")
+            .and_then(Json::as_bool)
+            .unwrap_or(false);
         state.log_branches = root.get("logBranches").and_then(Json::as_bool);
         state.log_details = root.get("logDetails").and_then(Json::as_bool);
         state.log_files_tree = root.get("logFilesTree").and_then(Json::as_bool);
@@ -743,6 +787,7 @@ impl State {
             }
         }
         state.favorite_branches = favorite_branches(root.get("favoriteBranches"));
+        state.log_trunk_branches = log_trunk_branches(root.get("logTrunkBranches"));
         state.changelists = changelists::read_changelists(root.get("changelists"));
 
         // 旧格式只记单个 `session`，即上次退出时的目录。
@@ -816,8 +861,8 @@ impl State {
     ///
     /// `last` 没有值，`previewMode` 为空，`recentFiles`、`otherWindows`、`signOffRepos`、
     /// `toolChoices`、`approvedCommands`、`trustedRepos`、`vimMarks`、`vimCommands`、`vimSearches`
-    /// 为空，`commitTree`、`commitAllRepositories`、`pdfThumbnailsHidden`、
-    /// `stayOutsideApplications` 为假时省略对应的键。
+    /// 为空，`commitTree`、`commitAllRepositories`、`commitUngroupedRepositories`、
+    /// `pdfThumbnailsHidden`、`stayOutsideApplications` 为假时省略对应的键。
     pub fn to_json(&self) -> String {
         let path = |p: &PathBuf| Json::String(p.to_string_lossy().into_owned());
         let mut fields = vec![(
@@ -876,29 +921,20 @@ impl State {
                 Json::Array(self.sign_off_repos.iter().map(path).collect()),
             ));
         }
-        if !self.favorite_branches.is_empty() {
-            let repos: BTreeMap<String, Json> = (self.favorite_branches.iter())
-                .filter(|(_, items)| !items.is_empty())
-                .map(|(repo, items)| {
-                    let entries = items
-                        .iter()
-                        .map(|(remote, name)| {
-                            let prefix = if *remote { "remote:" } else { "local:" };
-                            Json::String(format!("{prefix}{name}"))
-                        })
-                        .collect();
-                    (repo.to_string_lossy().into_owned(), Json::Array(entries))
-                })
-                .collect();
-            if !repos.is_empty() {
-                fields.push(("favoriteBranches", Json::Object(repos)));
-            }
+        if let Some(json) = repositories::favorite_branches_json(&self.favorite_branches) {
+            fields.push(("favoriteBranches", json));
+        }
+        if let Some(json) = repositories::log_trunk_branches_json(&self.log_trunk_branches) {
+            fields.push(("logTrunkBranches", json));
         }
         if let Some(json) = changelists::changelists_json(&self.changelists) {
             fields.push(("changelists", json));
         }
         if let Some(all) = self.commit_all_repositories {
             fields.push(("commitAllRepositories", Json::Bool(all)));
+        }
+        if self.commit_ungrouped_repositories {
+            fields.push(("commitUngroupedRepositories", Json::Bool(true)));
         }
         if let Some(shown) = self.log_branches {
             fields.push(("logBranches", Json::Bool(shown)));
@@ -1380,39 +1416,6 @@ fn settings_view_json(view: &SettingsView) -> Json {
     ])
 }
 
-/// 读取 `favoriteBranches`：每个仓库根目录对应一个字符串数组（`"local:<name>"` 或 `"remote:<name>"`）。
-fn favorite_branches(json: Option<&Json>) -> BTreeMap<PathBuf, Vec<(bool, String)>> {
-    let Some(Json::Object(repos)) = json else {
-        return BTreeMap::new();
-    };
-    repos
-        .iter()
-        .filter_map(|(repo, value)| {
-            let items = value.as_array()?;
-            let mut entries = Vec::new();
-            for item in items {
-                let Some(text) = item.as_str() else {
-                    continue;
-                };
-                let parsed = if let Some(name) = text.strip_prefix("remote:") {
-                    Some((true, name))
-                } else {
-                    text.strip_prefix("local:").map(|name| (false, name))
-                };
-                if let Some((remote, name)) = parsed
-                    && !name.is_empty()
-                {
-                    let key = (remote, name.to_owned());
-                    if !entries.contains(&key) {
-                        entries.push(key);
-                    }
-                }
-            }
-            (!repo.is_empty() && !entries.is_empty()).then(|| (PathBuf::from(repo), entries))
-        })
-        .collect()
-}
-
 /// 读取 `previewMode`：对象按种类取各自的方式，字符串用于全部种类。
 fn preview_modes(json: Option<&Json>) -> BTreeMap<String, String> {
     const KINDS: [&str; 5] = ["markdown", "svg", "table", "latex", "mermaid"];
@@ -1477,7 +1480,7 @@ pub use plugin_updates::PluginUpdate;
 pub use plugins::{ApprovalKey, PluginSource, RegistrySource, RegistryStatus};
 pub use recent::{BADGE_COLORS, MAX_RECENT, MAX_RECENT_FILES, RECENT_IN_MENU};
 pub use repositories::SessionRepositories;
-use repositories::repositories_json;
+use repositories::{favorite_branches, log_trunk_branches, repositories_json};
 pub use sections::SessionSection;
 use session::read_session;
 pub use sizes::PanelSizes;

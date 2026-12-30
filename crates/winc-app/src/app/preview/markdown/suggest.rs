@@ -114,14 +114,14 @@ impl App {
         }
         let now = self.editor.active().map(|d| (d.id, d.revision));
         if let Some((id, _, Kind::LanguageServer)) = self.preview.markdown.suggest.at {
-            if now.is_some_and(|(active, _)| active == id)
-                && self.editor.active().is_some_and(|doc| {
-                    doc.lsp_attached()
-                        || self.snippets_for_language(doc.highlighter.language().id)
-                        || self.code_completion_declared(doc)
-                        || self.is_manifest(doc.id)
+            if self.typing_code()
+                && self.typed_document().is_some_and(|doc| {
+                    doc.id == id
+                        && (doc.lsp_attached()
+                            || self.snippets_for_language(doc.highlighter.language().id)
+                            || self.code_completion_declared(doc)
+                            || self.is_manifest(doc.id))
                 })
-                && self.focus == Focus::Editor
             {
                 return;
             }
@@ -299,8 +299,9 @@ impl App {
     /// 输入法正在组字、Vim 不在插入模式时不接管：按键交给输入法和 Vim。
     pub(in crate::app) fn suggest_key(&mut self, key: &Key) -> bool {
         if self.hits.suggest_card.is_none()
-            || self.focus != Focus::Editor
-            || !self.preedit_at(Focus::Editor).is_empty()
+            || !self.typing_code()
+            || !self.preedit_at(self.focus).is_empty()
+            || !self.ime.field_preedit.is_empty()
             || !self.vim_typing()
         {
             return false;
@@ -309,6 +310,7 @@ impl App {
             self.preview.markdown.suggest.at,
             Some((_, _, Kind::LanguageServer))
         ) {
+            self.sync_code_boxes();
             match key {
                 Key::Named(NamedKey::Escape) => {
                     let handled = self.escape_lsp_completion();
@@ -479,6 +481,7 @@ impl App {
             return;
         }
         if let Hit::LanguageServer(row) = hit {
+            self.sync_code_boxes();
             self.accept_lsp_completion(row.index);
             return;
         }

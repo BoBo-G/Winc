@@ -22,6 +22,7 @@ Requires:       libxkbcommon.so.0()(64bit)
 Requires:       libxkbcommon-x11.so.0()(64bit)
 Requires:       libwayland-client.so.0()(64bit)
 Recommends:     (dejavu-sans-fonts or dejavu-fonts)
+Recommends:     wl-clipboard
 # pdfinfo and pdftoppm render the PDF preview. Fedora calls the package poppler-utils, openSUSE
 # poppler-tools.
 Recommends:     (poppler-utils or poppler-tools)

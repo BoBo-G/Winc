@@ -452,7 +452,7 @@ impl App {
     fn build_lsp_origin(
         &self,
         id: DocumentId,
-        source: LspSource,
+        source: OriginSource,
         only_if_fallback: bool,
     ) -> Option<NavigationOrigin> {
         if !self.lsp_enabled() {
@@ -460,14 +460,13 @@ impl App {
         }
         let doc = self.editor.document(id)?;
         let path = doc.path.as_ref()?;
-        let LspSource(key) = source;
-        if path.starts_with(&key.root) || (!doc.is_pending() && !doc.supports_lsp()) {
+        if path.starts_with(source.root()) || (!doc.is_pending() && !doc.supports_lsp()) {
             return None;
         }
         let opened = self.link.shared.lsp.borrow().project_epoch();
         Some(NavigationOrigin {
             path: path.clone(),
-            source: OriginSource::Server(key),
+            source,
             phase: Phase::Pending,
             opened,
             only_if_fallback,
@@ -480,8 +479,18 @@ impl App {
         if self.lsp.origins.contains_key(&id) {
             return;
         }
-        if let Some(origin) = self.build_lsp_origin(id, source, false) {
+        if let Some(origin) = self.build_lsp_origin(id, OriginSource::Server(source.0), false) {
             self.lsp.origins.insert(id, origin);
+        }
+    }
+
+    /// 插件新打开的标签使用当前项目的语言服务器。根目录内的文件按通常方式关联。
+    pub(in crate::app) fn record_workspace_origin(&mut self, id: DocumentId) {
+        let Some(root) = self.editor.root().map(Path::to_path_buf) else {
+            return;
+        };
+        if let Some(origin) = self.build_lsp_origin(id, OriginSource::Root(root), false) {
+            self.lsp.origins.entry(id).or_insert(origin);
         }
     }
 
@@ -490,7 +499,7 @@ impl App {
         if self.lsp.origins.contains_key(&id) {
             return;
         }
-        let Some(origin) = self.build_lsp_origin(id, source, true) else {
+        let Some(origin) = self.build_lsp_origin(id, OriginSource::Server(source.0), true) else {
             return;
         };
         if let Some(probe) = self.lsp.probes.get(&id) {
@@ -696,6 +705,7 @@ mod tests {
             env: Vec::new(),
             overrides: Vec::new(),
             plugin_env: false,
+            python: None,
             project: None,
         }
     }
@@ -714,6 +724,7 @@ mod tests {
             configured: None,
             plugin: false,
             platform: None,
+            python: None,
             epoch: 0,
             start: false,
             navigated: false,

@@ -21,10 +21,32 @@ pub(super) fn draw_deleted_mark(
     }
 }
 
-/// 返回代码中 `kind` 类文字的等宽字体，按设置为注释使用斜体。
-pub(in crate::view) fn token_font(kind: TokenKind, size: f32, italic_comments: bool) -> Font {
+/// 解析记号 `kind` 的最终字体样式，注释斜体继续由 `italic_comments` 控制。
+pub(crate) fn resolved_token_style(
+    palette: &winc_theme::Palette,
+    kind: TokenKind,
+    italic_comments: bool,
+) -> winc_theme::TokenStyle {
+    let mut style = palette.token_style(kind);
+    if kind == TokenKind::Comment {
+        style.italic = italic_comments;
+    }
+    style
+}
+
+/// 返回代码中 `kind` 类文字的等宽字体，结合主题字体样式；注释斜体继续由 `italic_comments` 控制。
+pub(in crate::view) fn token_font(
+    palette: &winc_theme::Palette,
+    kind: TokenKind,
+    size: f32,
+    italic_comments: bool,
+) -> Font {
+    let style = resolved_token_style(palette, kind, italic_comments);
     let mut font = Font::mono(size);
-    font.italic = italic_comments && kind == TokenKind::Comment;
+    if style.bold {
+        font = font.bold();
+    }
+    font.italic = style.italic;
     font
 }
 
@@ -344,7 +366,7 @@ pub(in crate::view) fn draw_glyph_run(
         let current = tokens.get(token).filter(|t| t.start <= col);
         let kind = current.map_or(TokenKind::Text, |t| t.kind);
         let font = (
-            token_font(kind, app.fonts.code, italic_comments),
+            token_font(p, kind, app.fonts.code, italic_comments),
             cell,
             width,
         );
@@ -352,7 +374,10 @@ pub(in crate::view) fn draw_glyph_run(
         let color = if dim {
             p.text_dim
         } else {
-            bracket_color.unwrap_or_else(|| p.token(kind))
+            // 语言服务器标为注释的未启用代码中，括号与其余文字同色。
+            bracket_color
+                .filter(|_| kind != TokenKind::Comment)
+                .unwrap_or_else(|| p.token(kind))
         };
         let at = (x, baseline);
         // 连字只在同一种颜色之内：到所在记号的末尾，或到下一个记号的开头，也不跨过变淡的边界

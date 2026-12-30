@@ -2,13 +2,14 @@
 //! 辅助栏的面板中列出调用栈、变量和输出。模块默认关闭，关闭时不启动进程，也不显示断点。
 //!
 //! 适配器和被调试的程序都运行在项目所在的主机上（本机、WSL 发行版或 SSH 主机），见 `launch.rs`。
-//! 适配器都由插件提供，官方插件在第一次使用时安装，读完插件之前开始的调试等到读完后继续。
+//! 适配器由插件或用户设置提供，读完插件之前开始的调试等到读完后继续。
 //! 会话中适配器的事件由 `session.rs` 处理，面板的标签和输入由 `panel.rs` 处理。配置来自项目，
 //! 第一次使用和内容改变后都要用户确认。
 
 mod draft;
 mod launch;
 mod panel;
+mod selection;
 mod session;
 
 use std::collections::{HashSet, VecDeque};
@@ -22,12 +23,12 @@ use winc_pty::width::cells;
 
 use super::*;
 use crate::app::lifecycle::alert::AlertButton;
-use crate::app::plugins::{official_debugger, official_debuggers};
 
 pub(crate) use draft::{Added, Draft, Drafted};
 pub(crate) use launch::Adapter;
-use launch::{host_text, launch_arguments, project_root};
+use launch::{host_platform, host_text, launch_arguments, project_root, uses};
 pub(crate) use panel::{CONSOLE_PAD, DebugHit, DebugPanel, PANE_PAD, PANE_TITLE};
+use selection::FileDebugger;
 pub(crate) use session::{Node, Row, State};
 use session::{Session, debuggee_tab};
 
@@ -84,23 +85,29 @@ impl ConsoleLine {
 /// 等插件读好后继续的操作。
 type Waiting = Box<dyn FnOnce(&mut App)>;
 
+/// 调试开始前等待的构建或终端。保存创建时的标签名，切换界面语言后仍能找到同一终端。
+struct PendingLaunch {
+    entry: DebugEntry,
+    name: String,
+    terminal: bool,
+}
+
 /// 窗口的调试状态。
 #[derive(Default)]
 pub(crate) struct Debugger {
     /// 各目录配置文件中的调试配置，与运行配置一起读取。
     pub entries: Vec<DebugEntry>,
-    /// 选中的配置所属的目录和名字，`None` 或已不存在时使用第一个，选中当前文件时名字为空。
-    selected: Option<(PathBuf, String)>,
+    /// 选中的配置所属的目录和名字。未选择时使用第一项，选中当前文件时名字为空。
+    pub(super) selected: Option<(PathBuf, String)>,
     /// 主会话在前，其后是它的子会话，没有在调试时为空。
     sessions: Vec<Session>,
     /// 正在显示的会话的下标。
     focus: usize,
     /// 显示的位置每次改变后加一，用于忽略此前请求的跳转。
     visit: u64,
-    /// 由调试器跳转到调用栈帧时新打开的标签（不写入最近打开的文件列表）。
+    /// 由调试器跳转到调用栈帧，或由插件打开项目外文件时新打开的标签（不写入最近打开的文件列表）。
     opened: HashSet<DocumentId>,
-    /// 正在构建、构建成功后开始调试的配置，和构建的标签名。
-    building: Option<(DebugEntry, String)>,
+    building: Option<PendingLaunch>,
     /// 会话结束后重新开始的配置。
     restart: Option<DebugEntry>,
     /// 等插件读好后继续的操作，和请求时打开的目录。
@@ -110,17 +117,17 @@ pub(crate) struct Debugger {
 }
 
 impl Debugger {
-    /// 记录由调试器新打开的标签，避免标准库等外部源码进入最近文件列表。
+    /// 记录由调试器或插件新打开的标签，避免标准库等外部源码进入最近文件列表。
     pub(in crate::app) fn record_opened(&mut self, id: DocumentId) {
         self.opened.insert(id);
     }
 
-    /// 文档 `id` 是否是由调试器新打开的标签。
+    /// 文档 `id` 是否是由调试器或插件新打开的标签。
     pub(in crate::app) fn has_opened(&self, id: DocumentId) -> bool {
         self.opened.contains(&id)
     }
 
-    /// 标签关闭后移除其调试打开记录。
+    /// 标签关闭后移除其打开记录。
     pub(in crate::app) fn forget_opened(&mut self, id: DocumentId) {
         self.opened.remove(&id);
     }
@@ -209,6 +216,11 @@ impl App {
             && self.config.debug_enabled.unwrap_or_else(|| {
                 active.is_some_and(|active| active.has_debuggers())
                     || !self.config.debug_adapters.is_empty()
+                    || self
+                        .config
+                        .debug_languages
+                        .values()
+                        .any(|name| !name.is_empty())
             })
     }
 
@@ -250,7 +262,7 @@ impl App {
         !self.debug.sessions.is_empty()
     }
 
-    /// 是否在进行开始调试之前的构建。
+    /// 是否在等待构建完成或调试终端就绪。
     pub(crate) fn debug_building(&self) -> bool {
         self.debug.building.is_some()
     }
@@ -260,10 +272,10 @@ impl App {
         self.debug.waiting.is_some()
     }
 
-    /// 停止开始调试之前的构建。
+    /// 停止启动前的构建或调试终端。
     fn cancel_debug_build(&mut self) {
-        if let Some((entry, name)) = self.debug.building.take() {
-            self.stop_run_tab(&entry.folder, &name);
+        if let Some(pending) = self.debug.building.take() {
+            self.stop_run_tab(&pending.entry.folder, &pending.name);
             self.request_redraw();
         }
     }
@@ -286,10 +298,14 @@ impl App {
             return false;
         };
         let language = doc.highlighter.language().id;
-        let folder = doc.path.as_deref().and_then(Path::parent);
-        official_debugger(language).is_some()
-            || (self.installed_adapters(folder.unwrap_or(Path::new(""))))
-                .any(|adapter| adapter.debugs(language) && (adapter.official || folder.is_some()))
+        let Some(folder) = doc.path.as_deref().and_then(Path::parent) else {
+            return false;
+        };
+        match self.file_debugger(folder, language) {
+            FileDebugger::Disabled | FileDebugger::None => false,
+            FileDebugger::Missing(name) => self.debugger_plugin(name, Some(language)).is_some(),
+            _ => true,
+        }
     }
 
     /// 能否开始或继续调试：程序运行途中或正在执行调试前构建时不能。
@@ -309,17 +325,15 @@ impl App {
         let workspace = self.editor.workspace.as_ref();
         let folder = (workspace.and_then(|workspace| workspace.folder_of(path)))
             .or_else(|| path.parent())?;
-        let (name, program) = (self.installed_adapters(folder))
-            .filter(|adapter| adapter.debugs(language))
-            .find_map(|adapter| {
-                Some((&adapter.declared.name, adapter.declared.program.clone()?))
-            })?;
-        let program = winc_config::Json::String(program);
+        let FileDebugger::File(name, program) = self.file_debugger(folder, language) else {
+            return None;
+        };
+        let program = winc_config::Json::String(program.to_owned());
         Some(DebugEntry {
             folder: folder.to_path_buf(),
             config: DebugConfig {
                 name: winc_editor::display_name(path).into_owned(),
-                adapter: name.clone(),
+                adapter: name.to_owned(),
                 attach: false,
                 build: None,
                 command: None,
@@ -364,13 +378,17 @@ impl App {
 
     /// 返回选中的配置在 [`App::debug_choices`] 中的下标，没有可用的配置时返回 `None`。
     pub(crate) fn debug_choice(&self, choices: &[DebugEntry]) -> Option<usize> {
-        let chosen = self.debug.selected.as_ref().and_then(|(folder, name)| {
-            choices.iter().position(|entry| match name.as_str() {
-                "" => entry.file,
-                name => !entry.file && entry.folder == *folder && entry.config.name == name,
-            })
-        });
-        chosen.or_else(|| (!choices.is_empty()).then_some(0))
+        let Some((folder, name)) = &self.debug.selected else {
+            return (!choices.is_empty()).then_some(0);
+        };
+        // 停用当前文件的调试器或删除项目配置后，不能回退到其他调试目标。
+        choices.iter().position(|entry| {
+            if name.is_empty() {
+                entry.file
+            } else {
+                !entry.file && entry.folder == *folder && entry.config.name == *name
+            }
+        })
     }
 
     /// 选中第 `index` 个调试配置。
@@ -452,36 +470,35 @@ impl App {
         if self.debugging() || self.debug_building() || !self.debug_enabled() {
             return;
         }
-        let found = (self.editor.documents.iter())
-            .position(|doc| target.is_some() && doc.path == target && doc.title.is_none());
+        let doc = target.as_ref().and_then(|file| {
+            self.editor
+                .documents
+                .iter()
+                .find(|doc| doc.path.as_ref() == Some(file) && doc.title.is_none())
+        });
         // 等待插件安装期间用户关闭了请求调试的目标文件，不再误启动其他配置或生成配置。
-        if waited && target.is_some() && found.is_none() {
+        if waited && target.is_some() && doc.is_none() {
             return;
         }
-        let language = found.map(|i| self.editor.documents[i].highlighter.language().id);
-        let folder = target.as_deref().and_then(Path::parent);
-        // 选用配置文件中的配置时，由打开会话的一步安装它的适配器。
-        let chosen = self.debug.selected.as_ref();
-        if let Some(language) = language
-            && (self.debug.entries.is_empty() || chosen.is_some_and(|(_, name)| name.is_empty()))
-            && !(self.installed_adapters(folder.unwrap_or(Path::new(""))))
-                .any(|adapter| adapter.debugs(language))
-            && let Some(debugger) = official_debugger(language)
-            && !(self.installed_adapters(folder.unwrap_or(Path::new(""))))
-                .any(|adapter| adapter.declared.name == debugger.name)
-        {
-            if self.await_official_debugger(|one| one.languages.contains(&language), waited) {
-                self.wait_for_adapters(|app| app.start_loaded_debug(target, true));
-            } else {
-                self.offer_debugger_plugin(debugger.name, Some(language));
-            }
-            return;
-        }
-        let doc = found.map(|i| &self.editor.documents[i]);
+        // 已选中的项目配置有自己的类型，与当前文件的语言设置无关。
         let choices = self.debug_choices_for(doc);
         let Some(mut entry) = (self.debug_choice(&choices)).map(|index| choices[index].clone())
         else {
-            if !self.draft_debug_config(doc.and_then(|d| d.path.clone())) {
+            if self
+                .debug
+                .selected
+                .as_ref()
+                .is_some_and(|(_, name)| !name.is_empty())
+            {
+                // 有其他候选时必须显式重选，连按启动也不能运行第一项。列表为空时
+                // 没有可选项，允许下次从当前文件重新生成配置。
+                if choices.is_empty() {
+                    self.debug.selected = None;
+                }
+                self.notify(NoticeKind::Warning, t!("debug-selection-missing"));
+            } else if let (Some(doc), Some(file)) = (doc, target) {
+                self.prepare_debug_file(file, doc.highlighter.language(), waited);
+            } else {
                 self.notify_nothing_to_debug();
             }
             return;
@@ -559,34 +576,79 @@ impl App {
             Some(command) => {
                 let name = t!("debug-build-tab", name = entry.config.name.as_str());
                 let folder = entry.folder.clone();
-                self.debug.building = Some((entry, name.clone()));
+                self.debug.building = Some(PendingLaunch {
+                    entry,
+                    name: name.clone(),
+                    terminal: false,
+                });
                 self.run_debug_build(&folder, name, command);
             }
-            None => self.open_debug_session(entry, false),
+            None => self.open_debug_session(entry, false, None),
         }
     }
 
-    /// 终端标签 `id` 中的程序以 `code` 退出：是开始调试之前的构建且成功时开始调试。
-    pub(in crate::app) fn debug_build_exited(&mut self, id: u16, code: i32) {
-        let Some((entry, name)) = &self.debug.building else {
+    /// 返回被调试的程序读写的、由 Winc 打开的终端标签的目录和名字，会话正在结束时没有。
+    fn held_terminal(&self) -> Option<(PathBuf, String)> {
+        let session = self.debug.sessions.first()?;
+        let name = session.terminal.as_ref()?;
+        (session.held && session.state != State::Ending)
+            .then(|| (session.entry.folder.clone(), name.clone()))
+    }
+
+    /// 终端标签 `id` 的标题是 `title`：是为被调试的程序打开的终端给出的设备路径时开始调试。
+    pub(in crate::app) fn debug_terminal_ready(&mut self, id: u16, title: &str) {
+        let Some(pending) = &self.debug.building else {
             return;
         };
-        let (folder, name) = (entry.folder.clone(), name.clone());
+        if !pending.terminal || !title.starts_with("/dev/") {
+            return;
+        }
+        let (folder, name) = (pending.entry.folder.clone(), pending.name.clone());
+        if self.is_run_tab(id, &folder, &name)
+            && let Some(pending) = self.debug.building.take()
+        {
+            self.open_debug_session(pending.entry, false, Some((title, &name)));
+            // 会话没有开始时关闭终端。
+            if !self.debugging() {
+                self.stop_run_tab(&folder, &name);
+            }
+        }
+    }
+
+    /// 终端标签 `id` 中的程序以 `code` 退出：是开始调试之前的构建且成功时开始调试，是被调试的程序
+    /// 读写的终端时结束调试。
+    pub(in crate::app) fn debug_build_exited(&mut self, id: u16, code: i32) {
+        if let Some((folder, name)) = self.held_terminal()
+            && self.is_run_tab(id, &folder, &name)
+        {
+            return self.stop_debugging();
+        }
+        let Some(pending) = &self.debug.building else {
+            return;
+        };
+        let (folder, name) = (pending.entry.folder.clone(), pending.name.clone());
         if !self.is_run_tab(id, &folder, &name) {
             return;
         }
-        if let Some((entry, _)) = self.debug.building.take()
+        if let Some(pending) = self.debug.building.take()
             && code == 0
+            && !pending.terminal
             && self.debug_enabled()
         {
-            self.open_debug_session(entry, false);
+            self.open_debug_session(pending.entry, false, None);
         }
     }
 
-    /// 开始调试之前的构建所在的终端已关闭或断开时，不再等待它退出。
+    /// 开始调试之前的构建所在的终端已关闭或断开时，不再等待它退出。被调试的程序读写的终端已关闭时
+    /// 结束调试。
     pub(in crate::app) fn drop_lost_debug_build(&mut self) {
-        if let Some((entry, name)) = &self.debug.building
-            && !self.run_tab_pending(&entry.folder, name)
+        if let Some((folder, name)) = self.held_terminal()
+            && !self.run_tab_pending(&folder, &name)
+        {
+            self.stop_debugging();
+        }
+        if let Some(pending) = &self.debug.building
+            && !self.run_tab_pending(&pending.entry.folder, &pending.name)
         {
             self.debug.building = None;
             self.request_redraw();
@@ -594,8 +656,13 @@ impl App {
     }
 
     /// 启动适配器，打开调试面板。没有适配器时等待或提示安装提供它的官方插件，`waited` 表示已经等过
-    /// 安装。
-    fn open_debug_session(&mut self, entry: DebugEntry, waited: bool) {
+    /// 安装。启动参数需要设备路径时先打开终端，`terminal` 是打开后得到的设备路径和标签名。
+    fn open_debug_session(
+        &mut self,
+        entry: DebugEntry,
+        waited: bool,
+        terminal: Option<(&str, &str)>,
+    ) {
         if self.debugging() || self.debug_building() || !self.debug_enabled() {
             return;
         }
@@ -603,14 +670,12 @@ impl App {
             return;
         }
         let name = entry.config.adapter.clone();
-        let found = (self.installed_adapters(&entry.folder))
-            .find(|adapter| adapter.declared.name == name)
-            .cloned();
+        let found = self.resolve_debug_adapter(&entry.folder, &name);
         let Some(mut adapter) = found else {
             if !self.adapters_settled() {
-                self.wait_for_adapters(move |app| app.open_debug_session(entry, waited));
+                self.wait_for_adapters(move |app| app.open_debug_session(entry, waited, None));
             } else if self.await_official_debugger(|debugger| debugger.name == name, waited) {
-                self.wait_for_adapters(|app| app.open_debug_session(entry, true));
+                self.wait_for_adapters(|app| app.open_debug_session(entry, true, None));
             } else {
                 let active = self
                     .editor
@@ -621,15 +686,42 @@ impl App {
             return;
         };
         adapter.interpreter = Arc::default();
-        let Some(arguments) = launch_arguments(&adapter, &entry) else {
+        let console = adapter
+            .declared
+            .terminal_on(host_platform(&entry.folder))
+            .filter(|_| !entry.config.attach);
+        let device = console
+            .is_some_and(|console| console.values().any(|value| uses(value, &["${terminal}"])));
+        // 参数不含设备路径时由适配器请求在终端中启动程序。
+        let path = terminal.map(|(path, _)| path).or((!device).then_some(""));
+        let used = console.zip(path);
+        let Some(arguments) = launch_arguments(&adapter, &entry, used) else {
             self.notify(NoticeKind::Info, t!("debug-no-file"));
             return;
         };
+        if device && terminal.is_none() {
+            let name = debuggee_tab(&entry);
+            if self.hold_debug_terminal(&entry.folder, name.clone()) {
+                self.debug.building = Some(PendingLaunch {
+                    entry,
+                    name,
+                    terminal: true,
+                });
+                return;
+            }
+        }
         match self.connect_debugger(&adapter, &entry) {
             Ok(client) => {
                 self.debug.console.clear();
                 self.set_debug_scroll(winc_layout::DebugPane::Console, 0.0);
-                let session = Session::new(client, entry, adapter, arguments);
+                let plain = (used.is_some() && !device)
+                    .then(|| launch_arguments(&adapter, &entry, None))
+                    .flatten()
+                    .filter(|plain| *plain != arguments);
+                let mut session = Session::new(client, entry, adapter, arguments);
+                session.plain = plain;
+                session.held = terminal.is_some();
+                session.terminal = terminal.map(|(_, name)| name.to_owned());
                 self.debug.sessions = vec![session];
                 self.show_debug_tab();
             }
@@ -642,8 +734,7 @@ impl App {
 
     /// 返回文件 `file` 所属的项目目录，由配置 `entry` 的适配器声明的标记确定。
     fn debug_file_root(&self, entry: &DebugEntry, file: &Path) -> Option<PathBuf> {
-        let adapter = (self.installed_adapters(&entry.folder))
-            .find(|adapter| adapter.declared.name == entry.config.adapter)?;
+        let adapter = self.installed_debug_adapter(&entry.folder, &entry.config.adapter)?;
         project_root(&adapter.declared.root_markers, file, None)
     }
 
@@ -658,61 +749,6 @@ impl App {
             t!("debug-no-adapter", name = name, plugin = plugin),
             NoticeAction::InstallLanguagePlugin(plugin),
         );
-    }
-
-    /// 说明没有可以调试的内容，列出可以直接调试文件的语言和可以生成配置的语言。
-    pub(super) fn notify_nothing_to_debug(&mut self) {
-        let folder = self.editor.root().unwrap_or(Path::new(""));
-        let (mut files, mut native): (Vec<&'static str>, Vec<&'static str>) = Default::default();
-        for official in official_debuggers() {
-            for &id in official.languages {
-                let list = if official.native {
-                    &mut native
-                } else {
-                    &mut files
-                };
-                list.push(id);
-            }
-        }
-        for adapter in self.installed_adapters(folder) {
-            let list = match (&adapter.declared.program, adapter.declared.native) {
-                (Some(_), _) => &mut files,
-                (None, true) => &mut native,
-                (None, false) => continue,
-            };
-            for &id in &adapter.languages {
-                if !list.contains(&id) {
-                    list.push(id);
-                }
-            }
-        }
-        let joined = |ids: &[&'static str], last: fn(&str, &str) -> String| {
-            let names: Vec<_> = ids.iter().map(|id| self.debug_language_name(id)).collect();
-            match names.as_slice() {
-                [] => String::new(),
-                [name] => (*name).to_owned(),
-                [head @ .., name] => last(&head.join(t!("common-list-separator")), name),
-            }
-        };
-        let files = joined(&files, |head, last| {
-            t!("debug-list-or", head = head, last = last)
-        });
-        let native = joined(&native, |head, last| {
-            t!("debug-list-and", head = head, last = last)
-        });
-        let message = match (files.is_empty(), native.is_empty()) {
-            (false, false) => t!("debug-no-configuration", files = files, native = native),
-            (false, true) => t!("debug-no-configuration-files", files = files),
-            (true, _) => t!("debug-no-configuration-plain").to_owned(),
-        };
-        self.notify(NoticeKind::Info, message);
-    }
-
-    /// 返回标识为 `id` 的语言显示的名字。
-    fn debug_language_name(&self, id: &'static str) -> &'static str {
-        let language = winc_syntax::by_id(id);
-        let language = language.or_else(|| self.contributions()?.files.by_id(id));
-        language.map_or(id, |language| language.name)
     }
 
     /// 结束调试或之前的构建：先请适配器结束程序，再次执行时不再等待。
@@ -757,3 +793,6 @@ impl App {
         self.request_redraw();
     }
 }
+
+#[cfg(test)]
+mod tests;

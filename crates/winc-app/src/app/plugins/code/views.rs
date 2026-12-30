@@ -23,7 +23,7 @@ mod vector;
 pub(super) mod wire;
 
 use super::*;
-use crate::app::plugins::pages::{DocumentSpec, NodeKind, PluginPage};
+use crate::app::plugins::pages::{DocumentSpec, NodeKind, PluginPage, SpanColor};
 use geometry::{Book, Port};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -90,6 +90,7 @@ pub(super) fn capability() -> Json {
         string("links"),
         string("annotations"),
         string("sourceMap"),
+        string("background"),
     ];
     Json::object([
         ("version", number(1)),
@@ -103,6 +104,7 @@ pub(super) fn capability() -> Json {
                 string("svg"),
             ]),
         ),
+        ("tools", Json::Array(objects::TOOLS.map(string).to_vec())),
         (
             "limits",
             Json::object([
@@ -539,7 +541,11 @@ pub(crate) enum Status {
 /// 一次裁剪绘制中的纸张、图块或文字标记。
 pub(crate) enum Paint<'a> {
     /// 纸张，或者尚未绘制图块的图片。
-    Page { picture: bool },
+    Page {
+        picture: bool,
+        /// 插件给出的底色。
+        background: Option<SpanColor>,
+    },
     /// 不可变像素。
     Pixels(&'a winc_preview::image::Pixels),
     /// 选区、普通匹配或当前匹配。
@@ -762,13 +768,17 @@ impl App {
         let max = m.port.max;
         page.view.sync_offset(id, scroll, max, false);
         let picture = book.picture;
-        let mut put = |r, p: Option<&winc_preview::image::Pixels>| {
-            draw(r, p.map_or(Paint::Page { picture }, Paint::Pixels))
+        let mut put = |r, p: Option<&winc_preview::image::Pixels>, background| {
+            let page = Paint::Page {
+                picture,
+                background,
+            };
+            draw(r, p.map_or(page, Paint::Pixels))
         };
         let replacing = m.port.fallback.is_some();
-        m.raster(&mut views.cache, |_, r, p| {
+        m.raster(&mut views.cache, |r, p, paper| {
             if !replacing {
-                put(r, p)
+                put(r, p, paper)
             }
         });
         m.visible.extend_from_slice(&m.port.visible);

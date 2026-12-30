@@ -21,7 +21,7 @@ use std::rc::Rc;
 
 use winc_core::text::{CellRule, EditBuffer, MAX_LINE_CHARS};
 use winc_core::wrap::{self, Breaks};
-use winc_core::{Lines, Selection};
+use winc_core::{EditKind, History, Lines, Selection};
 
 use crate::document::Document;
 use crate::document::content::Content;
@@ -52,6 +52,15 @@ impl Fold {
             end,
             head: text.line_end(start),
             tail: text.line_end(end),
+        }
+    }
+
+    fn shifted(self, chars: isize, lines: isize) -> Self {
+        Self {
+            start: self.start.saturating_add_signed(lines),
+            end: self.end.saturating_add_signed(lines),
+            head: self.head.saturating_add_signed(chars),
+            tail: self.tail.saturating_add_signed(chars),
         }
     }
 }
@@ -796,33 +805,55 @@ impl Folds {
     /// 按一处修改调整折叠块的位置和行号，并移除修改跨越边界的块。
     ///
     /// 修改是在 `start`（字符偏移）处删除 `removed` 个字符并插入 `inserted`，行数增加 `lines`
-    /// 行（减少时为负）。不按位置重新查找行号：全部折叠后块数可达数万个，
-    /// 输入一个字符时不能遍历全部块。
-    fn edit(&mut self, start: usize, removed: usize, inserted: &str, lines: isize) {
+    /// 行（减少时为负）。全部折叠后块数可达数万个，按偏移量移动，避免逐块查询文本行号。
+    fn edit(
+        &mut self,
+        start: usize,
+        removed: usize,
+        inserted: &str,
+        lines: isize,
+        copy: Option<(usize, bool)>,
+    ) {
         // 文本修改后筛选出的行号不再对应，待重新搜索完成后再按新的结果筛选。
         self.filter.clear();
         let end = start + removed;
         let delta = inserted.chars().count() as isize - removed as isize;
-        let shift = |pos: usize| pos.saturating_add_signed(delta);
         let breaks = inserted.contains(['\n', '\r']);
+        // 向下复制在末行行尾插入，向上复制在首行行首插入。只复制整块落在行范围内的折叠。
+        let mut copies = Vec::new();
+        if let Some((line, down)) = copy
+            && lines > 0
+        {
+            let count = lines as usize;
+            let last = if down { line } else { line + count - 1 };
+            let first = self.list.partition_point(|f| f.start + count <= last);
+            for &f in self.list[first..].iter().take_while(|f| f.start <= last) {
+                if f.end <= last {
+                    copies.push(if down { f.shifted(delta, lines) } else { f });
+                }
+            }
+        }
         self.list.retain_mut(|f| {
-            if end < f.head || (end == f.head && !breaks) {
+            if end < f.head || (end == f.head && (!breaks || matches!(copy, Some((_, false))))) {
                 // 修改位于块的第一行或其上方。
-                f.head = shift(f.head);
-                f.tail = shift(f.tail);
-                // 修改都在第一行的行尾之前，增减的行都在该行之上。
-                f.start = f.start.saturating_add_signed(lines);
-                f.end = f.end.saturating_add_signed(lines);
+                *f = f.shifted(delta, lines);
+                true
+            } else if start == f.tail && matches!(copy, Some((_, true))) {
+                // 在原块末尾复制或撤销时，副本所在的行不属于原块。
                 true
             } else if start > f.head && end <= f.tail {
                 // 修改位于被折叠的行内部。
-                f.tail = shift(f.tail);
+                f.tail = f.tail.saturating_add_signed(delta);
                 f.end = f.end.saturating_add_signed(lines);
                 f.end > f.start
             } else {
                 start > f.tail
             }
         });
+        if let Some(first) = copies.first() {
+            let at = self.list.partition_point(|f| f.start < first.start);
+            self.list.splice(at..at, copies);
+        }
     }
 
     /// 文本修改后重新计算不显示的行和 `wrapped`。
@@ -844,27 +875,50 @@ impl Folds {
 /// 修改文本时一并移动折叠块、书签和显示整行的行的位置，并跟踪语言服务器所需的改动。
 pub(crate) struct Tracked<'a> {
     /// 被修改的文本。
-    pub text: &'a mut Content,
+    text: &'a mut Content,
     /// 需要随修改移动的折叠状态。
-    pub folds: &'a mut Folds,
+    folds: &'a mut Folds,
     /// 需要随修改移动的书签。
-    pub bookmarks: &'a mut Bookmarks,
+    bookmarks: &'a mut Bookmarks,
     /// 需要随修改移动的显示整行的行。
-    pub whole: &'a mut WholeLines,
+    whole: &'a mut WholeLines,
     /// 需要随修改移动的模态编辑层的标记与修改列表。
-    pub marks: &'a mut Marks,
+    marks: &'a mut Marks,
     /// 需要随修改移动的、其他窗格里的视图状态。
-    pub parked: &'a mut crate::document::Parked,
+    parked: &'a mut crate::document::Parked,
     /// 随修改记录同步范围并移动诊断的状态。文档未接入语言服务器时为 `None`。
-    pub lsp: &'a mut Option<Box<crate::document::lsp::Attached>>,
+    lsp: &'a mut Option<Box<crate::document::lsp::Attached>>,
     /// 需要随修改移动的内联提示与颜色色块。
-    pub inlays: &'a mut Inlays,
+    inlays: &'a mut Inlays,
     /// 运行命令得到的诊断，随修改移动。没有时为 `None`。
-    pub run: &'a mut Option<Box<crate::document::diagnostics::RunDiagnostics>>,
+    run: &'a mut Option<Box<crate::document::diagnostics::RunDiagnostics>>,
     /// 活动片段使用的修改记录。
-    pub snippet: &'a mut Option<Vec<crate::snippet::Edit>>,
+    snippet: &'a mut Option<Vec<crate::snippet::Edit>>,
+    /// 修改所属事务的类别，复制行时用于跟踪折叠块。
+    kind: EditKind,
     /// 其后还有同一批的修改：为真时不调用 [`settle`]，由调用方在整批结束后调用一次。
-    pub hold: bool,
+    hold: bool,
+}
+
+impl Document {
+    /// 分开借用跟踪修改的文本与撤销栈。批量编辑时传入 `hold`，最后统一调用 [`settle`]。
+    pub(crate) fn tracked(&mut self, kind: EditKind, hold: bool) -> (Tracked<'_>, &mut History) {
+        let text = Tracked {
+            text: &mut self.text,
+            folds: &mut self.folds,
+            bookmarks: &mut self.bookmarks,
+            whole: &mut self.whole,
+            marks: &mut self.marks,
+            parked: &mut self.parked,
+            lsp: &mut self.lsp,
+            inlays: &mut self.inlays,
+            run: &mut self.run,
+            snippet: &mut self.snippet_edits,
+            kind,
+            hold,
+        };
+        (text, &mut self.history)
+    }
 }
 
 impl Drop for Tracked<'_> {
@@ -925,61 +979,57 @@ impl EditBuffer for Tracked<'_> {
             });
         }
         let before = self.text.line_count();
-        // 书签和显示整行的行需要修改所在的行范围，该范围必须在修改之前计算。
+        // 折叠、书签和各窗格的自动换行共用修改前的行范围，没有要跟踪的状态时不查行号。
         let marked = !self.bookmarks.is_empty() || self.whole.tracks();
-        let (start_line, end_line, whole_lines) = if !marked {
-            (0, 0, false)
-        } else {
-            let end = (start + removed).min(self.text.end_pos());
-            (
-                self.text.line_of(start),
-                self.text.line_of(end),
-                (removed > 0 || inserted.ends_with(['\n', '\r']))
-                    && self.text.line_start(self.text.line_of(start)) == start
-                    && self.text.line_start(self.text.line_of(end)) == end,
-            )
+        let parked = !self.parked.is_empty();
+        let wrap = self.folds.wrap.is_some();
+        let copy = match self.kind {
+            EditKind::CopyLines { down } if !self.folds.list.is_empty() => Some(down),
+            _ => None,
         };
-        // 自动换行需要重新计算受影响的行。
-        let wrap_lines = self.folds.wrap.is_some().then(|| {
+        let (first, last, whole_lines) = if marked || parked || wrap || copy.is_some() {
             let end = (start + removed).min(self.text.end_pos());
-            (self.text.line_of(start), self.text.line_of(end))
-        });
+            let first = self.text.line_of(start);
+            let last = if start == end {
+                first
+            } else {
+                self.text.line_of(end)
+            };
+            let whole = marked
+                && (removed > 0 || inserted.ends_with(['\n', '\r']))
+                && self.text.line_start(first) == start
+                && self.text.line_start(last) == end;
+            (first, last, whole)
+        } else {
+            (0, 0, false)
+        };
         if !self.marks.is_empty() {
             self.marks.edit(&*self.text, start, removed, inserted);
         }
-        let parked_lines = (!self.parked.is_empty()).then(|| {
-            let first = self.text.line_of(start);
-            let last = self
-                .text
-                .line_of((start + removed).min(self.text.end_pos()));
-            (first, last)
-        });
         self.text.replace(start, removed, inserted);
-        let after = self.text.line_count();
+        let delta = self.text.line_count() as isize - before as isize;
         if !self.folds.is_empty() {
-            self.folds
-                .edit(start, removed, inserted, after as isize - before as isize);
+            self.folds.edit(
+                start,
+                removed,
+                inserted,
+                delta,
+                copy.filter(|_| delta != 0).map(|down| (first, down)),
+            );
         }
-        let delta = after as isize - before as isize;
-        self.bookmarks
-            .edit(start_line, end_line, delta, whole_lines);
         if marked {
-            (self.whole).edit(start_line, end_line, delta, whole_lines);
+            self.bookmarks.edit(first, last, delta, whole_lines);
+            self.whole.edit(first, last, delta, whole_lines);
         }
-        if let Some((first, old_last)) = wrap_lines {
-            let new_last = old_last.saturating_add_signed(delta);
-            let lines = (first, old_last, new_last);
-            let inlays = Some(&*self.inlays);
-            self.folds
-                .edit_wrap(&*self.text, lines, (&*self.whole, inlays));
+        let lines = (first, last, last.saturating_add_signed(delta));
+        let layout = (&*self.whole, Some(&*self.inlays));
+        if wrap {
+            self.folds.edit_wrap(&*self.text, lines, layout);
         }
-        if let Some((first, old_last)) = parked_lines {
+        if parked {
             self.parked
                 .edit(start, removed, inserted.chars().count(), (first, delta));
-            let lines = (first, old_last, old_last.saturating_add_signed(delta));
-            let inlays = Some(&*self.inlays);
-            self.parked
-                .edit_wraps(&*self.text, lines, (&*self.whole, inlays));
+            self.parked.edit_wraps(&*self.text, lines, layout);
         }
     }
 

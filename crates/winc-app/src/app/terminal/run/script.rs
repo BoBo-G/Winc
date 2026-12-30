@@ -159,15 +159,7 @@ impl App {
         let ws = self.editor.workspace.as_ref();
         let folder = ws.and_then(|ws| ws.folder_of(path)).unwrap_or(root);
         let config = script_config(path, folder, kind, (windows, direct))?;
-        Some(RunEntry {
-            folder: folder.to_path_buf(),
-            config,
-            plugin: None,
-            debug: false,
-            code: false,
-            detected: false,
-            install: None,
-        })
+        Some(RunEntry::new(folder.to_path_buf(), config))
     }
 
     /// 文件树中的文件 `path` 是否列出「在终端中运行」。

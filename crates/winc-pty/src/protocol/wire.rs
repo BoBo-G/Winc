@@ -203,6 +203,10 @@ impl<'a> Writer<'a> {
                 self.u8(10);
                 self.bytes(url.as_bytes());
             }
+            Event::OpenStdin(path) => {
+                self.u8(11);
+                self.bytes(path);
+            }
         }
     }
 
@@ -656,6 +660,7 @@ impl<'a> Reader<'a> {
             }),
             9 => Event::Graphics(self.graphics()?),
             10 => Event::OpenUrl(self.string()?),
+            11 => Event::OpenStdin(self.bytes()?.to_vec()),
             _ => return Err(DecodeError("未知的事件")),
         })
     }

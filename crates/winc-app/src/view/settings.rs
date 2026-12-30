@@ -6,6 +6,7 @@
 mod keys;
 mod plugins;
 mod themes;
+mod title;
 
 pub(crate) use plugins::CachedMdLayout;
 use themes::draw_theme_grid;
@@ -18,6 +19,7 @@ use super::*;
 use crate::app::DialogCache;
 use crate::app::Focus;
 use crate::icons::Direction;
+use title::draw_setting_title;
 use winc_config::ThemeChoice;
 use winc_i18n::t;
 use winc_layout::{
@@ -138,6 +140,10 @@ fn draw_dialog(app: &mut App, frame: &mut Frame<'_>, layout: &SettingsLayout) {
 
 /// 绘制设置两栏内的搜索框、分类导航、标题栏与正文内容（卡片模式与独立窗口共用）。
 fn draw_dialog_contents(app: &mut App, frame: &mut Frame<'_>, layout: &SettingsLayout) {
+    // 滚动时可以只重画设置卡片，必须同时更新随名称移动的点击位置。
+    app.hits.setting_issues.clear();
+    app.hits.reset_links.clear();
+    app.hits.install_links.clear();
     let search_caret = draw_search(app, frame, layout);
     frame.within(layout.nav_body, |frame| draw_nav(app, frame, layout));
     // 分类放不下时，列表右侧的滚动条与正文的相同：滚动时或鼠标移到右边缘时显示。
@@ -170,6 +176,7 @@ fn draw_dialog_contents(app: &mut App, frame: &mut Frame<'_>, layout: &SettingsL
     if caret.is_some() {
         app.ime.cursor = caret;
     }
+    title::draw_tips(app, frame, layout);
 }
 
 fn draw_search(app: &mut App, frame: &mut Frame<'_>, layout: &SettingsLayout) -> Option<Rect> {
@@ -200,21 +207,14 @@ fn draw_search_box(
 
 /// 绘制分类栏：每项一个图标加名称，行样式与文件树的行相同：当前页铺选中底色，悬停的项铺淡底色。
 fn draw_nav(app: &App, frame: &mut Frame<'_>, layout: &SettingsLayout) {
+    // 分类高度按各模块的动画收放，图标和文字按整行高度居中、淡入淡出。
+    let opacity = app
+        .motion
+        .module_fx
+        .settings_nav(layout.modules, crate::app::animation::Presence::opacity);
     for &(page, row) in &layout.pages {
-        // 「Git」「终端」「远程」随各自的模块、「调试」随终端模块淡入淡出（`App::track_modules`），
-        // 高度在布局中按显示比例收放；图标和文字仍按整行的高度居中，不随高度挤压。
-        let opacity = match page {
-            SettingsPage::Terminal | SettingsPage::Debug => app
-                .motion
-                .module_fx
-                .terminal
-                .opacity(app.terminal_enabled()),
-            SettingsPage::Git => app.motion.module_fx.git.opacity(app.git_enabled()),
-            SettingsPage::Remote => app.motion.module_fx.remote.opacity(app.remote_enabled()),
-            _ => 1.0,
-        };
         let full = Rect::new(row.x, row.y, row.w, SETTINGS_NAV_ROW);
-        frame.with_opacity(opacity, |frame| {
+        frame.with_opacity(opacity.for_page(page, 1.0), |frame| {
             draw_nav_row(app, frame, layout, page, row, full);
         });
     }
@@ -256,6 +256,7 @@ fn draw_nav_row(
         SettingsPage::Remote => icons::remote(frame, icon, p.text, layout.nav),
         SettingsPage::Modules => icons::modules(frame, icon, p.text, layout.nav),
         SettingsPage::Keys => icons::keyboard(frame, icon, p.text, layout.nav),
+        SettingsPage::Advanced => icons::gear(frame, icon, p.text, layout.nav),
         SettingsPage::About => icons::about(frame, icon, p.text, layout.nav),
     }
     let color = p.text;
@@ -304,7 +305,7 @@ fn draw_header(app: &App, frame: &mut Frame<'_>, layout: &SettingsLayout) {
         draw_button(frame, p, close, layout.card, hovered, false);
         icons::close(frame, center(close), 7.0, p.text_muted, close);
     }
-    if app.is_settings_window() && app.settings.scroll > 0.5 {
+    if app.is_settings_window() && layout.scroll > 0.5 {
         let (x, y) = (header.x, header.bottom() - 1.0);
         frame.rect(Rect::new(x, y, layout.card.right() - x, 1.0), p.separator);
     }
@@ -327,6 +328,11 @@ fn draw_body(app: &mut App, frame: &mut Frame<'_>, layout: &SettingsLayout) -> O
         return None;
     }
 
+    // 主项和后面的分组保持正常亮度，子项在展开的区域内渐显，收起时原路淡出。
+    let opacity = |y: f32| match layout.reveal {
+        Some((_, share)) if layout.revealing(y) => crate::app::animation::stage(share, 0.05, 0.95),
+        _ => 1.0,
+    };
     for (rect, title) in &layout.headings {
         ui_text_small(
             frame,
@@ -334,15 +340,17 @@ fn draw_body(app: &mut App, frame: &mut Frame<'_>, layout: &SettingsLayout) -> O
             rect.x,
             *rect,
             title,
-            p.text_dim,
+            p.text_dim.alpha(p.text_dim.a * opacity(rect.y)),
             rect.intersect(body),
         );
     }
     for &group in &layout.groups {
-        frame.rect_clipped(group, RADIUS_CARD, p.group_bg, body);
+        let color = p.group_bg.alpha(p.group_bg.a * opacity(group.y));
+        frame.rect_clipped(group, RADIUS_CARD, color, body);
     }
     for &line in &layout.separators {
-        frame.rect_clipped(line, 0.0, p.separator, body);
+        let color = p.separator.alpha(p.separator.a * opacity(line.y));
+        frame.rect_clipped(line, 0.0, color, body);
     }
 
     let mut caret = None;
@@ -350,7 +358,17 @@ fn draw_body(app: &mut App, frame: &mut Frame<'_>, layout: &SettingsLayout) -> O
         if row.row.bottom() < body.y || row.row.y > body.bottom() {
             continue;
         }
-        let row_caret = if !layout.searching && !app.setting_editable(row.setting) {
+        let row_caret = if let Some((area, _)) = layout.reveal
+            && layout.revealing(row.row.y)
+        {
+            let clip = area.intersect(body);
+            // 和侧栏的展开一致，行本身有足够空间后才显示文字和控件。
+            let visible = (area.bottom() - row.row.y) / row.row.h;
+            let alpha = opacity(row.row.y) * crate::app::animation::reveal(visible);
+            frame.within(clip, |frame| {
+                frame.with_opacity(alpha, |frame| draw_row(app, frame, row, clip, false))
+            })
+        } else if !layout.searching && !app.setting_editable(row.setting) {
             frame.with_opacity(0.65, |frame| draw_row(app, frame, row, body, false))
         } else {
             draw_row(app, frame, row, body, layout.searching)
@@ -370,11 +388,11 @@ fn draw_body(app: &mut App, frame: &mut Frame<'_>, layout: &SettingsLayout) -> O
 
     // 窗口太矮、内容放不下时，右侧有一条细滚动条，滚动时或鼠标移到右边缘时显示。
     let page = app.settings.selected.page() as u64;
-    let thumb = settings_thumb(body, app.settings.scroll, layout.max_scroll());
+    let thumb = settings_thumb(body, layout.scroll, layout.max_scroll());
     let look = app.scrollbar_look(
         ScrollArea::Settings,
         page,
-        app.settings.scroll,
+        layout.scroll,
         thumb.map(|_| body),
     );
     if let Some(thumb) = thumb {
@@ -407,6 +425,17 @@ fn draw_row(
     let hovered = app.settings.hover == Some(SettingsPart::Action(row.setting));
     let search_hovered =
         searching && app.settings.hover == Some(SettingsPart::PluginSearchHit(row.setting));
+    if matches!(row.setting, Setting::PluginResetAll(_)) {
+        title::draw_reset_icon(
+            app,
+            frame,
+            row.row,
+            clip,
+            SettingsPart::Action(row.setting),
+            selected,
+        );
+        return None;
+    }
     if action && (hovered || selected || search_hovered) {
         let color = if selected {
             p.selected_inactive
@@ -435,20 +464,6 @@ fn draw_row(
     if plugins::draw_plugin_row(app, frame, row, clip) {
         return None;
     }
-    let plugin_value = app.settings.listed.plugin_value(row.setting);
-    let label = match row.setting {
-        Setting::FormatCommand(id) | Setting::FixCommand(id) | Setting::LspCommand(id, _) => app
-            .editor
-            .find_language(id)
-            .map_or(id, |language| language.name),
-        Setting::GitTrustedRepo(i) => app
-            .settings
-            .listed
-            .git_trusted_repos
-            .get(i)
-            .map_or("", |(name, _)| name.as_str()),
-        _ => plugin_value.map_or_else(|| row.setting.label(), |value| value.title.as_str()),
-    };
     let indent = if searching
         && matches!(
             row.setting,
@@ -460,62 +475,28 @@ fn draw_row(
     };
     let x = row.row.x + SETTINGS_INSET + indent;
     let room = (winc_layout::description_room(row.row, row.control) - indent).max(0.0);
-    let plugin_reset =
-        !searching && plugin_value.is_some() && app.settings.changed.contains(&row.setting);
-    let reset_room = if plugin_reset {
-        frame.measure(Font::ui(app.fonts.ui_small), app.reset_label(row.setting)) + 14.0
-    } else {
-        0.0
-    };
-    let label = if plugin_value.is_some() {
-        ellipsize(frame, label, app.fonts.ui, (room - reset_room).max(0.0))
-    } else {
-        Cow::Borrowed(label)
-    };
-    let show_reset = plugin_value.is_none() || plugin_reset;
-    // 字体名无法识别时，用红色小字写在输入框左侧。
-    let error = match &app.settings.error {
-        Some((setting, error)) if *setting == row.setting => Some(error.clone()),
-        _ => None,
-    };
-    let tall = row.row.h >= SETTINGS_ROW_TALL;
+    let text_line = |line: Rect| Rect::new(x, line.y, room, line.h);
     match row.setting.control() {
-        // 主题的缩略图排满整行，名称是上面的组标题。
+        // 主题和产品预览铺满整行，标题由组名给出。
         SettingControl::ThemeList | SettingControl::Product | SettingControl::Preview => {}
-        _ if tall => {
+        _ if row.row.h >= SETTINGS_ROW_TALL => {
             let (top, bottom) = two_lines(row.row);
-            let end = ui_text(frame, app, x, top, &label, p.text, clip);
-            if show_reset {
-                draw_reset(app, frame, row.setting, (end, top), clip);
-            }
-            let bottom = Rect::new(x, bottom.y, room, bottom.h);
+            draw_setting_title(app, frame, row, text_line(top), clip, searching);
+            let bottom = text_line(bottom);
             match row.setting {
-                // 编辑时用确认提示或错误原因代替设置说明。
+                // 命令提交方式仍在编辑时提示，错误原因由名称旁的感叹号显示。
                 Setting::FormatCommand(_)
                 | Setting::FixCommand(_)
                 | Setting::LspCommand(..)
                 | Setting::Proxy
-                    if editing || (row.setting == Setting::Proxy && error.is_some()) =>
+                    if editing =>
                 {
-                    let (hint, color) = match &error {
-                        Some(error) => (error.as_str(), p.error),
-                        None => (t!("settings-command-edit-hint"), p.text_muted),
-                    };
+                    let hint = t!("settings-command-edit-hint");
                     let hint = ellipsize(frame, hint, app.fonts.ui_small, room);
-                    ui_text_small(frame, app, x, bottom, &hint, color, clip);
+                    ui_text_small(frame, app, x, bottom, &hint, p.text_muted, clip);
                 }
                 Setting::FormatCommand(_) | Setting::FixCommand(_) | Setting::LspCommand(..) => {
                     draw_tool_detail(app, frame, row.setting, bottom)
-                }
-                // Git 模块开着但用不了：说明换成原因。
-                Setting::GitModule
-                    if app.git_enabled()
-                        && let Some(problem) = &app.git.problem =>
-                {
-                    let cy = bottom.y + bottom.h / 2.0;
-                    icons::warning(frame, (x + 6.0, cy), p.warning, clip);
-                    let text = ellipsize(frame, problem, app.fonts.ui_small, room - 18.0);
-                    ui_text_small(frame, app, x + 18.0, bottom, &text, p.warning, clip);
                 }
                 // 更新：说明换成当前的状态，找到新版本时用强调色。
                 Setting::Updates => {
@@ -547,7 +528,7 @@ fn draw_row(
             }
         }
         _ => {
-            let end = ui_text(frame, app, x, row.row, &label, p.text, clip);
+            let end = draw_setting_title(app, frame, row, text_line(row.row), clip, searching);
             if let Setting::GitTrustedRepo(_) = row.setting
                 && let Some(path) = app.settings.listed.description(row.setting)
             {
@@ -556,19 +537,6 @@ fn draw_row(
                 if path_room >= frame.measure(Font::ui(app.fonts.ui_small), "…") {
                     let shown = ellipsize(frame, &path, app.fonts.ui_small, path_room);
                     ui_text_small(frame, app, path_x, row.row, &shown, p.text_muted, clip);
-                }
-            }
-            if show_reset {
-                draw_reset(app, frame, row.setting, (end, row.row), clip);
-            }
-            if let Some(error) = error {
-                let right = row.control.x - 12.0;
-                let room = (right - end - 16.0 - reset_room).max(0.0);
-                let font = Font::ui(app.fonts.ui_small);
-                if room >= frame.measure(font, "…") {
-                    let error = ellipsize(frame, &error, app.fonts.ui_small, room);
-                    let at = right - frame.measure(font, &error);
-                    ui_text_small(frame, app, at, row.row, &error, p.error, clip);
                 }
             }
         }
@@ -583,6 +551,7 @@ fn draw_row(
         SettingControl::Command => {
             let (text, dim) = match app.settings.tool_row(row.setting) {
                 Some(r) => (r.tool.clone(), r.unset),
+                None if let Setting::DebugLanguage(id) = row.setting => app.debug_choice_text(id),
                 None if row.setting == Setting::Proxy => (app.proxy_text(), false),
                 None if row.setting == Setting::TerminalShell => match app.configured_shell() {
                     Some(shell) => (shell.name, false),
@@ -631,6 +600,8 @@ fn draw_row(
             if matches!(
                 row.setting,
                 Setting::OpenConfig
+                    | Setting::ConfigKey(_)
+                    | Setting::ProjectConfigKey(_)
                     | Setting::OpenProjectConfig
                     | Setting::DefaultApps
                     | Setting::ExportSettings
@@ -640,7 +611,10 @@ fn draw_row(
             ) =>
         {
             let label = match row.setting {
-                Setting::OpenConfig | Setting::OpenProjectConfig => {
+                Setting::OpenConfig
+                | Setting::OpenProjectConfig
+                | Setting::ConfigKey(_)
+                | Setting::ProjectConfigKey(_) => {
                     t!("settings-open-config-button")
                 }
                 Setting::DefaultApps => t!("settings-default-apps-button"),
@@ -785,42 +759,6 @@ fn draw_import_preview(
     }
 }
 
-/// 改过的设置项在名称后面用淡色写「恢复默认」，并记录位置用于悬停和点击。`end`
-/// 是名称的末尾，`line` 是名称所在的一行。鼠标悬停时文字换成强调色。
-fn draw_reset(
-    app: &mut App,
-    frame: &mut Frame<'_>,
-    setting: Setting,
-    (end, line): (f32, Rect),
-    clip: Rect,
-) {
-    if !app.settings.changed.contains(&setting) {
-        return;
-    }
-    let p = &*app.palette;
-    let hovered = app.settings.hover == Some(SettingsPart::Reset(setting));
-    let focused = matches!(setting, Setting::PluginValue(plugin, index, kind, SettingsPage::Plugins)
-        if app.settings.keyboard && app.focus == Focus::Settings
-            && app.settings.selected == Setting::PluginReset(plugin, index, kind));
-    let color = if hovered || focused {
-        p.accent
-    } else {
-        p.text_dim
-    };
-    let x = end + 10.0;
-    let label = app.reset_label(setting);
-    let last = if matches!(setting, Setting::PluginValue(..)) {
-        ui_text_small(frame, app, x, line, label, color, clip)
-    } else {
-        ui_text(frame, app, x, line, label, color, clip)
-    };
-    let hit = Rect::new(x - 4.0, line.y, last - x + 8.0, line.h);
-    if focused {
-        outline(frame, p.accent, hit.inset(0.0, 3.0), RADIUS_ROW, clip);
-    }
-    app.hits.reset_links.push((setting, hit));
-}
-
 /// 绘制「关于」页的链接：右对齐的显示名后跟外链箭头；在应用内打开的更新日志后跟朝右的箭头。
 ///
 /// 悬停时只在内容处铺悬停底色（[`winc_layout::value_area`]），点击范围与之相同。
@@ -956,10 +894,7 @@ fn two_lines(row: Rect) -> (Rect, Rect) {
     (top, bottom)
 }
 
-/// 绘制一种语言名称下方的说明行：工具是如何确定的（指定了命令时为命令本身），其后是警告，
-/// 可安装的工具再跟一个「安装方法…」链接。
-///
-/// 空间不足时先截短前面的说明文本，警告本身放不下时在末尾截短。说明为空时警告从行首开始。
+/// 绘制工具的来源或自定义命令，后面保留「安装方法…」链接。工具警告由名称旁的图标提示。
 fn draw_tool_detail(app: &mut App, frame: &mut Frame<'_>, setting: Setting, line: Rect) {
     let p = &*app.palette;
     let Some(row) = app.settings.tool_row(setting) else {
@@ -971,7 +906,7 @@ fn draw_tool_detail(app: &mut App, frame: &mut Frame<'_>, setting: Setting, line
         Setting::LspCommand(..) => t!("lsp-install"),
         _ => t!("format-install-link"),
     };
-    // 说明、警告、链接之间的间距（逻辑像素）。
+    // 说明和链接之间的间距（逻辑像素）。
     const GAP: f32 = 10.0;
 
     let link_w = if row.install.is_empty() {
@@ -979,22 +914,10 @@ fn draw_tool_detail(app: &mut App, frame: &mut Frame<'_>, setting: Setting, line
     } else {
         GAP + frame.measure(Font::ui(size), link)
     };
-    let gap = if row.detail.is_empty() { 0.0 } else { GAP };
-    let warning = (row.warning.as_ref())
-        .map(|w| ellipsize(frame, w, size, (line.w - gap - 16.0 - link_w).max(0.0)));
-    let warning_w = warning
-        .as_ref()
-        .map_or(0.0, |w| gap + 16.0 + frame.measure(Font::ui(size), w));
-    let room = (line.w - warning_w - link_w).max(0.0);
+    let room = (line.w - link_w).max(0.0);
     let detail = ellipsize(frame, &row.detail, size, room);
     let mut x = ui_text_small(frame, app, line.x, line, &detail, p.text_muted, line);
 
-    if let Some(warning) = &warning {
-        x += gap;
-        let icon = (x + 6.0, icon_center_y(app, line, size) - 0.5);
-        icons::warning(frame, icon, p.warning, line);
-        x = ui_text_small(frame, app, x + 16.0, line, warning, p.warning, line);
-    }
     if !row.install.is_empty() {
         x += GAP;
         let end = ui_text_small(frame, app, x, line, link, p.accent, line);
@@ -1004,6 +927,22 @@ fn draw_tool_detail(app: &mut App, frame: &mut Frame<'_>, setting: Setting, line
             frame.rect_clipped(underline, 0.0, p.accent, line);
         }
         app.hits.install_links.push((setting, hit));
+    }
+}
+
+/// 输入中的数值和文本共用焦点环。校验失败时同时加深轮廓、染浅底色。
+fn draw_input_frame(app: &App, frame: &mut Frame<'_>, setting: Setting, rect: Rect, clip: Rect) {
+    let p = &*app.palette;
+    let invalid = matches!(&app.settings.error, Some((s, _)) if *s == setting);
+    let (ring, width) = if invalid {
+        (p.error, 2.0)
+    } else {
+        (p.accent, 1.5)
+    };
+    frame.rect_clipped(rect.inset(-width, -width), RADIUS_ROW + width, ring, clip);
+    frame.rect_clipped(rect, RADIUS_ROW, p.editor_bg, clip);
+    if invalid {
+        frame.rect_clipped(rect, RADIUS_ROW, p.error.alpha(0.09), clip);
     }
 }
 
@@ -1068,11 +1007,41 @@ fn draw_field(app: &mut App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect
         Setting::Proxy => (None, t!("settings-proxy-placeholder")),
         Setting::AiHeader(name) => (app.config.ai_headers.get(name).cloned(), ""),
         Setting::AddAiHeader => (None, t!("settings-ai-header-placeholder")),
+        Setting::DebugLanguage(_) | Setting::AddDebugAdapter => {
+            (None, t!("settings-debug-adapter-placeholder"))
+        }
+        Setting::EditorFontFeatures => (
+            app.config.editor_font_features.clone(),
+            t!("settings-font-default"),
+        ),
+        Setting::TerminalFontFeatures => (
+            app.config.terminal_font_features.clone(),
+            t!("settings-terminal-font-default"),
+        ),
+        Setting::VimLeader => (
+            app.config
+                .vim_leader
+                .as_deref()
+                .map(|key| if key == " " { "<Space>" } else { key }.to_owned()),
+            "\\",
+        ),
+        Setting::ExternalTerminal => (
+            app.config.external_terminal.clone(),
+            t!("settings-external-terminal-default"),
+        ),
+        Setting::GitWorktreeRoot => (
+            app.config.git_worktree_root.clone(),
+            t!("settings-git-worktree-default"),
+        ),
         Setting::GitPath => (app.config.git_path.clone(), t!("settings-git-path-auto")),
         Setting::LatexPath => (app.config.latex_path.clone(), latex_auto.as_str()),
         Setting::DebugAdapter(name) => (
             app.config.debug_adapters.get(name).cloned(),
-            debug_auto.as_str(),
+            if debug_auto.is_empty() {
+                t!("settings-debug-missing-command")
+            } else {
+                debug_auto.as_str()
+            },
         ),
         Setting::TerminalStartFolder => (
             app.config.terminal_start_folder.clone(),
@@ -1142,13 +1111,7 @@ fn draw_field(app: &mut App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect
     };
 
     if editing {
-        let ring = if matches!(&app.settings.error, Some((s, _)) if *s == row.setting) {
-            p.error
-        } else {
-            p.accent
-        };
-        frame.rect_clipped(rect.inset(-1.5, -1.5), RADIUS_ROW + 1.5, ring, clip);
-        frame.rect_clipped(rect, RADIUS_ROW, p.editor_bg, clip);
+        draw_input_frame(app, frame, row.setting, rect, clip);
 
         let focused = app.focus == Focus::Setting;
         let (setting, mut field) = app.settings.editing.take().expect("刚刚判断过在编辑");
@@ -1171,9 +1134,23 @@ fn draw_field(app: &mut App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect
         frame.rect_clipped(rect, RADIUS_ROW, p.hover, clip);
     }
 
-    // 未设置时显示的「系统默认」「跟随编辑器」是菜单中的一项，与其他取值同色。
+    // 有效的真实默认值（「系统默认」「\\」及插件非空 `default`）保持 `text_muted`；
+    // 纯占位提示和未设置提示使用 `text_dim`，与编辑态占位文本一致。
+    let is_placeholder = configured.is_none()
+        && matches!(
+            row.setting,
+            Setting::PluginValue(..)
+                | Setting::GithubToken
+                | Setting::AiApiKey
+                | Setting::AiModel
+                | Setting::AiReasoningEffort
+        );
     let text = configured.map_or(Cow::Borrowed(placeholder), Cow::Owned);
-    let color = p.text_muted;
+    let color = if is_placeholder {
+        p.text_dim
+    } else {
+        p.text_muted
+    };
     let size = app.fonts.ui;
     // 字体列表只写第一个字体，其后的后备字体以淡色的「+N」计数；字体名放不下时截去末尾，文件
     // 路径从中间截短以保留文件名。
@@ -1196,8 +1173,8 @@ fn draw_field(app: &mut App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect
         ellipsize(frame, main, size, room)
     };
     let w = frame.measure(Font::ui(size), &main) + more_w;
-    // 没有下拉按钮时文字的右缘与组内分隔线的右端对齐。
-    let (right, area) = if font {
+    // 没有下拉或浏览按钮时文字的右缘与组内分隔线的右端对齐。
+    let (right, area) = if font || browse {
         (area.right(), area)
     } else {
         (rect.right() - SETTINGS_GLYPH_PAD, rect)
@@ -1219,8 +1196,9 @@ fn draw_switch(app: &App, frame: &mut Frame<'_>, row: &SettingRow, clip: Rect) {
     let track = row.control;
     let on = if app.switch_on(row.setting) { 1.0 } else { 0.0 };
     // 开启程度：0 为关闭，1 为开启，切换途中从原状态过渡到新状态。
-    let t = match app.settings.switch_slide {
-        Some((setting, clock)) if setting == row.setting => clock.between(1.0 - on, on),
+    let t = match (app.settings.fold_frame().0, app.settings.switch_slide) {
+        (Some(fold), _) if fold.parent == row.setting => fold.share,
+        (_, Some((setting, clock))) if setting == row.setting => clock.between(1.0 - on, on),
         _ => on,
     };
     super::controls::switch(frame, p, track, t, clip);
@@ -1260,12 +1238,15 @@ fn draw_stepper(
         }
     }
 
-    if let Some((setting, mut field)) = (app.settings.editing).take_if(|(s, _)| *s == row.setting) {
+    if let Some((setting, mut field)) = app.settings.editing.take_if(|(s, _)| *s == row.setting) {
         let rect = parts.value;
-        frame.rect_clipped(rect.inset(-1.5, -1.5), RADIUS_ROW + 1.5, p.accent, clip);
-        frame.rect_clipped(rect, RADIUS_ROW, p.editor_bg, clip);
+        draw_input_frame(app, frame, setting, rect, clip);
         let focused = app.focus == Focus::Setting;
-        let caret = draw_bar_field(app, frame, rect.inset(2.0, 0.0), &mut field, "", focused);
+        // 短数字切换到编辑态时保持居中。长草稿仍用单行输入框的横向滚动。
+        let width = frame.measure(Font::ui(app.fonts.ui), field.text());
+        let inset = ((rect.w - width) / 2.0).round().max(2.0);
+        let area = Rect::new(rect.x + inset, rect.y, rect.w - inset - 1.0, rect.h);
+        let caret = draw_bar_field(app, frame, area, &mut field, "", focused);
         app.settings.editing = Some((setting, field));
         return caret;
     }
@@ -1273,17 +1254,13 @@ fn draw_stepper(
     if app.settings.hover == Some(SettingsPart::Field(row.setting)) {
         frame.rect_clipped(parts.value, RADIUS_ROW, p.hover, clip);
     }
-    let w = frame.measure(Font::ui(app.fonts.ui), &value);
+    // 带两位小数的数值或「不限制」可能比数值区宽，居中缩放文字，保留两侧按钮的热区。
+    let size = app.fonts.ui;
+    let width = frame.measure(Font::ui(size), &value);
+    let size = size * (parts.value.w / width.max(1.0)).min(1.0);
+    let w = frame.measure(Font::ui(size), &value);
     let x = (parts.value.x + (parts.value.w - w) / 2.0).round();
-    caps_label(
-        frame,
-        app,
-        app.fonts.ui,
-        (x, parts.value),
-        &value,
-        p.text,
-        clip,
-    );
+    caps_label(frame, app, size, (x, parts.value), &value, p.text, clip);
     None
 }
 

@@ -391,6 +391,16 @@ impl FieldView {
         }
     }
 
+    /// 多行输入框纵向滚动 `dy`（逻辑像素），停在首尾，返回是否移动。
+    pub(crate) fn scroll_by(&mut self, dy: f32) -> bool {
+        let rows = self.last_row() + 1;
+        let max = (rows as f32 * self.line_height - self.area.h).max(0.0);
+        let next = (self.scroll + dy).clamp(0.0, max);
+        let moved = next != self.scroll;
+        self.scroll = next;
+        moved
+    }
+
     /// 最后一行的序号，未排版时为零。
     pub(crate) fn last_row(&self) -> u32 {
         let cached = self.cached.upgrade();
@@ -490,6 +500,32 @@ impl FieldView {
         }
         let i = self.stops.partition_point(|&(p, _)| p < pos);
         Some((*self.rows.get(i)?, self.stops.get(i)?.1))
+    }
+
+    /// 返回字节范围 `range` 在已排版的各显示行中的（行号，起点，终点），坐标相对文字起点。
+    pub(crate) fn row_spans(&self, range: std::ops::Range<usize>) -> Vec<(u32, f32, f32)> {
+        let from = self.stops.partition_point(|&(pos, _)| pos < range.start);
+        let to = self.stops.partition_point(|&(pos, _)| pos <= range.end);
+        let mut spans: Vec<(u32, f32, f32)> = Vec::new();
+        for (&(_, x), &row) in (self.stops.iter().zip(&self.rows)).take(to).skip(from) {
+            match spans.last_mut() {
+                Some(last) if last.0 == row => last.2 = x,
+                last => {
+                    // 折行处的边界归入下一行，上一行画到行尾。
+                    if let Some(last) = last
+                        && let Some((_, end)) = self.end(last.0)
+                    {
+                        last.2 = end;
+                    }
+                    spans.push((row, x, x));
+                }
+            }
+        }
+        // 范围止于一行的开头时不包含该行。
+        if spans.len() > 1 {
+            spans.retain(|(_, a, b)| b > a);
+        }
+        spans
     }
 
     /// 返回字节偏移 `pos` 相对文字起点的 x 坐标（逻辑像素）。
@@ -856,7 +892,7 @@ impl TextField {
     /// 文字与现有的相同时只全选，不记撤销步骤，也不清掉重做记录。
     pub fn set_text(&mut self, text: &str) {
         let text = if self.multiline {
-            normalize_newlines(text)
+            winc_editor::normalize_newlines(text, "\n")
         } else {
             std::borrow::Cow::Borrowed(text)
         };
@@ -1003,11 +1039,21 @@ impl TextField {
     ///
     /// 返回文字是否发生变化。
     pub fn insert(&mut self, text: &str) -> bool {
+        self.insert_text(text, true)
+    }
+
+    /// 程序插入的文字单独撤销，不与前后的键入合并。
+    pub(crate) fn insert_once(&mut self, text: &str) -> bool {
+        self.insert_text(text, false)
+    }
+
+    fn insert_text(&mut self, text: &str, merge: bool) -> bool {
         let filtered = self.filtered(text, self.room(text));
         if filtered.is_empty() {
             return false;
         }
-        let typing = self.caret == self.anchor && filtered.graphemes(true).nth(1).is_none();
+        let typing =
+            merge && self.caret == self.anchor && filtered.graphemes(true).nth(1).is_none();
         self.insert_filtered(&filtered, typing)
     }
 
@@ -1027,7 +1073,7 @@ impl TextField {
     }
 
     /// 只在字节数可能超限时计数字符。先扣除未选中的部分，避免裁剪后缀或产生多余的撤销步骤。
-    fn room(&self, text: &str) -> usize {
+    pub(crate) fn room(&self, text: &str) -> usize {
         let (from, to) = self.selection();
         if self.text.len() - (to - from) + text.len() <= self.limit() {
             return text.len();
@@ -1042,7 +1088,7 @@ impl TextField {
         let tabs = self.tabs;
         let keep = |c: char| (c == '\t' && tabs) || (!c.is_control() && accept(c));
         if self.multiline {
-            normalize_newlines(text)
+            winc_editor::normalize_newlines(text, "\n")
                 .chars()
                 .filter(|&c| c == '\n' || keep(c))
                 .take(limit)
@@ -1294,18 +1340,11 @@ impl TextField {
 /// 在单行内显示多行查询，保留换行位置。光标和选区的字节偏移仍以原文为准。
 pub(crate) fn single_line(text: &str) -> std::borrow::Cow<'_, str> {
     if text.contains(['\n', '\r']) {
-        normalize_newlines(text).replace('\n', "↵").into()
+        winc_editor::normalize_newlines(text, "\n")
+            .replace('\n', "↵")
+            .into()
     } else {
         text.into()
-    }
-}
-
-/// 将多行输入框文本中的 `\r\n` 和单独的 `\r` 统一为 `\n`。
-fn normalize_newlines(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.contains('\r') {
-        std::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
-    } else {
-        std::borrow::Cow::Borrowed(text)
     }
 }
 

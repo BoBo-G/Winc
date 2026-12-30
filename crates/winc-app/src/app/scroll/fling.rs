@@ -101,7 +101,10 @@ impl App {
         match target {
             ScrollTarget::Editor(_) => {
                 let doc = self.editor.active()?;
-                Some((doc.scroll_line, f64::from(doc.scroll_x)))
+                Some((
+                    doc.scroll_line - f64::from(self.bars.find.top_gap / self.fonts.line_height),
+                    f64::from(doc.scroll_x),
+                ))
             }
             ScrollTarget::Tree => Some((
                 f64::from(self.panels.tree.scroll),

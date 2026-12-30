@@ -321,21 +321,51 @@ impl App {
             if self.ink_typing(doc) {
                 let input = self.ink_input_ref(doc)?;
                 return (!input.field.is_masked() && !input.field.selected_text().is_empty())
-                    .then_some(MenuTarget::PageCopy(doc, Some(input.instance)));
+                    .then_some(MenuTarget::PageCopy(
+                        doc,
+                        Some(input.instance),
+                        Arc::default(),
+                    ));
             }
             let input = page
                 .inputs
                 .iter()
                 .find(|i| page.focus.as_ref() == Some(&i.id))?;
             return (!input.field.is_masked() && !input.field.selected_text().is_empty())
-                .then_some(MenuTarget::PageCopy(doc, Some(input.instance)));
+                .then_some(MenuTarget::PageCopy(
+                    doc,
+                    Some(input.instance),
+                    Arc::default(),
+                ));
         }
         if self.document_selection(doc).is_some() {
-            return Some(MenuTarget::PageCopy(doc, None));
+            return Some(MenuTarget::PageCopy(doc, None, Arc::default()));
         }
         let selection = page.view.selection.as_ref()?;
         (page.focus.is_none() && !selection.range().is_empty())
-            .then_some(MenuTarget::PageCopy(doc, None))
+            .then(|| MenuTarget::PageCopy(doc, None, page.selection_menu()))
+    }
+
+    /// 页面 `doc` 中选中的文字和所在节点的标识，没有选中文字时为 `None`。
+    pub(in crate::app::plugins) fn page_selection(
+        &self,
+        doc: DocumentId,
+    ) -> Option<(String, Option<String>)> {
+        let page = self.plugin_page(doc)?;
+        let PageState::Ready(tree) = &page.state else {
+            return None;
+        };
+        let selection = page.view.selection.as_ref()?;
+        let node = selection.target.node(tree)?;
+        Some((selection.copy(node)?, node.id.as_deref().map(str::to_owned)))
+    }
+
+    /// 把页面 `doc` 中选中的文字随菜单项 `id` 发给插件。
+    pub(in crate::app) fn run_page_selection_item(&mut self, doc: DocumentId, id: String) {
+        if let Some((text, node)) = self.page_selection(doc) {
+            self.page_interaction(Some(doc));
+            self.send_page_event(doc, PageEvent::SelectionMenu { id, text, node });
+        }
     }
 
     /// 全选与复制只作用于焦点所在的页面节点。

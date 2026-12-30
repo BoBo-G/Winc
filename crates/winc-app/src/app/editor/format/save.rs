@@ -33,8 +33,15 @@ pub(super) struct SaveActions {
 }
 
 impl FormatState {
-    fn save_pending(&self, id: DocumentId) -> bool {
+    pub(in crate::app) fn save_pending(&self, id: DocumentId) -> bool {
         self.running.iter().any(|r| r.id == id && r.save) || self.planning.contains(&(id, true))
+    }
+
+    /// 尚未被手动保存接管的自动操作。
+    pub(in crate::app) fn auto_saving(&self, id: DocumentId) -> bool {
+        self.code_actions
+            .get(&id)
+            .is_some_and(|a| a.mode == SaveMode::Auto)
     }
 
     /// 只有手动保存及其接管的队列可以执行用户授权的服务器命令。
@@ -187,7 +194,7 @@ impl App {
                 return false;
             };
             let step = LspTaskStep::Source(kind.clone(), configured);
-            if self.start_lsp_task(step, id, sent, true, None, None, Some(kind)) {
+            if self.start_lsp_task(step, id, sent, true, &mut None, None, Some(kind)) {
                 return true;
             }
         }
@@ -243,14 +250,7 @@ impl App {
         }
         if auto_save {
             self.format.code_actions.remove(&id);
-            // 异步期间文件可能被外部删除、发生冲突或已被丢弃，落盘前重新确认静默保存前提。
-            if !self.discarding_document(id)
-                && self.editor.document(id).is_some_and(|doc| {
-                    doc.is_dirty() && doc.can_save_quietly() && !doc.deleted_on_disk()
-                })
-            {
-                self.write_document_with(id, None, true, true);
-            }
+            self.resume_auto_save(id);
         } else {
             self.start_save_step(Task::Format, id);
         }

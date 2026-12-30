@@ -4,8 +4,7 @@
 //! `Rope` 共用未改动的部分，复制也很便宜。撤销历史中记一个整体替换（[`EditKind::Replaced`]），
 //! 撤销、重做到它时把快照与当前文本互换：撤销能回到编辑之前，未保存的标记照常。
 //!
-//! 只有替换成的文字与选中的内容无关的命令这样执行：键入、粘贴、删除和换行。其余命令要读出
-//! 选中的文字，仍受上限限制。
+//! 选区编辑中，键入、粘贴、删除和换行无需读出原文，可以这样执行。整篇流式转换也复用这套机制。
 
 use std::ops::Range;
 
@@ -14,9 +13,121 @@ use winc_core::text::EditBuffer;
 
 use super::*;
 use crate::Command;
-use crate::editing::folding::Tracked;
+
+mod positions;
+pub(crate) use positions::SearchMap;
+
+/// 整体替换的另一侧，按事务版本在撤销和重做时取回。
+pub(super) struct Snapshot {
+    version: u64,
+    text: Content,
+    kind: Replacement,
+}
+
+enum Replacement {
+    Selection,
+    /// 流式转换可能改变格式，保留检测结果以免每次撤销时重新读取缩进样本。
+    Format {
+        ending: LineEnding,
+        indent: Option<Indent>,
+    },
+    /// 全部替换后新加的书签、断点和 Vim 标记，撤销和重做时还需要跟随原文。
+    Search(SearchMap),
+}
 
 impl Document {
+    /// 有位置需要随每一处替换移动时保留普通事务，换行中的文档也沿用原来的增量排版。
+    pub(crate) fn can_swap_search_text(&self) -> bool {
+        self.text.rope().is_some()
+            && self.parked.is_empty()
+            && self.bookmarks.is_empty()
+            && self.whole.lines.is_empty()
+            && self.marks.is_empty()
+            && self.folds.is_empty()
+            && !self.is_wrapping()
+            && !self.wrap_pending()
+            && self.inlays.is_empty()
+            && self.run.is_none()
+            && self.linked.is_none()
+            && self.snippet_edits.is_none()
+            && !self.in_provisional()
+            && !self.history.is_grouped()
+    }
+
+    /// 后台已经完成全文构造。只交换文本和快照，不在界面线程逐处插入、删除或复制正文。
+    pub(crate) fn swap_search_text(&mut self, text: Rope, first: usize, positions: SearchMap) {
+        let held =
+            self.text.rope().unwrap().len_bytes().max(text.len_bytes()) + positions.held_bytes();
+        let after = Selection::point(first);
+        let mut transaction = Transaction::replaced(self.selection, after, held);
+        transaction.extra_before = self.all_selections().skip(1).collect();
+        self.history.push(transaction);
+        self.remember_replaced(Content::Rope(text), Replacement::Search(positions));
+        self.swap_replaced(self.history.version());
+        self.after_change(first);
+        self.selection = after;
+        self.restore_extra(Vec::new());
+        self.goal_cell = None;
+    }
+
+    /// 应用流式格式化或转换的结果。版本变化、只读限制或临时编辑期间丢弃结果。
+    pub fn apply_formatted_large(
+        &mut self,
+        expected_revision: u64,
+        formatted: LargeText,
+        line_ending: LineEnding,
+    ) -> bool {
+        if self.revision != expected_revision
+            || self.in_provisional()
+            || !self.can_format_large()
+            || !formatted.is_utf8()
+        {
+            return false;
+        }
+        let Content::Large(current) = &self.text else {
+            return false;
+        };
+        if !current.snapshot_intact() {
+            return false;
+        }
+        let after = Selection::point(0);
+        let held = current.held_bytes().max(formatted.held_bytes());
+        let mut transaction = Transaction::replaced(self.selection, after, held);
+        transaction.extra_before = self.all_selections().skip(1).collect();
+        let previous = Replacement::Format {
+            ending: self.line_ending,
+            indent: self.detected_indent,
+        };
+        self.readonly = formatted.has_overlong_lines();
+        let saved = self.replace_text(Content::Large(Box::new(formatted)), line_ending);
+        self.history.push(transaction);
+        self.history.seal();
+        // 每次转换都可能产生一份独立的磁盘文件，内存预算无法限制其数量。
+        // 只保留最近一次转换和上次转换之后的编辑。
+        if let Some(old) = self
+            .replaced
+            .iter()
+            .find(|s| matches!(s.kind, Replacement::Format { .. }))
+        {
+            self.history.discard_through(old.version);
+        }
+        self.remember_replaced(saved, previous);
+        self.selection = after;
+        self.restore_extra(Vec::new());
+        self.goal_cell = None;
+        self.after_change(0);
+        true
+    }
+
+    fn remember_replaced(&mut self, text: Content, kind: Replacement) {
+        self.replaced.push(Snapshot {
+            version: self.history.version(),
+            text,
+            kind,
+        });
+        self.forget_replaced();
+    }
+
     /// 替换一段文字并记入独立的撤销单元，完成后将主选区定位到 `after`。
     ///
     /// 文档只读或无法为大文件保留撤销快照时返回 `false`。
@@ -54,23 +165,12 @@ impl Document {
             self.history.seal();
             return true;
         }
-        let Some(saved) = snapshot(&self.text) else {
+        let Some(saved) = self.text.snapshot() else {
             return false;
         };
-        Tracked {
-            text: &mut self.text,
-            folds: &mut self.folds,
-            bookmarks: &mut self.bookmarks,
-            whole: &mut self.whole,
-            marks: &mut self.marks,
-            parked: &mut self.parked,
-            lsp: &mut self.lsp,
-            run: &mut self.run,
-            inlays: &mut self.inlays,
-            snippet: &mut self.snippet_edits,
-            hold: false,
-        }
-        .replace(range.start, range.len(), &inserted);
+        self.tracked(EditKind::Replaced, false)
+            .0
+            .replace(range.start, range.len(), &inserted);
 
         let held = match &saved {
             Content::Large(large) => large.held_bytes(),
@@ -80,8 +180,7 @@ impl Document {
         transaction.extra_before = extra;
         self.history.push(transaction);
         self.history.seal();
-        self.replaced.push((self.history.version(), saved));
-        self.forget_replaced();
+        self.remember_replaced(saved, Replacement::Selection);
         self.after_change(range.start);
         self.selection = after.clamped(self.text.end_pos());
         true
@@ -114,7 +213,7 @@ impl Document {
         let Some(inserted) = self.replacement(command).filter(|_| size > EDIT_LIMIT) else {
             return false;
         };
-        let Some(snapshot) = snapshot(&self.text) else {
+        let Some(snapshot) = self.text.snapshot() else {
             return false;
         };
         self.keep_provisional_for_command();
@@ -122,19 +221,7 @@ impl Document {
         let mut ranges: Vec<(usize, usize)> =
             selections.iter().map(|s| (s.from(), s.to())).collect();
         ranges.sort_unstable();
-        let mut text = Tracked {
-            text: &mut self.text,
-            folds: &mut self.folds,
-            bookmarks: &mut self.bookmarks,
-            whole: &mut self.whole,
-            marks: &mut self.marks,
-            parked: &mut self.parked,
-            lsp: &mut self.lsp,
-            inlays: &mut self.inlays,
-            run: &mut self.run,
-            snippet: &mut self.snippet_edits,
-            hold: false,
-        };
+        let (mut text, _) = self.tracked(EditKind::Replaced, false);
         for &(from, to) in ranges.iter().rev() {
             text.replace(from, to - from, &inserted);
         }
@@ -159,8 +246,7 @@ impl Document {
         transaction.extra_before = selections[1..].to_vec();
         transaction.extra_after = extra_after.clone();
         self.history.push(transaction);
-        self.replaced.push((self.history.version(), snapshot));
-        self.forget_replaced();
+        self.remember_replaced(snapshot, Replacement::Selection);
         self.after_change(ranges[0].0);
         self.redetect_line_ending();
         self.selection = after;
@@ -168,24 +254,60 @@ impl Document {
         true
     }
 
+    /// 在移动历史记录之前检查底稿，不能用已经失效的索引恢复文档。
+    pub(super) fn history_blocked(&self, command: &Command) -> Option<&'static str> {
+        let Some(version) = self
+            .history_transaction(command)
+            .and_then(Transaction::replaced_version)
+        else {
+            return self.readonly_reason();
+        };
+        let Some(saved) = self.replaced.iter().find(|s| s.version == version) else {
+            return Some(t!("editor-large-original-truncated"));
+        };
+        // 只有整篇转换允许通过快照恢复超长行，用户锁定等限制始终有效。
+        if let Some(reason) = self.readonly_reason()
+            && !(matches!(saved.kind, Replacement::Format { .. }) && self.is_overlong_large_only())
+        {
+            return Some(reason);
+        }
+        if let Content::Large(large) = &saved.text
+            && !large.snapshot_intact()
+        {
+            return Some(t!("editor-original-changed"));
+        }
+        None
+    }
+
     /// 撤销或重做到版本 `version` 的整体替换：把为它保存的文本与当前文本互换，与重新读入文件
     /// 一样重置随文本记录的状态。
     pub(crate) fn swap_replaced(&mut self, version: u64) {
-        let Some((_, saved)) = self.replaced.iter_mut().find(|(v, _)| *v == version) else {
+        let Some(saved) = self.replaced.iter_mut().find(|s| s.version == version) else {
             return;
         };
-        self.parked.replace_text(&self.text, saved);
-        std::mem::swap(&mut self.text, saved);
-        self.reset_run_text();
-        self.reset_lsp_text();
-        self.whole.forget();
-        self.clear_folds();
+        self.parked.replace_text(&self.text, &saved.text);
+        if let Replacement::Search(positions) = &mut saved.kind {
+            positions.swap(
+                &self.text,
+                &saved.text,
+                &mut self.bookmarks,
+                &mut self.marks,
+            );
+        }
+        std::mem::swap(&mut self.text, &mut saved.text);
+        if let Replacement::Format { ending, indent } = &mut saved.kind {
+            std::mem::swap(&mut self.line_ending, ending);
+            std::mem::swap(&mut self.detected_indent, indent);
+            self.readonly =
+                matches!(&self.text, Content::Large(large) if large.has_overlong_lines());
+        }
+        self.reset_text_state();
     }
 
     /// 丢掉撤销历史中已经没有的整体替换保存的文本：被丢弃、清空或因新的修改不能再重做的。
     pub(crate) fn forget_replaced(&mut self) {
         let history = &self.history;
-        self.replaced.retain(|(version, _)| history.holds(*version));
+        self.replaced.retain(|s| history.holds(s.version));
     }
 
     /// 命令 `command` 把各选区替换成的文字：与选中的内容无关时才有。
@@ -200,12 +322,4 @@ impl Document {
             _ => return None,
         })
     }
-}
-
-/// 复制文本 `text`：大文件只复制片段表，复制文件句柄失败（打开的文件太多）时返回 `None`。
-pub(super) fn snapshot(text: &Content) -> Option<Content> {
-    Some(match text {
-        Content::Rope(rope) => Content::Rope(rope.clone()),
-        Content::Large(large) => Content::Large(Box::new(large.try_clone().ok()?)),
-    })
 }

@@ -3,6 +3,18 @@
 use super::*;
 
 #[test]
+fn utf8_offsets_survive_unaligned_blocks_and_full_byte_counters() {
+    let group = 64 * 255;
+    let bytes = "é甲🌍a".repeat(2 * group / 10 + 1);
+    let part = &bytes.as_bytes()[1..=2 * group];
+    assert_eq!(
+        count_chars(part),
+        part.iter().filter(|&&b| b & 0xc0 != 0x80).count()
+    );
+    assert_eq!(count_chars(&vec![b'a'; group + 64]), group + 64);
+}
+
+#[test]
 fn replacement_expands_backslash_and_dollar_groups() {
     for pattern in [r"(?<word>Test)\s(\d)", r"(?=Test)(?<word>Test)\s(\d)"] {
         let regex = Pattern::new(pattern, false, false).unwrap();

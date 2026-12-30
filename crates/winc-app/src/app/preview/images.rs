@@ -466,36 +466,58 @@ impl App {
         self.choose_preview_mode(mode);
     }
 
+    /// 指定初始视图后，Markdown 标签的实际视图独立于其他标签及预览提供者的历史记录。
+    pub(in crate::app) fn has_fixed_markdown_view(&self, doc: &winc_editor::Document) -> bool {
+        self.config.markdown_default_view.is_some()
+            && doc.preview_kind() == Some(PreviewKind::Markdown)
+    }
+
     /// 用户选择以 `mode` 显示当前标签（标签栏右端的三段切换、切换预览的命令）：切换成功时
-    /// 为同类文件记住该方式，之后打开的同类文件按它显示，下次启动沿用。
+    /// 为同类文件记住该方式。指定了 Markdown 默认视图时只改当前标签，保留之前记住的选择。
     pub(in crate::app) fn choose_preview_mode(&mut self, mode: PreviewMode) {
         self.prepare_preview();
-        if self.set_plugin_preview_mode(mode) {
+        let page = self.set_plugin_preview_mode(mode);
+        if page.is_none() {
+            self.set_preview_mode(mode);
+        }
+        let Some(doc) = self.editor.active() else {
+            return;
+        };
+        if self.has_fixed_markdown_view(doc) || self.display_mode() != Some(mode) {
             return;
         }
-        self.set_preview_mode(mode);
-        let Some(doc) = self.editor.active().filter(|d| d.preview_mode() == mode) else {
+        // 插件按文件匹配条件记录。Markdown 还要让没有扩展名的新文档跟随上次选择。
+        let kind = doc
+            .preview_kind()
+            .filter(|k| page.is_none() || *k == PreviewKind::Markdown);
+        if let Some(kind) = kind {
+            self.editor.preview_defaults[kind as usize] = mode;
+        } else if page.is_none() {
             return;
-        };
-        let Some(kind) = doc.preview_kind() else {
-            return;
-        };
-        self.editor.preview_defaults[kind as usize] = mode;
+        }
         let saved = match mode {
-            PreviewMode::Source => None,
-            PreviewMode::Split => Some("split"),
-            PreviewMode::Preview => Some("preview"),
+            PreviewMode::Source => "source",
+            PreviewMode::Split => "split",
+            PreviewMode::Preview => "preview",
         };
-        let key = preview_key(kind).to_owned();
-        self.update_state(move |state| match saved {
-            Some(mode) => _ = state.preview_modes.insert(key, mode.to_owned()),
-            None => _ = state.preview_modes.remove(&key),
+        self.update_state(move |state| {
+            if let Some((pattern, provider)) = page {
+                state.set_preview_default(pattern, provider, saved);
+            }
+            if let Some(key) = kind.map(preview_key) {
+                if mode == PreviewMode::Source {
+                    state.preview_modes.remove(key);
+                } else {
+                    state.preview_modes.insert(key.to_owned(), saved.to_owned());
+                }
+            }
         });
     }
 
-    /// 按 `state.json` 记下的方式设定之后打开的各类能预览的文件的显示方式（新开窗口时）。
+    /// 只更新之后打开和新建文档的视图，不切换已有标签。
     pub(crate) fn apply_preview_state(&mut self) {
-        self.editor.preview_defaults = preview_defaults(&self.state);
+        self.editor.preview_defaults =
+            preview_defaults(&self.state, self.config.markdown_default_view);
     }
 
     /// 当前标签换成 `mode` 显示（标签栏右端的三段切换）。
@@ -546,6 +568,8 @@ impl App {
         // 从只看预览换回来：文字滚到预览顶上的那一处，不回到换走之前的位置。
         if let Some(line) = top {
             self.scroll_text_to(line);
+        } else {
+            self.clamp_text_scroll();
         }
         self.request_redraw();
     }
@@ -589,21 +613,36 @@ pub(crate) struct PictureCache {
     pub(crate) base: Option<Pixels>,
 }
 
-/// 返回 `state` 中记下的各类能预览的文件的显示方式，按 [`PreviewKind::ALL`] 的顺序。
+/// 返回各类文档的初始视图，Markdown 显式设置优先于上次选择，按 [`PreviewKind::ALL`] 的顺序。
 pub(crate) fn preview_defaults(
     state: &winc_config::State,
+    markdown: Option<winc_config::MarkdownView>,
 ) -> [PreviewMode; PreviewKind::ALL.len()] {
+    use winc_config::MarkdownView;
     PreviewKind::ALL.map(|kind| {
-        match state
+        if kind == PreviewKind::Markdown
+            && let Some(view) = markdown
+        {
+            return match view {
+                MarkdownView::Code => PreviewMode::Source,
+                MarkdownView::Split => PreviewMode::Split,
+                MarkdownView::Preview => PreviewMode::Preview,
+            };
+        }
+        state
             .preview_modes
             .get(preview_key(kind))
-            .map(String::as_str)
-        {
-            Some("split") => PreviewMode::Split,
-            Some("preview") => PreviewMode::Preview,
-            _ => PreviewMode::Source,
-        }
+            .map_or(PreviewMode::Source, |saved| saved_preview_mode(saved))
     })
+}
+
+/// 内置视图和插件预览使用相同的状态文件取值。
+pub(in crate::app) fn saved_preview_mode(saved: &str) -> PreviewMode {
+    match saved {
+        "split" => PreviewMode::Split,
+        "preview" => PreviewMode::Preview,
+        _ => PreviewMode::Source,
+    }
 }
 
 /// 返回 `state.json` 中记录种类 `kind` 显示方式的键。

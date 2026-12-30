@@ -5,6 +5,8 @@ use super::*;
 /// 设置页中随状态列出的行：格式化页的各语言，Vim 分组下与快捷键冲突的键。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Listed {
+    /// 决定各组是否展开的设置值，搜索时也列出收起的子项。
+    pub details: SettingDetails,
     /// 「格式化工具」一组列出的语言 id。
     pub format: Vec<&'static str>,
     /// Some 表示有待导入的主题，值表示已有同名用户主题。
@@ -14,6 +16,8 @@ pub struct Listed {
     /// 「服务器」一组列出的各行：（语言 id，该语言的第几个服务器）。语言包括配置了命令的、已安装的
     /// 插件提供服务器的，以及在设置中加入的。
     pub lsp: Vec<(&'static str, usize)>,
+    /// 插件或用户为其选择了调试器的语言，以及刚由「添加语言」选中的语言。
+    pub debug_languages: Vec<&'static str>,
     /// 「调试适配器」一组列出的适配器的类型。
     pub debug_adapters: Vec<&'static str>,
     /// 插件为各语言提供的服务器：（语言 id，服务器名称），搜索设置时按名称查找。
@@ -90,6 +94,78 @@ pub struct Listed {
     pub git_trusted_repos: Vec<(String, String)>,
 }
 
+/// 主项的状态由应用层一次性读出，布局与键盘导航使用同一份值。
+const PARENTS: [Setting; 7] = [
+    Setting::VimMode,
+    Setting::VimIgnoreCase,
+    Setting::BackgroundImage,
+    Setting::Outline,
+    Setting::OpenEditors,
+    Setting::GitInlineBlame,
+    Setting::TerminalRestoreSession,
+];
+
+/// 设置页中控制子项显隐的状态。只影响普通浏览，收起不改变子项的值。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SettingDetails([bool; PARENTS.len()]);
+
+impl SettingDetails {
+    /// 按当前配置读取各主项的展开状态。
+    pub fn read(enabled: impl FnMut(Setting) -> bool) -> Self {
+        Self(PARENTS.map(enabled))
+    }
+
+    /// 只有当前页的子项发生变化时才需要调整滚动位置。
+    pub fn changed_on(self, previous: Self, page: SettingsPage) -> bool {
+        PARENTS
+            .iter()
+            .enumerate()
+            .any(|(i, parent)| self.0[i] != previous.0[i] && parent.page() == page)
+    }
+
+    fn expanded(self, parent: Setting) -> Option<bool> {
+        PARENTS.iter().position(|p| *p == parent).map(|i| self.0[i])
+    }
+
+    /// 子项已收起时改为选中主项。
+    pub fn visible_target(self, setting: Setting) -> Setting {
+        setting
+            .inline_parent()
+            .filter(|&parent| self.expanded(parent) == Some(false))
+            .unwrap_or(setting)
+    }
+}
+
+impl Setting {
+    /// 与主项在同一组内、缩进一级的子项。
+    pub(super) fn inline_parent(self) -> Option<Self> {
+        use Setting as S;
+        Some(match self {
+            S::VimHelix
+            | S::VimClipboard
+            | S::VimFindBar
+            | S::VimRelativeNumber
+            | S::VimYankHighlight => S::VimMode,
+            S::VimSmartCase => S::VimIgnoreCase,
+            S::BackgroundFit | S::BackgroundOpacity => S::BackgroundImage,
+            S::OutlinePosition => S::Outline,
+            S::OpenEditorsPosition => S::OpenEditors,
+            S::GitInlineBlameHoverDelay => S::GitInlineBlame,
+            S::TerminalRestoreOutput => S::TerminalRestoreSession,
+            _ => return None,
+        })
+    }
+
+    /// 还包括跨组的冲突键、提交信息和接口设置。
+    pub(super) fn fold_parent(self) -> Option<Self> {
+        match self {
+            Self::VimKey(_) => Some(Self::VimMode),
+            _ if self.is_ai_detail() => Some(Self::GitGenerateCommitMessage),
+            _ => self.inline_parent(),
+        }
+    }
+}
+
 /// 设置项和组标题只保存 `&'static str`，[`kept`] 交出的文字记在这里，同一文字只保留一份。
 static KEPT: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 
@@ -106,9 +182,60 @@ pub fn kept(text: &str) -> &'static str {
     known.push(found);
     found
 }
+
 impl Listed {
+    /// 普通浏览时的目标行。Vim 快捷键冲突也可能因切换模式或键位方案而消失。
+    pub fn visible_target(&self, setting: Setting) -> Setting {
+        match setting {
+            _ if !self.ai_commit_enabled && setting.is_ai_detail() => {
+                Setting::GitGenerateCommitMessage
+            }
+            Setting::ConfigKey(_) => Setting::OpenConfig,
+            Setting::ProjectConfigKey(_) => Setting::OpenProjectConfig,
+            Setting::VimKey(c) if !self.vim_keys.contains(&c) => Setting::VimMode,
+            _ => self.details.visible_target(setting),
+        }
+    }
+
+    /// 可展开的主项返回其当前状态，其他行返回 `None`。
+    pub fn expanded(&self, parent: Setting) -> Option<bool> {
+        if parent == Setting::GitGenerateCommitMessage {
+            Some(self.ai_commit_enabled)
+        } else {
+            self.details.expanded(parent)
+        }
+    }
+
+    /// 优先选中配置键完全相符的项。首行只是为子项补列的主项时，回车应操作子项。
+    pub fn search_target(&self, items: &[Setting], query: &str) -> Option<Setting> {
+        let query = query.trim();
+        if let Some(&exact) = items.iter().find(|s| s.matches_key(query)) {
+            return Some(exact);
+        }
+        let first = *items.first()?;
+        // Git 关闭时，API 密钥前同时列出模块和生成提交信息两个开关。
+        let parent = if first == Setting::GitModule
+            && items.get(1) == Some(&Setting::GitGenerateCommitMessage)
+        {
+            Setting::GitGenerateCommitMessage
+        } else {
+            first
+        };
+        if self.expanded(parent).is_some() {
+            let query = query.to_lowercase();
+            if let Some(matched) = items
+                .iter()
+                .copied()
+                .find(|&s| (s == parent || s.fold_parent() == Some(parent)) && s.matches(&query))
+            {
+                return Some(matched);
+            }
+        }
+        Some(first)
+    }
+
     /// 语言服务器的一行 `setting` 的语言是否有名称含有 `query`（小写）的服务器。
-    pub fn names_server(&self, setting: Setting, query: &str) -> bool {
+    pub(super) fn names_server(&self, setting: Setting, query: &str) -> bool {
         matches!(setting, Setting::LspCommand(id, _) if (self.lsp_names.iter())
             .any(|(language, name)| *language == id && name.to_lowercase().contains(query)))
     }

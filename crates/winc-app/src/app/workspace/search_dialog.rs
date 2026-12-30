@@ -53,11 +53,9 @@ pub(crate) fn search_scope_labels() -> [&'static str; 4] {
 }
 /// 预览区上下的留白（逻辑像素）。
 pub(crate) const PREVIEW_PAD: f32 = 4.0;
-/// 边缘上可以拖动改变大小的宽度（逻辑像素）。
-const EDGE: f32 = 6.0;
 /// 对话框的默认大小和最小大小（逻辑像素）。
 const DEFAULT_SIZE: (f32, f32) = (760.0, 600.0);
-const MIN_SIZE: (f32, f32) = (520.0, 360.0);
+pub(super) const MIN_SIZE: (f32, f32) = (520.0, 360.0);
 
 /// 对话框中可以点击的部位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +88,10 @@ pub enum DialogPart {
     Scope(usize),
     /// 搜索选项开关：0 区分大小写，1 全字匹配，2 正则。
     Option(usize),
+    /// 调用层级的方向：调用者或被调用者。
+    CallDirection(bool),
+    /// 调用树与代码预览之间的分隔线。
+    CallDivider,
     /// 结果列表中的一行。
     Row(usize),
     /// 其余部分（预览区）。
@@ -211,6 +213,8 @@ pub struct SearchDialog {
     /// 列出的不是查找结果，而是从位置浮窗放进面板的书签、用法或定义（见
     /// [`App::pin_places`]）；再次查找时换回查找结果。
     pub(crate) pinned: Option<PlacesKind>,
+    /// 当前窗口内手动调整过的调用树宽度比例，切换方向和标签时保留。
+    call_share: Option<f32>,
     /// 列出的是书签时，排在最前的文档和列出时书签的摘要：书签增删或文档修改后重新列出（见
     /// [`App::refresh_pinned_bookmarks`]）。
     pinned_bookmarks: Option<PinnedBookmarks>,
@@ -326,7 +330,7 @@ impl App {
     /// 沿用上次的查询（见 [`Self::files_search_seed`]）；查询全选，焦点放进输入框。没有打开目录时
     /// 改为在侧栏中只搜打开的文件（见 [`Self::show_global_search`]）。
     pub(in crate::app) fn open_search_dialog(&mut self) {
-        let seed = self.files_search_seed();
+        let seed = self.files_search_seed(winc_config::SearchStyle::Dialog);
         self.open_search_dialog_with(seed);
     }
 
@@ -404,7 +408,7 @@ impl App {
 
     /// 打开对话框并限定在指定目录 `dir` 中搜索（如文件树右键「在文件夹中查找」）。
     pub(in crate::app) fn open_search_dialog_in_dir(&mut self, dir: PathBuf) {
-        let seed = self.files_search_seed();
+        let seed = self.files_search_seed(winc_config::SearchStyle::Dialog);
         let d = &mut self.search_dialog;
         let scoped = d.engine.scoped_mask(d.mask.text()).is_some();
         d.engine.mask_root = None;
@@ -608,6 +612,9 @@ impl App {
             self.extra_folders()
         };
         self.search_dialog.engine.set_extra_folders(extra);
+        self.search_dialog
+            .engine
+            .set_unsaved_large(&self.editor.documents);
         if query.text.is_empty()
             || open
                 .as_ref()
@@ -672,7 +679,9 @@ impl App {
             self.run_search_dialog();
         }
         let d = &mut self.search_dialog;
-        if let Some(due) = d.due {
+        if d.pinned.is_none()
+            && let Some(due) = d.due
+        {
             if now < due {
                 return Some(due);
             }
@@ -694,7 +703,10 @@ impl App {
                 .open
                 .then(|| self.search_dialog_body_parts().list.list),
         };
-        if let Some(list) = list {
+        // 调用层级只画符号名和位置，无需为各行读取源文件做语法高亮。
+        if self.search_dialog.pinned != Some(PlacesKind::Calls)
+            && let Some(list) = list
+        {
             self.advance_row_states(list.h);
         }
         running.then_some(now + crate::app::GLOBAL_POLL)
@@ -780,12 +792,19 @@ impl App {
     pub(in crate::app) fn search_dialog_accept(&mut self) {
         let d = &self.search_dialog;
         // 列出的还是上一次的结果，不打开。
-        if d.stale || d.due.is_some() {
+        if d.stale || (d.pinned.is_none() && d.due.is_some()) {
             return;
         }
         let Some(place) = d.places.as_ref().and_then(|p| p.items.get(d.selected)) else {
             return;
         };
+        if d.pinned == Some(PlacesKind::Calls) {
+            if !self.calls_current() {
+                return self.hint_at_name(winc_i18n::t!("editor-call-expired"));
+            }
+            let target = place.clone();
+            return self.open_place(&target, "");
+        }
         let (path, line, col) = (place.path.clone(), place.line, place.col.unwrap_or(0));
         let len = d.lens.get(d.selected).copied().unwrap_or(0);
         if let Some(pinned) = d.pinned_bookmarks {
@@ -829,7 +848,10 @@ impl App {
         let index = index.min(count - 1);
         let list = self.shown_list();
         let d = &mut self.search_dialog;
-        d.picked |= index != d.selected;
+        if index != d.selected {
+            d.picked = true;
+            d.preview.x = None;
+        }
         d.selected = index;
         let top = index as f32 * PICKER_ROW;
         if top < d.scroll {
@@ -909,7 +931,7 @@ impl App {
             let y = (self.layout.editor.y + 24.0).min(window.bottom() - h - 24.0);
             Rect::new(x, y, w, h)
         });
-        clamp_dialog(rect, window)
+        super::floating::clamp_frame(rect, window, MIN_SIZE)
     }
 
     /// 返回对话框各部件的位置。
@@ -1080,28 +1102,7 @@ impl App {
         }
         let parts = self.search_dialog_parts();
         let card = parts.card;
-        let grow = Rect::new(
-            card.x - EDGE,
-            card.y - EDGE,
-            card.w + 2.0 * EDGE,
-            card.h + 2.0 * EDGE,
-        );
-        if !grow.contains(x, y) {
-            return None;
-        }
-        let side = |at: f32, low: f32, high: f32| {
-            if at < low + EDGE {
-                -1
-            } else if at > high - EDGE {
-                1
-            } else {
-                0
-            }
-        };
-        let edge = (
-            side(x, card.x, card.right()),
-            side(y, card.y, card.bottom()),
-        );
+        let edge = super::floating::frame_edge(card, x, y)?;
         if edge != (0, 0) {
             return Some(DialogPart::Edge(edge.0, edge.1));
         }
@@ -1188,14 +1189,13 @@ impl App {
             }
             DialogPart::Close => return self.close_search_dialog(),
             DialogPart::Stop => self.search_dialog.engine.stop(),
-            DialogPart::Title => {
-                self.pointer.drag = Drag::SearchDialog {
-                    grab: (x - rect.x, y - rect.y),
-                };
-            }
-            DialogPart::Edge(h, v) => {
-                self.pointer.drag = Drag::SearchDialogEdge {
-                    edge: (h, v),
+            DialogPart::Title | DialogPart::Edge(..) => {
+                self.pointer.drag = Drag::Floating {
+                    panel: super::floating::Panel::Search,
+                    edge: match part {
+                        DialogPart::Edge(h, v) => (h, v),
+                        _ => (0, 0),
+                    },
                     from: (x, y),
                     rect,
                 };
@@ -1247,7 +1247,7 @@ impl App {
                     self.search_dialog_changed(true);
                 }
             }
-            DialogPart::Body => {}
+            DialogPart::Body | DialogPart::CallDirection(_) | DialogPart::CallDivider => {}
         }
         // 焦点已在三个输入框之一中时留在原处。
         if !matches!(
@@ -1257,39 +1257,6 @@ impl App {
             self.set_focus(Focus::SearchDialog);
         }
         self.reset_blink();
-        self.request_redraw();
-    }
-
-    /// 拖动标题行：左上角移到 (`x`, `y`) 减去按下处 `grab`。
-    pub(in crate::app) fn move_search_dialog(&mut self, x: f32, y: f32, grab: (f32, f32)) {
-        let rect = self.search_dialog_rect();
-        let moved = Rect::new(x - grab.0, y - grab.1, rect.w, rect.h);
-        self.search_dialog.frame = Some(clamp_dialog(moved, self.layout.window));
-        self.request_redraw();
-    }
-
-    /// 拖动边缘改变大小：`edge` 是拖动的边，`start` 是按下时的位置和对话框。
-    pub(in crate::app) fn resize_search_dialog(
-        &mut self,
-        (x, y): (f32, f32),
-        edge: (i8, i8),
-        (from, rect): ((f32, f32), Rect),
-    ) {
-        let (dx, dy) = (x - from.0, y - from.1);
-        let (mut left, mut top, mut right, mut bottom) =
-            (rect.x, rect.y, rect.right(), rect.bottom());
-        match edge.0 {
-            -1 => left = (left + dx).min(right - MIN_SIZE.0),
-            1 => right = (right + dx).max(left + MIN_SIZE.0),
-            _ => {}
-        }
-        match edge.1 {
-            -1 => top = (top + dy).min(bottom - MIN_SIZE.1),
-            1 => bottom = (bottom + dy).max(top + MIN_SIZE.1),
-            _ => {}
-        }
-        let resized = Rect::new(left, top, right - left, bottom - top);
-        self.search_dialog.frame = Some(clamp_dialog(resized, self.layout.window));
         self.request_redraw();
     }
 
@@ -1304,21 +1271,27 @@ impl App {
         let count = self.search_dialog_preview_lines();
         let mut preview = std::mem::take(&mut self.search_dialog.preview);
         self.load_preview(&mut preview, at, first, count);
-        self.search_dialog.preview = preview;
+        let d = &mut self.search_dialog;
+        // 调用点可能来自尚未打开的文件。首次读到预览行后按服务器的列编码换算，避免
+        // 同一行的多个调用点都只标亮整行。跳转仍按原始协议范围定位。
+        if d.pinned == Some(PlacesKind::Calls)
+            && let Some(place) = d.places.as_mut().and_then(|p| p.items.get_mut(d.selected))
+            && place.col.is_none()
+            && let Some(target) = &place.protocol_range
+            && let Some(lines) = preview.lines()
+            && let Some(text) = lines.lines.get(lines.at - lines.first)
+        {
+            let mut range = target.range;
+            range.end.line = range.end.line.saturating_sub(range.start.line);
+            range.start.line = 0;
+            if let Some(chars) = target
+                .encoding
+                .char_range(&ropey::Rope::from_str(text), range)
+            {
+                place.col = Some(chars.start);
+                d.lens[d.selected] = chars.len();
+            }
+        }
+        d.preview = preview;
     }
-}
-
-/// 把对话框限制在窗口 `window` 之内，并保证不小于最小大小（窗口放得下时）。
-fn clamp_dialog(rect: Rect, window: Rect) -> Rect {
-    let w = rect.w.max(MIN_SIZE.0).min(window.w - 16.0).max(0.0);
-    let h = rect.h.max(MIN_SIZE.1).min(window.h - 16.0).max(0.0);
-    let x = rect.x.clamp(
-        window.x + 8.0,
-        (window.right() - 8.0 - w).max(window.x + 8.0),
-    );
-    let y = rect.y.clamp(
-        window.y + 8.0,
-        (window.bottom() - 8.0 - h).max(window.y + 8.0),
-    );
-    Rect::new(x.round(), y.round(), w.round(), h.round())
 }

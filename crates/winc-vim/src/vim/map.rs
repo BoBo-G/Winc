@@ -1,11 +1,11 @@
 //! 用户的映射：按模式把一串按键换成另一串按键或宿主的命令，不递归。
 //!
 //! 已输入的按键是某条映射的前缀时先保存起来等待后续的按键；宿主在等待超过设定的时间后调用
-//! [`Vim::timeout`]。插入模式下等待中的字符先输入到文本里，映射匹配之后再撤回。
+//! [`Vim::timeout`]。插入模式下前缀不写入文档，避免命中映射时留下多余的撤销记录。
 
 use super::{Shared, Vim};
 use crate::command::Mode;
-use crate::host::{AppCommand, Host, Input, Message};
+use crate::host::{AppCommand, Host, Message};
 use crate::key::Key;
 
 /// 映射的右侧。
@@ -50,7 +50,11 @@ impl Vim {
 
     /// 返回当前可以开始一条映射的模式；正在输入多键命令或其参数时返回 `None`。
     fn map_mode(&self) -> Option<Mode> {
-        if self.prompt().is_some() || self.confirm.is_some() || !self.parser.at_start() {
+        if self.prompt().is_some()
+            || self.confirm.is_some()
+            || !self.parser.at_start()
+            || !self.helix.is_idle()
+        {
             return None;
         }
         Some(match self.mode {
@@ -76,16 +80,14 @@ impl Vim {
                 return self.key_raw(shared, host, key);
             }
         }
-        self.mapped.push((key, false));
+        self.mapped.push(key);
         self.map_resolve(shared, host, false);
         true
     }
 
     /// 已保存的按键不再等待后续按键，立即处理。
     pub(super) fn map_timeout(&mut self, shared: &mut Shared, host: &mut impl Host) {
-        if !self.mapped.is_empty() {
-            self.map_resolve(shared, host, true);
-        }
+        self.map_resolve(shared, host, true);
     }
 
     /// 处理已保存的按键：能匹配更长的映射且 `expired` 为假时继续等待；否则执行与开头的按键
@@ -96,42 +98,29 @@ impl Vim {
                 self.map_pass(shared, host);
                 continue;
             };
-            let typed: Vec<Key> = self.mapped.iter().map(|(key, _)| *key).collect();
+            let typed = self.mapped.as_slice();
             let of_mode = || {
                 shared
                     .mappings
                     .iter()
                     .filter(|mapping| mapping.mode == mode)
             };
-            let longer = of_mode().any(|mapping| {
-                mapping.keys.len() > typed.len() && mapping.keys.starts_with(&typed)
-            });
-            if longer && !expired {
-                // 插入模式下等待中的字符先显示出来。
-                if let Some((key, shown)) = self.mapped.last_mut()
-                    && mode == Mode::Insert
-                    && !*shown
-                    && let Some(c) = key.as_char()
-                {
-                    *shown = true;
-                    self.play(host, &Input::Text(c.to_string()));
-                }
+            if !expired
+                && of_mode().any(|mapping| {
+                    mapping.keys.len() > typed.len() && mapping.keys.starts_with(typed)
+                })
+            {
                 return;
             }
             let best = of_mode()
                 .filter(|mapping| typed.starts_with(&mapping.keys))
-                .max_by_key(|mapping| mapping.keys.len())
-                .cloned();
+                .max_by_key(|mapping| mapping.keys.len());
             let Some(mapping) = best else {
                 self.map_pass(shared, host);
                 continue;
             };
-            // 撤回已显示的字符。
-            let used: Vec<(Key, bool)> = self.mapped.drain(..mapping.keys.len()).collect();
-            for _ in used.iter().filter(|(_, shown)| *shown) {
-                self.play(host, &Input::Backspace { word: false });
-            }
-            match mapping.to {
+            self.mapped.drain(..mapping.keys.len());
+            match mapping.to.clone() {
                 Mapped::Keys(keys) => {
                     host.begin_group();
                     self.play_now(shared, host, &keys, false);
@@ -146,11 +135,9 @@ impl Vim {
         }
     }
 
-    /// 把保存的第一个按键按原样处理；已显示在文本里的字符不再输入。
+    /// 把保存的第一个按键按原样处理。
     fn map_pass(&mut self, shared: &mut Shared, host: &mut impl Host) {
-        let (key, shown) = self.mapped.remove(0);
-        if !shown {
-            self.type_key(shared, host, key, false);
-        }
+        let key = self.mapped.remove(0);
+        self.type_key(shared, host, key, false);
     }
 }

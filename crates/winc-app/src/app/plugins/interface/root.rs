@@ -27,7 +27,10 @@ pub struct RootEntries {
 }
 
 impl WindowInterface {
-    pub(super) fn root_names(&self, root: Option<&Path>) -> Option<&HashSet<String>> {
+    pub(in crate::app::plugins) fn root_names(
+        &self,
+        root: Option<&Path>,
+    ) -> Option<&HashSet<String>> {
         let entries = self.root.as_ref()?;
         (root == Some(entries.root.as_path())).then_some(&entries.matched)
     }
@@ -259,8 +262,12 @@ impl App {
             *root == entries.root && *requested == entries.requested
         }) && self.editor.root() == Some(entries.root.as_path())
         {
+            let changed = (ui.root.as_ref()).is_none_or(|old| old.matched != entries.matched);
             ui.root = Some(entries);
             ui.invalidate_buttons();
+            if changed {
+                self.sidebar_pages_changed();
+            }
             self.request_redraw();
         }
     }

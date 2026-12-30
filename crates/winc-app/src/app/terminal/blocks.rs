@@ -25,7 +25,7 @@ const ERROR_LINES: u64 = 20_000;
 
 /// 重新运行 `text` 要发给 shell 的字节：⌃U 清掉提示符后面已经敲的字，命令按粘贴的方式送进去
 /// （开了括号粘贴时多行命令不会一行一行地跑），再回车。
-fn rerun_bytes(text: &str, modes: Modes) -> Vec<u8> {
+pub(super) fn rerun_bytes(text: &str, modes: Modes) -> Vec<u8> {
     let mut bytes = vec![0x15];
     input::paste(text, modes, &mut bytes);
     bytes.push(b'\r');

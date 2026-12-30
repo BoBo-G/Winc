@@ -173,13 +173,21 @@ impl Node {
 /// 空白只决定命令在哪里结束，不显示（`\text` 里的除外）。不在环境里写的 `\\`、`&` 也分行、
 /// 分列（按行排成一张表），这时整个公式是一个 [`Grid`]。
 pub fn parse(tex: &str) -> Node {
-    let mut parser = Parser {
-        chars: tex.chars().collect(),
-        at: 0,
-        right: String::new(),
-        depth: 0,
-    };
-    let rows = parser.rows();
+    formula(Parser::new(tex).rows(None))
+}
+
+/// 解析图中含首尾 `$$` 的公式标签。正文允许局部显示错误，图中解析失败时保留整段原文。
+pub fn parse_label(text: &str) -> Option<Node> {
+    let tex = text.strip_prefix("$$")?.strip_suffix("$$")?;
+    if tex.trim().is_empty() {
+        return None;
+    }
+    let mut parser = Parser::new(tex);
+    let rows = parser.rows(None);
+    (!parser.invalid).then(|| formula(rows))
+}
+
+fn formula(rows: Vec<Vec<Node>>) -> Node {
     match <[Vec<Node>; 1]>::try_from(rows) {
         Ok([row]) if row.len() == 1 => match row.into_iter().next() {
             // 只有一个节点（比如整个公式是一个环境）：不用再包一层。
@@ -230,6 +238,8 @@ enum End {
     Column,
     /// `\\`：下一行。
     Line,
+    /// 读到 `\end`，由调用方核对环境名。
+    Environment,
 }
 
 struct Parser {
@@ -239,9 +249,26 @@ struct Parser {
     right: String,
     /// 当前的嵌套层数（层，见 [`MAX_DEPTH`]）。
     depth: usize,
+    /// 解析时是否遇到错误节点或缺失的参数、结束标记。
+    invalid: bool,
 }
 
 impl Parser {
+    fn new(tex: &str) -> Self {
+        Self {
+            chars: tex.chars().collect(),
+            at: 0,
+            right: String::new(),
+            depth: 0,
+            invalid: false,
+        }
+    }
+
+    fn error(&mut self, text: String) -> Node {
+        self.invalid = true;
+        Node::Error(text)
+    }
+
     fn peek(&self) -> Option<char> {
         self.chars.get(self.at).copied()
     }
@@ -255,7 +282,7 @@ impl Parser {
     /// 一格一格、逐行读到 `\end` 或者结尾。
     ///
     /// 末尾 `\\` 留下的空行不保留。
-    fn rows(&mut self) -> Vec<Vec<Node>> {
+    fn rows(&mut self, environment: Option<&str>) -> Vec<Vec<Node>> {
         let mut rows: Vec<Vec<Node>> = vec![Vec::new()];
         loop {
             let (cell, end) = self.row(Stop::Cell);
@@ -265,7 +292,15 @@ impl Parser {
             match end {
                 End::Column => {}
                 End::Line => rows.push(Vec::new()),
-                End::Done => break,
+                End::Environment => {
+                    let name = self.group_text();
+                    self.invalid |= environment != Some(name.as_str());
+                    break;
+                }
+                End::Done => {
+                    self.invalid |= environment.is_some();
+                    break;
+                }
             }
         }
         if rows.len() > 1
@@ -313,11 +348,16 @@ impl Parser {
         loop {
             self.skip_space();
             let Some(c) = self.peek() else {
+                self.invalid |= stop != Stop::Cell;
                 return (Node::Row(nodes), End::Done);
             };
             self.at += 1;
             match c {
                 '}' if stop == Stop::Brace => break,
+                '}' => {
+                    self.invalid = true;
+                    nodes.push(symbol(c));
+                }
                 ']' if stop == Stop::Bracket => break,
                 '&' if stop == Stop::Cell => return (Node::Row(nodes), End::Column),
                 '{' => {
@@ -363,10 +403,7 @@ impl Parser {
                             }
                             return (Node::Row(nodes), End::Line);
                         }
-                        "end" if stop == Stop::Cell => {
-                            self.group_text();
-                            return (Node::Row(nodes), End::Done);
-                        }
+                        "end" if stop == Stop::Cell => return (Node::Row(nodes), End::Environment),
                         "right" if stop == Stop::Right => {
                             self.right = self.delimiter();
                             return (Node::Row(nodes), End::Done);
@@ -410,7 +447,7 @@ impl Parser {
     fn rest(&mut self) -> Node {
         let text = self.chars[self.at..].iter().collect();
         self.at = self.chars.len();
-        Node::Error(text)
+        self.error(text)
     }
 
     /// 跳到 `close` 之后。
@@ -418,24 +455,29 @@ impl Parser {
         while let Some(c) = self.peek() {
             self.at += 1;
             if c == close {
-                break;
+                return;
             }
         }
+        self.invalid = true;
+    }
+
+    /// 查看必填参数的开头，缺失时仍允许正文继续排版。
+    fn argument_start(&mut self) -> Option<char> {
+        self.skip_space();
+        let first = self.peek();
+        self.invalid |= first.is_none();
+        first
     }
 
     /// `{…}` 里的原文（不解析）；不是 `{` 开头时取一个字。
     fn group_text(&mut self) -> String {
-        self.skip_space();
-        if self.peek() != Some('{') {
-            return self
-                .peek()
-                .map(|c| {
-                    self.at += 1;
-                    c.to_string()
-                })
-                .unwrap_or_default();
-        }
+        let Some(c) = self.argument_start() else {
+            return String::new();
+        };
         self.at += 1;
+        if c != '{' {
+            return c.to_string();
+        }
         let start = self.at;
         let mut depth = 1;
         while let Some(c) = self.peek() {
@@ -453,13 +495,13 @@ impl Parser {
                 _ => {}
             }
         }
+        self.invalid = true;
         self.chars[start..].iter().collect()
     }
 
     /// 一个参数：`{…}` 一组，或者一个符号、一个命令。
     fn argument(&mut self) -> Node {
-        self.skip_space();
-        let Some(c) = self.peek() else {
+        let Some(c) = self.argument_start() else {
             return Node::empty();
         };
         // 命令的参数也是命令（`\hat\hat x`）时不经过 `row`，因此在这里计入一层。
@@ -491,8 +533,7 @@ impl Parser {
 
     /// `\left`、`\big` 后面的括号。
     fn delimiter(&mut self) -> String {
-        self.skip_space();
-        let Some(c) = self.peek() else {
+        let Some(c) = self.argument_start() else {
             return String::new();
         };
         self.at += 1;
@@ -557,7 +598,7 @@ impl Parser {
                 let (body, _) = self.row(Stop::Right);
                 Node::Fenced(left, boxed(body), std::mem::take(&mut self.right))
             }
-            "right" => Node::Error("\\right".into()),
+            "right" => self.error("\\right".into()),
             "middle" => Node::Big(self.delimiter(), 2, Class::Rel),
             "big" | "Big" | "bigg" | "Bigg" | "bigl" | "Bigl" | "biggl" | "Biggl" | "bigr"
             | "Bigr" | "biggr" | "Biggr" | "bigm" | "Bigm" | "biggm" | "Biggm" => {
@@ -697,6 +738,7 @@ impl Parser {
             }
             "begin" => self.environment(),
             "end" => {
+                self.invalid = true;
                 self.group_text();
                 Node::empty()
             }
@@ -718,15 +760,15 @@ impl Parser {
                         Node::Op(text.to_owned(), false, (!limits).then_some(false))
                     }
                 },
-                None => Node::Error(format!("\\{name}")),
+                None => self.error(format!("\\{name}")),
             },
         }
     }
 
     /// `\begin{…}` 之后：环境的名字、内容，直到 `\end{…}` 为止。
     fn environment(&mut self) -> Node {
-        let name = self.group_text();
-        let name = name.trim_end_matches('*');
+        let environment = self.group_text();
+        let name = environment.trim_end_matches('*');
         // `array`、`aligned` 等允许可选纵向对齐参数 `[t]`/`[b]`/`[c]`。
         if matches!(
             name,
@@ -743,7 +785,7 @@ impl Parser {
                 .filter(|c| matches!(c, 'l' | 'c' | 'r'))
                 .collect();
         }
-        let rows = self.rows();
+        let rows = self.rows(Some(&environment));
         let (left, right) = match name {
             "pmatrix" => ("(", ")"),
             "bmatrix" => ("[", "]"),

@@ -214,6 +214,19 @@ fn merged_log_opens_files_in_the_selected_worktree() {
     app.press_log(LogTarget::File(0));
     git_wait(&mut app, |app| app.log_diff_tree_source().is_some());
     assert_eq!(app.log_diff_tree_source().unwrap().1, other);
+
+    // 定位被筛掉的 HEAD 后，提交和分支仍须归属该工作树。
+    git_in(&other, &["commit", "-q", "--allow-empty", "-m", "detached"]);
+    app.run_action(Action::GitShowLog);
+    app.change_log_query(|q| {
+        q.repository_branches = vec![(other.clone(), "refs/heads/main".into())]
+    });
+    app.press_log(LogTarget::LocateHead);
+    let view = app.log_view().unwrap();
+    let head = &view.commits[view.selected.unwrap()];
+    assert!(head.is_head());
+    assert_eq!(head.repository.as_deref(), Some(&other));
+    assert_eq!(app.git.root.as_ref(), Some(&root));
     std::fs::remove_dir_all(root).unwrap();
 }
 

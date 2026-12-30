@@ -16,6 +16,15 @@ fn write_temp(name: &str, content: &[u8]) -> PathBuf {
     path
 }
 
+fn build_index(
+    file: Handle,
+    workers: u64,
+    progress: Option<&ReadProgress>,
+) -> io::Result<Original> {
+    let metadata = file.metadata()?;
+    Original::open(file, metadata, workers, progress, None)
+}
+
 fn open(name: &str, content: &[u8]) -> (LargeText, PathBuf) {
     let path = write_temp(name, content);
     (LargeText::open(File::open(&path).unwrap()).unwrap(), path)
@@ -61,13 +70,14 @@ fn whole(large: &LargeText) -> String {
 
 #[test]
 fn segmented_index_matches_single_pass() {
-    let content = sample(5000);
+    // 样本跨越多个磁盘读取块，串行与并行应给出相同的全局坐标。
+    let content = sample(40000);
     let path = write_temp("segments", content.as_bytes());
-    let single = Original::open(File::open(&path).unwrap().into(), 1, None).unwrap();
+    let single = build_index(File::open(&path).unwrap().into(), 1, None).unwrap();
     // 各段扫描过的字节都计入进度，合起来正好是整个文件。
     let progress = ReadProgress::default();
     progress.begin(content.len() as u64);
-    let parallel = Original::open(File::open(&path).unwrap().into(), 7, Some(&progress)).unwrap();
+    let parallel = build_index(File::open(&path).unwrap().into(), 7, Some(&progress)).unwrap();
     assert_eq!(progress.fraction(), Some(1.0));
 
     assert_eq!(
@@ -76,7 +86,7 @@ fn segmented_index_matches_single_pass() {
     );
     assert_eq!(parallel.longest_line, single.longest_line);
 
-    for line in (0..single.newlines).step_by(3) {
+    for line in (0..single.newlines).step_by(31) {
         assert_eq!(
             parallel.locate_line(line),
             single.locate_line(line),
@@ -84,6 +94,63 @@ fn segmented_index_matches_single_pass() {
         );
     }
 
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn local_first_block_preserves_bom_utf8_boundaries_and_exact_progress() {
+    // 探测的 8 KiB 不足以显示长行。64 KiB 的显示边界和 128 KiB 的校验边界都跨字符。
+    let visible = "a".repeat((64 << 10) - 1);
+    let mut content = format!("{visible}😀\r\n");
+    content.push_str(&"x".repeat(CHUNK - content.len() - 1));
+    content.push_str("甲\n尾");
+    for bom in ["", "\u{feff}"] {
+        let raw = format!("{bom}{content}");
+        let path = write_temp("prepared-prefix", raw.as_bytes());
+        let opened = winc_backend::fs::open(&path, winc_search::BINARY_SNIFF).unwrap();
+        let progress = ReadProgress::default();
+        progress.enable_prefix(&path);
+        // 进度比例最多为 1，用双倍分母捕获预读被重复计数的错误。
+        progress.begin(raw.len() as u64 * 2);
+        let text = LargeText::open_local(opened, Some(&progress), true).unwrap();
+        assert_eq!(progress.fraction(), Some(0.5));
+        let lines: Vec<_> = progress.first_lines(&path).unwrap().collect();
+        assert_eq!(lines, [visible.as_str()]);
+        assert_eq!(text.has_bom(), !bom.is_empty());
+        assert!(text.is_utf8() && text.is_crlf());
+        assert_eq!(text.end_pos(), content.chars().count());
+        assert_eq!(text.line_count(), 3);
+        assert_eq!(text.line_content(2).slice(), "尾");
+        assert!(text.original.head_intact() && text.original.tail_intact());
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn local_preview_rejects_stale_sniff_and_invalidates_late_encoding_failure() {
+    let mut bytes = vec![b'a'; CHUNK * 2];
+    let path = write_temp("prepared-stale", &bytes);
+    let open = || winc_backend::fs::open(&path, winc_search::BINARY_SNIFF).unwrap();
+    let read = |opened| {
+        let progress = ReadProgress::default();
+        progress.enable_prefix(&path);
+        let result = LargeText::open_local(opened, Some(&progress), true);
+        assert!(progress.first_lines(&path).is_none());
+        result
+    };
+    // 保持元数据不变，模拟第 4 KiB 之后的探测字节过时。
+    let mut stale = open();
+    stale.head[7000] = b'b';
+    assert!(read(stale).is_err());
+    let truncated = open();
+    std::fs::write(&path, b"x").unwrap();
+    assert!(read(truncated).is_err());
+    for bad in [CHUNK - 32, CHUNK + 1] {
+        bytes[bad] = 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(!read(open()).unwrap().is_utf8());
+        bytes[bad] = b'a';
+    }
     std::fs::remove_file(path).unwrap();
 }
 
@@ -169,6 +236,37 @@ fn random_edits_match_rope() {
         })
         .collect();
     assert_eq!(visited, expected);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn appending_to_a_long_line_keeps_shared_positions_and_split_crlf() {
+    use std::io::Write as _;
+    let mut expected = "文".repeat(CHUNK);
+    expected.push('\r');
+    let (mut large, path) = open("grow-long", expected.as_bytes());
+    let mut writer = File::options().append(true).open(&path).unwrap();
+    let old = large.try_clone().unwrap();
+    for part in ["\n", "尾🙂", "\r", "\n"] {
+        writer.write_all(part.as_bytes()).unwrap();
+        assert_eq!(large.grow().unwrap().0, part.chars().count() as u64);
+        expected.push_str(part);
+    }
+    assert!(large.is_crlf());
+    assert_eq!(large.original.longest_line, (3 * CHUNK + 1) as u64);
+    assert_eq!(
+        large.original.checkpoints.len(),
+        old.original.checkpoints.len() + 1
+    );
+    assert!(Arc::ptr_eq(&old.original.marks, &large.original.marks));
+    assert_eq!(old.line_count(), 1);
+    assert_eq!(whole(&large), expected);
+    let reopened = LargeText::open(File::open(&path).unwrap()).unwrap();
+    assert_eq!(large.original.checkpoints, reopened.original.checkpoints);
+    assert_eq!(
+        large.original.locate_char(large.original.chars - 2),
+        reopened.original.locate_char(reopened.original.chars - 2)
+    );
     std::fs::remove_file(path).unwrap();
 }
 
@@ -462,4 +560,87 @@ fn measure_large_file_open() {
         text.line_count(),
         size >> 10
     );
+}
+
+#[test]
+fn scan_ranges_cover_the_file_exactly_once() {
+    // 覆盖未满一批、整批多一个字节、分段数封顶以及字节偏移的上界。
+    for workers in [1, 2, 7, 8] {
+        for len in [
+            1,
+            (8 << 20) - 1,
+            (64 << 20) + 1,
+            100 << 20,
+            1 << 30,
+            (8 << 30) + 1,
+            u64::MAX,
+        ] {
+            let plan = ScanPlan::new(len, workers);
+            assert!((1..=1024).contains(&plan.parts));
+            let mut end = 0;
+            for i in 0..plan.parts {
+                let part = plan.range(i);
+                assert_eq!(part.start, end);
+                assert!(!part.is_empty());
+                end = part.end;
+            }
+            assert_eq!(end, len);
+        }
+    }
+}
+
+#[test]
+fn aligned_partitions_preserve_split_utf8_crlf_and_tail_positions() {
+    let block = SCAN_CHUNK;
+    let mut data = vec![b'x'; 3 * block + 13];
+    data[block - 1..block + 1].copy_from_slice(b"\r\n");
+    data[2 * block - 2..2 * block + 2].copy_from_slice("🌍".as_bytes());
+    data[3 * block] = b'\n';
+    let path = write_temp("aligned-parts", &data);
+    let index = |workers| build_index(File::open(&path).unwrap().into(), workers, None).unwrap();
+    let parallel = index(4);
+    let serial = index(1);
+    assert!(parallel.utf8 && parallel.crlf);
+    assert_eq!(parallel.chars, serial.chars);
+    assert_eq!(parallel.newlines, serial.newlines);
+    assert_eq!(parallel.longest_line, serial.longest_line);
+    for line in 0..=serial.newlines {
+        assert_eq!(parallel.locate_line(line), serial.locate_line(line));
+    }
+    for offset in [0, block, block * 2, block * 3, data.len() - 4] {
+        assert_eq!(
+            parallel.locate_char(offset as u64),
+            serial.locate_char(offset as u64)
+        );
+    }
+    // 相同的分界被截短时必须拒绝整个索引，不得交付部分正文。
+    let file = Handle::from(File::open(&path).unwrap());
+    let before = file.metadata().unwrap();
+    std::fs::write(&path, b"x").unwrap();
+    assert!(Original::open(file, before, 4, None, None).is_err());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn short_reads_do_not_seed_line_starts_or_validate_recovery_boundaries() {
+    let content = "汉🙂\na\nplain";
+    let (mut large, path) = open("short-line-probe", content.as_bytes());
+    std::fs::write(&path, b"x").unwrap();
+    assert_ne!(large.original.locate_line(2), (10, 5));
+    std::fs::write(&path, content).unwrap();
+    assert_eq!(large.original.locate_line(2), (10, 5));
+    // 命中过行首不能让片段恢复跳过字符边界校验。短读仍须阻止保存。
+    std::fs::write(&path, b"x").unwrap();
+    assert!(!large.original.locate_checked(5).2);
+    assert!(!large.snapshot_intact());
+    assert!(large.write_to(&mut Vec::new()).is_err());
+
+    // 请求超出末尾时只能记下实际行号。以后末尾追加，新的行号不能命中旧行首。
+    std::fs::write(&path, content).unwrap();
+    assert_eq!(large.original.locate_line(3), (10, 5));
+    std::fs::write(&path, format!("{content}\n新行")).unwrap();
+    large.grow().unwrap();
+    assert_eq!(large.original.locate_line(3), (16, 11));
+    assert_eq!(large.line_content(3).slice(), "新行");
+    std::fs::remove_file(path).unwrap();
 }

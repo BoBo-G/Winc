@@ -55,7 +55,6 @@ use crate::app::NoticeKind;
 use crate::app::editor::editing::LIVE_WRAP_CHARS;
 use winc_keymap::Action;
 use winc_layout::{Scrollbar, hscrollbar_thumb};
-use winc_theme::SCROLLBAR_HIT;
 
 /// 差异标签顶部标题栏的高度（逻辑像素）；标题栏包含两侧的标题，右端为统计和按钮。
 pub(crate) const DIFF_HEADER: f32 = 36.0;
@@ -373,10 +372,11 @@ pub(crate) struct DiffParts {
 }
 
 impl DiffParts {
-    /// 两侧各自的断行宽度（显示列）：文字区宽度减去两边留白，按字符宽 `cell` 折算，至少 1 列。
-    pub(crate) fn wrap_columns(&self, cell: f32) -> [usize; 2] {
+    /// 两侧各自的断行宽度（显示列）：两边留白，靠右边缘的一侧还须避开滚动条的热区 `bar`。
+    pub(in crate::app) fn wrap_columns(&self, cell: f32, bar: f32) -> [usize; 2] {
         self.panes.map(|pane| {
-            ((pane.text.w - 2.0 * DIFF_TEXT_PAD) / cell)
+            let right = (pane.text.right() - DIFF_TEXT_PAD).min(self.body.right() - bar);
+            ((right - pane.text.x - DIFF_TEXT_PAD) / cell)
                 .floor()
                 .max(1.0) as usize
         })
@@ -614,7 +614,7 @@ impl App {
             None if open => self.editor.open_document_pending(path),
             None => return None,
         };
-        if winc_backend::is_remote(path) {
+        if winc_backend::is_remote(path) || self.editor.documents[index].recovery_pending() {
             self.load_in_background(index);
         } else {
             self.editor.load(index);
@@ -823,7 +823,7 @@ impl App {
             self.git.commit.staging(),
         );
         let parts = diff_parts(editor, view, layout);
-        let cols = parts.wrap_columns(cell);
+        let cols = parts.wrap_columns(cell, self.layout.scrollbar_hit());
 
         // 按屏幕上最上方的显示行定位（见 `top_side`）：两侧在视图中线对齐时，该行不一定是由滚动位置
         // 换算出的行。

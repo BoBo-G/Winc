@@ -57,7 +57,7 @@ impl Vim {
         host: &impl Host,
         command: Command,
     ) -> Option<(Vec<Selection>, usize)> {
-        let all = host.selections();
+        let (all, primary) = super::selections(host);
         if all.len() < 2 || !per_cursor(command) {
             return None;
         }
@@ -75,9 +75,7 @@ impl Vim {
                 return None;
             }
         }
-        let primary = host.selection();
-        let index = all.iter().position(|s| *s == primary).unwrap_or(0);
-        Some((all, index))
+        Some((all, primary))
     }
 
     /// 在 `all` 的每个选区上各执行一次命令 `command`；`primary` 是主选区的下标。
@@ -92,7 +90,7 @@ impl Vim {
         let linewise = self.visual.is_some_and(|v| v.kind == VisualKind::Line);
         let visual = self.visual.is_some();
         // 寄存器的内容由同样个数的光标写入时，粘贴逐个对应。
-        let pieces: Option<Vec<String>> = match command.body {
+        let pieces = match command.body {
             Body::Action {
                 action:
                     Action::PasteAfter
@@ -100,10 +98,8 @@ impl Vim {
                     | Action::PasteAfterMove
                     | Action::PasteBeforeMove,
                 ..
-            } => Self::read_register(shared, host, command.register).and_then(|content| {
-                (shared.pieces.clone())
-                    .filter(|pieces| pieces.len() == all.len() && pieces.join("\n") == content.text)
-            }),
+            } => Self::read_register(shared, host, command.register)
+                .filter(|content| content.piece_count() == all.len()),
             _ => None,
         };
 
@@ -146,10 +142,9 @@ impl Vim {
                 let pos = text::on_char(host.text(), selection.head);
                 self.settle(host, pos);
             }
-            shared.piece = pieces.as_ref().map(|pieces| Content {
-                kind: Kind::Charwise,
-                text: pieces[index].clone(),
-            });
+            shared.piece = pieces
+                .as_ref()
+                .map(|content| Content::new(Kind::Charwise, content.piece(index).to_owned()));
             let before = host.text().end_pos();
             self.execute(shared, host, command);
             let after = host.text().end_pos();
@@ -175,24 +170,20 @@ impl Vim {
 
         // 各光标写入寄存器的文本合成一份。
         let captured = shared.capture.take().unwrap_or_default();
-        if let Some((_, source)) = captured.first().cloned() {
-            let texts: Vec<Content> = captured.into_iter().rev().map(|(c, _)| c).collect();
-            let all_lines = texts.iter().all(|c| c.kind == Kind::Linewise);
-            let kind = if all_lines {
+        if let Some(&(_, source)) = captured.first() {
+            let kind = if captured.iter().all(|(c, _)| c.kind == Kind::Linewise) {
                 Kind::Linewise
             } else {
                 Kind::Charwise
             };
-            let texts: Vec<String> = texts.into_iter().map(|c| c.text).collect();
-            let text = texts.join("\n");
+            let texts = captured.into_iter().rev().map(|(c, _)| c.text);
             Self::write_register(
                 shared,
                 host,
                 command.register,
-                Content { kind, text },
+                Content::join(kind, texts),
                 source,
             );
-            shared.pieces = Some(texts);
         }
 
         let inserting = session.is_some();

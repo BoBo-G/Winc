@@ -3,8 +3,6 @@
 //! 已跟踪的文件默认勾上，取消勾选的文件、差异中取消勾选的各处改动和各行记在这里。暂存区视图
 //! （[`CommitState::staging`]）不使用这些记录，各项的状态直接取自暂存区。
 
-use std::sync::PoisonError;
-
 use winc_core::diff::{LineSet, Pick};
 use winc_editor::diff_view::LEFT;
 use winc_editor::format::Cancel;
@@ -159,7 +157,7 @@ impl App {
     pub(in crate::app) fn unmarked_confirmed(&mut self, agreed: Option<Vec<PathBuf>>) {
         self.git.commit.unmarked_asking = false;
         let Some(agreed) = agreed else {
-            self.git.commit.drop_push_intent();
+            self.git.commit.cancel_commit_attempt();
             return;
         };
         self.git.commit.unmarked_agreed.extend(agreed);
@@ -170,43 +168,26 @@ impl App {
     ///
     /// 提交按磁盘上的内容：勾上的文件在编辑器中未保存的修改先保存。没写提交信息、一个都没勾时在
     /// 状态栏说明，不提交。
-    pub(super) fn git_commit_picked(&mut self) {
-        let message = self.git.commit.commit_message();
+    pub(super) fn git_commit_picked(&mut self, message: String, rebasing: bool) {
         let Some(status) = self.git.status.as_ref() else {
             return;
         };
-        let rebasing = status.operation == Some(Operation::Rebase);
-        if self.git.commit.message_unwritten() && !rebasing {
-            self.flash(t!("git-commit-message-required"));
-            self.set_focus(Focus::CommitMessage);
-            return;
-        }
         let checked: Vec<PathBuf> = (self.git.commit.picked_entries(status))
             .map(|e| e.path.clone())
             .collect();
-        let unsaved: Vec<PathBuf> = (self.git.commit.picked_entries(status))
+        let mut unsaved: Vec<PathBuf> = (self.git.commit.picked_entries(status))
             .filter(|e| commits_disk_content(e))
             .map(|e| e.path.clone())
             .collect();
-        // 修改上次提交、合并或变基暂停时只动当前仓库。
-        let alone = self.git.commit.amend || status.operation.is_some();
+        self.each_other_commit_repository(|_, status| {
+            let entries = status
+                .entries
+                .iter()
+                .filter(|e| self.other_entry_committed(e) && commits_disk_content(e));
+            unsaved.extend(entries.map(|e| e.path.clone()));
+        });
         if !self.save_dirty_documents(&unsaved) {
             return;
-        }
-        if !alone {
-            let taken = |status: &Status| -> Vec<PathBuf> {
-                (status.entries.iter())
-                    .filter(|e| self.other_checked(&e.path) && !e.conflicted())
-                    .filter(|e| commits_disk_content(e))
-                    .map(|e| e.path.clone())
-                    .collect()
-            };
-            let others: Vec<PathBuf> = (self.other_plans().iter())
-                .flat_map(|(root, ..)| self.status_in(root, taken).unwrap_or_default())
-                .collect();
-            if !self.save_dirty_documents(&others) {
-                return;
-            }
         }
         let Some(status) = self.git.status.as_ref() else {
             return;
@@ -244,14 +225,14 @@ impl App {
             .flat_map(|e| std::iter::once(e.path.clone()).chain(e.from.clone()))
             .collect();
         let amend = state.amend;
-        let others = if alone {
-            Vec::new()
-        } else {
-            self.other_plans()
-        };
-        let own = !plan.is_empty();
-        if !own && others.is_empty() && !amend && !rebasing {
+        let others = self.other_plans();
+        let own = !plan.is_empty() || amend || rebasing;
+        let merging = status.operation.is_some();
+        if !own && others.is_empty() {
             self.flash(t!("git-commit-nothing-checked"));
+            return;
+        }
+        if self.commit_targets_changed(own, others.iter().map(|(root, ..)| root.as_path())) {
             return;
         }
         // 变基停下来时：勾上的文件标记为已解决，继续变基（git 用原来的提交信息）。
@@ -265,90 +246,31 @@ impl App {
             });
             return;
         }
-        let merging = status.operation.is_some();
-        let committed: Vec<PathBuf> = others.iter().map(|(root, ..)| root.clone()).collect();
-        self.git.commit.others_left = self.others_left(&committed);
-        self.git.commit.committed_with = committed;
         // 只提交一部分改动的文件仍有更改，留在原来的变更列表中。
         let partial: HashSet<&PathBuf> = plan.partial.iter().map(|file| &file.path).collect();
         self.git.commit.committed_paths = (checked.into_iter())
             .filter(|path| !partial.contains(path))
             .collect();
         self.git.commit.committed_partial = partial.into_iter().cloned().collect();
-        let state = &self.git.commit;
-        let options = CommitOptions {
-            amend,
-            sign_off: self.commit_signs_off(),
-            no_verify: state.no_verify,
-        };
-        let sender = state.results.0.clone();
         let indent_heuristic = self.editor.diff_indent_heuristic;
-        self.git.commit.busy = true;
-        self.git.commit.unmarked_agreed.clear();
-        let pushes = self.git.commit.push_after;
-        self.run_git_job(move |git, root| {
-            // 先提交当前仓库，再依次提交其他仓库勾上的文件；其中一个失败就停下，已经提交的保留。
-            let work = |git: &Git| {
-                let mut done = super::others::CommittedIn::default();
-                if own || amend {
-                    let oid = write_picked(
-                        git,
-                        root,
-                        (&message, options),
-                        &plan,
-                        merging,
-                        indent_heuristic,
-                    )?;
-                    done.add(root, oid);
-                }
-                for (other, plan, sign_off) in &others {
-                    let options = CommitOptions {
-                        amend: false,
-                        sign_off: *sign_off,
-                        ..options
-                    };
-                    let oid = write_picked(
-                        git,
-                        other,
-                        (&message, options),
-                        plan,
-                        false,
-                        indent_heuristic,
-                    );
-                    done.add(other, oid.map_err(|error| done.failed(other, &error))?);
-                }
-                Ok(done.first.unwrap_or_default())
-            };
-            let result = git.and_then(work);
-            let root = root.to_path_buf();
-            let _ = sender.send(Outcome::Committed(result, message, root, pushes));
-        });
+        self.submit_commits(
+            message,
+            own.then_some(plan),
+            others,
+            move |git, root, args, plan| {
+                write_picked(git, root, args, plan, merging, indent_heuristic)
+            },
+        );
     }
-}
 
-impl App {
-    /// 其他仓库中勾上的文件各自的提交内容：仓库的根目录、要写入暂存区的内容、是否附加签署行。
-    ///
-    /// 换仓库时带过来的、只勾了一部分改动的文件只提交勾上的改动；有合并、变基等操作进行中的
-    /// 仓库不在这里提交。
-    fn other_plans(&self) -> Vec<(PathBuf, PickedCommit, bool)> {
-        if self.other_checked_count() == 0 {
-            return Vec::new();
-        }
-        let root = self.git.root.as_deref();
-        let summaries = (self.git.summaries.lock()).unwrap_or_else(PoisonError::into_inner);
+    /// 其他仓库各自的勾选计划，保留切换仓库前的部分勾选。
+    fn other_plans(&self) -> Vec<(PathBuf, PickedCommit)> {
         let mut plans = Vec::new();
-        for repo in &self.git.repositories {
-            let Some(status) = summaries.get(repo).filter(|_| Some(repo.as_path()) != root) else {
-                continue;
-            };
-            if status.operation.is_some() {
-                continue;
-            }
+        self.each_other_commit_repository(|repo, status| {
             let mut plan = PickedCommit::default();
             let skipped = &self.git.commit.other_skipped;
             for entry in &status.entries {
-                let checked = self.other_checked(&entry.path) && !entry.conflicted();
+                let checked = self.other_entry_committed(entry);
                 let partial = skipped.get(&entry.path).filter(|s| !s.is_empty());
                 if let Some(partial) = partial.filter(|_| checked) {
                     plan.push_partial(entry, partial);
@@ -363,10 +285,9 @@ impl App {
                 }
             }
             if !plan.is_empty() {
-                let sign_off = self.state.sign_off_repos.contains(repo);
-                plans.push((repo.clone(), plan, sign_off));
+                plans.push((repo.to_path_buf(), plan));
             }
-        }
+        });
         plans
     }
 }

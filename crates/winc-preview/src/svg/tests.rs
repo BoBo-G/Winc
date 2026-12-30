@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// 一像素的 PNG，供内嵌图片和外部引用共用。
+const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+
 /// 按 `w` × `h` 绘制，取坐标 (x, y) 处的像素。
 fn pixel(svg: &str, w: u32, h: u32, x: u32, y: u32) -> [u8; 4] {
     let drawing = Drawing::parse(svg, None, Some(Arc::new(BoxGlyphs))).unwrap();
@@ -115,9 +119,8 @@ fn use_bombs_and_self_references_stay_bounded() {
     assert_eq!((alpha(svg, 4, 4, 1, 1), alpha(svg, 4, 4, 3, 1)), (255, 0));
 
     // 同一张图被多次引用：只解码一次，各处共用同一份像素。
-    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
     let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><image id="i" width="2" height="2" href="data:image/png;base64,{png}"/><use href="#i" x="2"/></svg>"##
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><image id="i" width="2" height="2" href="data:image/png;base64,{PNG}"/><use href="#i" x="2"/></svg>"##
     );
     let drawing = Drawing::parse(&svg, None, None).unwrap();
     let images: Vec<&Arc<Pixels>> = drawing
@@ -130,6 +133,25 @@ fn use_bombs_and_self_references_stay_bounded() {
         .collect();
     assert_eq!(images.len(), 2);
     assert!(Arc::ptr_eq(images[0], images[1]));
+}
+
+#[test]
+fn embedded_svg_cannot_read_a_local_file_by_absolute_path() {
+    use std::io::Write;
+
+    let path = std::env::temp_dir().join(format!("winc-svg-{}.png", std::process::id()));
+    std::fs::File::create_new(&path)
+        .unwrap()
+        .write_all(&base64(PNG).unwrap())
+        .unwrap();
+    let href = path.to_string_lossy().replace('&', "&amp;");
+    let svg = format!(r#"<svg width="1" height="1"><image href="file://{href}"/></svg>"#);
+    let embedded = Drawing::parse(&svg, None, None).unwrap();
+    let file = Drawing::parse(&svg, path.parent(), None).unwrap();
+    std::fs::remove_file(path).unwrap();
+
+    assert!(embedded.items.is_empty());
+    assert!(matches!(file.items.as_slice(), [Item::Image(_)]));
 }
 
 #[test]

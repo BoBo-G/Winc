@@ -348,6 +348,7 @@ pub static ENTRIES: &[Entry] = &[
     typing("<C-t>", Action::InsertIndent),
     typing("<C-d>", Action::InsertOutdent),
     typing("<C-r>", Action::InsertRegister).with_char(),
+    typing("<C-g>u", Action::InsertBreakUndo),
     typing("<C-o>", Action::InsertNormal),
     typing("<C-e>", Action::InsertBelow),
     typing("<C-y>", Action::InsertAbove),

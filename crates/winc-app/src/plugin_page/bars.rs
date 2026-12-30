@@ -4,7 +4,7 @@ use super::*;
 use crate::app::{App, Reveal, ThumbLook};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-use winc_layout::{Scrollbar, scrollbar_thumb};
+use winc_layout::{Scrollbar, hscrollbar_thumb, scrollbar_thumb};
 
 /// 一条可见的滚动条。
 #[derive(Debug)]
@@ -15,6 +15,8 @@ pub(crate) struct PageBar {
     pub key: Option<Arc<str>>,
     /// 容器是否在末尾跟随新增内容。
     pub end: bool,
+    /// 是否为树形列表的横向滚动条。
+    pub across: bool,
     /// 完整轨道。
     pub track: Rect,
     /// 与外层视口的交集。
@@ -26,9 +28,20 @@ pub(crate) struct PageBar {
     reveal: Reveal,
 }
 
+/// 页面及可见的末尾跟随容器在同一帧的滚动状态。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PageScroll {
+    /// 页面距底部不超过一屏。
+    pub near_end: bool,
+    /// 按绘制顺序记录容器标识、是否距底部不超过一屏、是否仍在跟随末尾。
+    pub containers: Vec<(Arc<str>, bool, bool)>,
+}
+
 /// 一份布局按可见容器数复用滚动条，轨道随页面移动。
 #[derive(Default, Debug)]
 pub(crate) struct PageBars {
+    /// 内容未溢出时也要报告滚动状态。
+    pub scroll: PageScroll,
     items: Vec<PageBar>,
     used: usize,
     active: Option<(Arc<str>, Scrollbar, Reveal)>,
@@ -46,9 +59,47 @@ impl PageBars {
         scroll: f32,
         max: f32,
     ) -> Option<(Rect, ThumbLook)> {
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let near = max - scroll <= track.h;
+        match container {
+            None => self.scroll.near_end = near,
+            Some((id, true)) if clip.w > 0.0 && clip.h > 0.0 => {
+                self.scroll
+                    .containers
+                    .push((id.clone(), near, scroll == max));
+            }
+            _ => {}
+        }
         let thumb = scrollbar_thumb(track, scroll, track.h + max)?;
+        let end = container.is_some_and(|(_, end)| end);
         let key = container.map(|(id, _)| id);
+        let look = self.add(app, (key, end, false), (track, clip), thumb, (scroll, max));
+        Some((thumb, look))
+    }
+
+    /// 记录可横向滚动的树形列表 `id`，`track` 是它的可见范围。
+    pub(crate) fn show_across(
+        &mut self,
+        app: &mut App,
+        id: &Arc<str>,
+        track: Rect,
+        (scroll, max): (f32, f32),
+    ) -> Option<(Rect, ThumbLook)> {
+        let thumb = hscrollbar_thumb(track, scroll, track.w + max)?;
+        let place = (track, track);
+        let look = self.add(app, (Some(id), false, true), place, thumb, (scroll, max));
+        Some((thumb, look))
+    }
+
+    /// 记下滑块为 `thumb` 的滚动条，返回滑块的显示状态。
+    fn add(
+        &mut self,
+        app: &mut App,
+        (key, end, across): (Option<&Arc<str>>, bool, bool),
+        (track, clip): (Rect, Rect),
+        thumb: Rect,
+        (scroll, max): (f32, f32),
+    ) -> ThumbLook {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
         let previous = self.items.get(self.used).filter(|b| b.key.as_ref() == key);
         let (bar, mut reveal) = match previous {
             Some(b) => (b.bar, b.reveal),
@@ -75,7 +126,8 @@ impl PageBars {
         let item = PageBar {
             bar,
             key: key.cloned(),
-            end: container.is_some_and(|(_, end)| end),
+            end,
+            across,
             track,
             clip: track.intersect(clip),
             thumb,
@@ -88,7 +140,7 @@ impl PageBars {
             self.items[self.used] = item;
         }
         self.used += 1;
-        Some((thumb, look))
+        look
     }
 
     /// 与滚动条共用下一次唤醒时刻。
@@ -105,6 +157,7 @@ impl PageBars {
                 .then(|| (id.clone(), item.bar, item.reveal))
         });
         self.used = 0;
+        self.scroll.containers.clear();
         self.wake = None;
     }
 

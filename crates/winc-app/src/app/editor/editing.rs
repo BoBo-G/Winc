@@ -9,6 +9,20 @@ use super::*;
 
 use crate::app::scroll::editor::TopRow;
 
+/// 同文件内全部替换的确认量级。只对内存中的排版结果提示，不影响磁盘流式格式化。
+const CONFIRM_JSON_BYTES: u64 = 256 << 20;
+
+/// 确认的是这些选区按发起时的缩进和换行展开后的总量，不能移用于另一次编辑。
+#[derive(Debug)]
+pub struct JsonConfirmation {
+    id: DocumentId,
+    revision: u64,
+    layout: JsonLayout,
+    selections: (Vec<Selection>, usize),
+    indent: winc_core::Indent,
+    ending: winc_core::LineEnding,
+}
+
 /// 调整窗口大小时仍逐帧重新自动换行的最大字符数，超过时宽度稳定后再换行。
 ///
 /// 取 1 Mi：整篇断行约 4 ms，不影响逐帧绘制。
@@ -119,7 +133,7 @@ impl App {
     /// 可用宽度为文本区宽度减去左侧留白和右侧滚动条宽度。
     /// 下限取自调参：窗口极窄时每个显示行仍能显示若干字符。
     fn wrap_cells(&self) -> usize {
-        let room = self.layout.text.w - self.text_pad() - SCROLLBAR_HIT;
+        let room = self.layout.text.w - self.text_pad() - self.layout.scrollbar_hit();
         ((room / self.metrics.cell).floor() as usize).max(10)
     }
 
@@ -241,6 +255,7 @@ impl App {
         );
         let active = self.editor.active().map(|d| d.id);
         let mut changed = false;
+        let mut reveal = None;
         let mut redraw = false;
         let mut next_jobs = Vec::new();
         for (id, result) in results {
@@ -250,6 +265,17 @@ impl App {
             let place = TopRow::of(doc);
             match doc.finish_wrap(result) {
                 winc_editor::FinishWrap::Live => {
+                    // 断行前只排了视口附近的文字，屏外匹配的显示行可能已改变。
+                    if let Some((hit, scroll)) =
+                        self.caches.wrap_match.take_if(|(hit, _)| hit.doc == id)
+                        && Some(id) == active
+                        && hit.current(doc)
+                        && doc.scroll_line == scroll
+                        && (hit.source == find::MatchSource::Find
+                            || self.panels.global.revealed_match() == Some(&hit))
+                    {
+                        reveal = Some(hit.range);
+                    }
                     place.restore(doc, true);
                     changed |= Some(id) == active;
                     redraw = true;
@@ -271,6 +297,9 @@ impl App {
             self.caches.sticky_cache.clear();
             self.motion.fold_motion = None;
             self.clamp_scroll();
+            if let Some(range) = reveal {
+                self.scroll_to_match(range);
+            }
         }
         if redraw {
             self.request_redraw();
@@ -397,12 +426,12 @@ impl App {
     }
 
     /// 返回编辑区内容的总高度（逻辑像素），供滚动条使用：可滚动的距离加一屏高度。
-    pub(in crate::app) fn content_height(&self) -> f32 {
+    pub(crate) fn content_height(&self) -> f32 {
         scroll_content_height(
             self.max_scroll_line(),
             self.scroll_track().h,
             self.fonts.line_height,
-        )
+        ) + self.find_scroll_room()
     }
 
     /// 返回编辑区竖直滚动条的轨道，供绘制和点击共用。
@@ -488,7 +517,7 @@ impl App {
     /// 返回编辑区水平滚动条的轨道：文字区，右端让出竖直滚动条。
     pub(crate) fn text_hscroll_track(&self) -> Rect {
         let t = self.layout.text;
-        Rect::new(t.x, t.y, (t.w - SCROLLBAR_HIT).max(0.0), t.h)
+        Rect::new(t.x, t.y, (t.w - self.layout.scrollbar_hit()).max(0.0), t.h)
     }
 
     /// 返回当前文档文字的最大横向滚动量（逻辑像素）；差异视图和自动换行时为 0。
@@ -731,6 +760,11 @@ impl App {
         let Some(doc) = self.editor.active() else {
             return;
         };
+        // 尚未换入正文时，复制当前行会把剪贴板覆盖成空文档的一行。
+        if doc.is_pending() {
+            self.flash(t!("editor-readonly-pending"));
+            return;
+        }
         if doc.has_cursors() {
             self.copy_each(cut);
             return;
@@ -845,6 +879,9 @@ impl App {
         match self.focus {
             focus if focus.is_field() => {
                 if let Some(content) = self.clipboard_text() {
+                    if focus == Focus::PageField {
+                        self.vim_record_paste(false);
+                    }
                     self.insert_field_text(&content);
                 }
             }
@@ -924,6 +961,9 @@ impl App {
         if self.lsp_renaming() && self.lsp_rename_command(&command) {
             return;
         }
+        if self.editor.active().is_some_and(|d| d.is_pending()) && self.prefix_command(&command) {
+            return;
+        }
         let page = self.page_lines();
         let tab_width = self.editor.active_tab_width();
         let lines_before = self.line_count();
@@ -967,6 +1007,10 @@ impl App {
             return;
         };
         let revision = doc.revision;
+        let keep_folds = matches!(command, Command::CopyLines { .. })
+            || doc
+                .history_transaction(&command)
+                .is_some_and(|t| matches!(t.kind, winc_core::EditKind::CopyLines { .. }));
         doc.execute_with_auto_pairs(command, page, tab_width, self.config.auto_pairs);
         // 编辑使进行中的文本拖动失效：马上结束，指针形状随之恢复（见 `end_stale_text_drag`）。
         if doc.revision != revision {
@@ -987,7 +1031,12 @@ impl App {
             }
         }
 
-        if !select_all {
+        if keep_folds
+            && let Some(doc) = self.editor.active()
+            && let Some(pos) = doc.folded_selection_caret(doc.selection)
+        {
+            self.reveal_position(Some(pos));
+        } else if !select_all {
             self.ensure_caret_visible();
         }
         self.reset_blink();
@@ -1009,38 +1058,83 @@ impl App {
             return;
         }
         // 文档不可编辑时由 [`App::run`] 说明原因。
-        if doc.edits_text()
-            && doc.edit_blocked(&command).is_none()
-            && let Some(problem) = doc.json_problem(layout)
-        {
-            let message = json_problem_message(doc, layout, problem);
-            self.flash(message);
-            return;
+        if doc.edits_text() && doc.edit_blocked(&command).is_none() {
+            match doc.json_output_bytes(layout) {
+                Err(problem) => {
+                    self.flash(json_problem_message(doc, layout, problem));
+                    return;
+                }
+                Ok(bytes) if bytes > CONFIRM_JSON_BYTES => {
+                    let request = Arc::new(JsonConfirmation {
+                        id: doc.id,
+                        revision: doc.revision,
+                        layout,
+                        selections: doc.selections(),
+                        indent: doc.indent(),
+                        ending: doc.line_ending,
+                    });
+                    let message = t!(
+                        "editor-json-confirm-size",
+                        size = winc_editor::size_text(bytes)
+                    );
+                    let proceed = match layout {
+                        JsonLayout::Pretty => t!("cmd-pretty-print-json"),
+                        JsonLayout::Compact => t!("cmd-minify-json"),
+                    };
+                    self.show_alert(
+                        &message,
+                        t!("editor-json-confirm-detail"),
+                        vec![
+                            AlertButton::cancel(t!("common-cancel")),
+                            AlertButton::new(proceed),
+                        ],
+                        None,
+                        move |choice, _| {
+                            (choice == 1).then(|| UserEvent::JsonConfirmed(Arc::clone(&request)))
+                        },
+                    );
+                    return;
+                }
+                Ok(_) => {}
+            }
         }
         self.set_focus(Focus::Editor);
         self.run(command);
     }
 
-    /// 把当前文档的选区设为从 `from` 到 `to`（字符偏移），并滚动到光标。
-    pub(in crate::app) fn select(&mut self, from: usize, to: usize) {
-        if let Some(doc) = self.editor.active_mut() {
-            doc.selection = Selection::new(from, to);
-            doc.goal_cell = None;
+    pub(in crate::app) fn json_confirmed(&mut self, request: &JsonConfirmation) {
+        let Some(doc) = self.editor.active() else {
+            return;
+        };
+        if doc.id != request.id
+            || doc.revision != request.revision
+            || doc.indent() != request.indent
+            || doc.line_ending != request.ending
+            || doc.selections() != request.selections
+            || !doc.edits_text()
+        {
+            self.flash(t!("editor-json-confirm-changed"));
+            return;
         }
-
-        self.ensure_caret_visible();
-        self.reset_blink();
-        self.request_redraw();
+        self.set_focus(Focus::Editor);
+        self.run(Command::ReformatJson(request.layout));
     }
 
-    /// 选中跳转到的目标 `from..to`（搜索结果的匹配、定义处的名字）。
-    ///
-    /// Vim 模式中（插入模式除外）只把光标放在起点：选区会使 Vim 层进入可视模式，跳转之后应当
-    /// 停在原来的模式，与 Vim 中跳到匹配处相同。
-    pub(in crate::app) fn select_target(&mut self, from: usize, to: usize) {
-        let to = if self.vim_outside_insert() { from } else { to };
-        self.select(from, to);
-        self.reveal_in_preview(from);
+    /// 把当前文档的选区设为从 `from` 到 `to`（字符偏移），并滚动到光标。
+    pub(in crate::app) fn select(&mut self, from: usize, to: usize) {
+        self.place_selection(Selection::new(from, to));
+        self.ensure_caret_visible();
+    }
+
+    /// 更新选区和光标。查找跳转按整段匹配定位，其他操作按光标定位。
+    pub(super) fn place_selection(&mut self, selection: Selection) {
+        self.vim_commit_insert_prefix();
+        if let Some(doc) = self.editor.active_mut() {
+            doc.selection = selection;
+            doc.goal_cell = None;
+        }
+        self.reset_blink();
+        self.request_redraw();
     }
 }
 
@@ -1067,6 +1161,7 @@ fn json_problem_message(
             )
         }
         JsonError::Incomplete => t!("editor-json-incomplete", action = action),
+        JsonError::OutputTooLarge => t!("editor-json-output-too-large").to_owned(),
         JsonError::TooDeep => t!(
             "editor-json-too-deep",
             action = action,
@@ -1101,3 +1196,35 @@ const LINE_WIDTHS_MAX: usize = 8192;
 
 /// 各行的定点宽度以行号为键，文档、版本、制表位或虚拟宽度变化时更新。
 pub(crate) type LineWidths = ((DocumentId, u64, usize, u64), HashMap<usize, usize>);
+
+#[cfg(test)]
+mod json_budget_tests {
+    use super::*;
+    use winit::keyboard::{Key, NamedKey};
+
+    #[test]
+    fn expanded_selection_requires_confirmation_and_a_late_answer_cannot_edit_another_range() {
+        let mut app = App::for_test(Editor::default(), winc_config::Config::default());
+        // 大段公共缩进因排版而重复。只计量，不在测试中分配数百 MiB。
+        let indent = 16_384;
+        let text = format!("{}[{}0]", " ".repeat(indent), "1,".repeat(16_384));
+        let end = text.len();
+        app.new_file_with_text(text.clone(), None);
+        app.select(indent, end);
+        let original = app.editor.active().unwrap().revision;
+        app.reformat_json(JsonLayout::Pretty);
+        assert!(app.overlays.alert.is_some());
+        assert!(app.alert_key(&Key::Named(NamedKey::Enter), false));
+        assert!(app.overlays.alert.is_none());
+        assert_eq!(app.editor.active().unwrap().revision, original);
+
+        app.reformat_json(JsonLayout::Pretty);
+        app.select(indent + 1, indent + 2);
+        assert!(app.alert_key(&Key::Named(NamedKey::ArrowRight), false));
+        assert!(app.alert_key(&Key::Named(NamedKey::Enter), false));
+        let doc = app.editor.active().unwrap();
+        assert_eq!(doc.revision, original);
+        assert_eq!(doc.text_range(0, end).unwrap(), text);
+        assert!(app.overlays.alert.is_none());
+    }
+}

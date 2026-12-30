@@ -13,14 +13,16 @@ use std::path::Path;
 
 use crate::{locate, remote};
 
-/// 移动后的逻辑路径及同一连接核实的远端位置。
+/// 移动后的逻辑路径及已核实的文件信息。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Destination {
     /// 文件树中的路径。
     pub path: std::path::PathBuf,
     /// 远端目录移动前所在的父目录的真实路径。
     pub source_parent: Option<std::path::PathBuf>,
-    /// 目标的真实路径及文件标识，移动成功但无法再次打开时为空。
+    /// 改名前的状态变更时间，仅在改名前后核对过同一个文件时提供。
+    pub previous_change: Option<super::Stamp>,
+    /// 目标的真实路径及文件标识，未核实或移动成功但无法再次打开时为空。
     pub resolved: Option<(std::path::PathBuf, super::Metadata)>,
 }
 
@@ -30,31 +32,51 @@ impl Destination {
         Self {
             path,
             source_parent: None,
+            previous_change: None,
             resolved: None,
         }
     }
 
-    /// 仅在需要核对目标时通过改名所用的连接读取标识，不传输文件内容。
+    /// 本机和远端改名都可能只改变文件状态时间。仅当其余属性及身份一致时接受这次变化。
+    pub(crate) fn record(
+        &mut self,
+        before: Option<super::Metadata>,
+        real: std::path::PathBuf,
+        after: super::Metadata,
+    ) {
+        if let Some(mut before) = before
+            && before.is_file()
+            && before.identity.is_some()
+            && after.changed.is_some()
+        {
+            let previous = before.changed;
+            before.changed = after.changed;
+            if before == after {
+                self.previous_change = previous;
+            }
+        }
+        self.resolved = Some((real, after));
+    }
+
+    /// 改名并在同一连接上核实文件版本，不传输正文。`resolve` 还要求解析远端目录的来源。
     ///
     /// # Errors
     ///
     /// 改名失败时返回文件系统或连接错误。
     pub fn rename(from: &Path, path: std::path::PathBuf, resolve: bool) -> io::Result<Self> {
-        let Some((connection, source, target)) = remote::pair(from, &path)? else {
-            std::fs::rename(from, &path)?;
-            return Ok(Self::unchanged(path));
+        let mut moved = Self::unchanged(path);
+        let Some((connection, source, target)) = remote::pair(from, &moved.path)? else {
+            let before = super::symlink_metadata(from).ok().filter(|m| m.is_file());
+            std::fs::rename(from, &moved.path)?;
+            if before.is_some()
+                && let Ok(after) = super::symlink_metadata(&moved.path)
+            {
+                moved.record(before, moved.path.clone(), after);
+            }
+            return Ok(moved);
         };
-        connection.rename(&source, &target)?;
-        if !resolve {
-            return Ok(Self::unchanged(path));
-        }
-        let resolved = connection
-            .open(&target, 0)
-            .ok()
-            .and_then(|(metadata, real, _)| {
-                Some((crate::virtual_path(&locate(&path)?.target, &real), metadata))
-            });
-        let source_parent = resolved.as_ref().and_then(|(_, metadata)| {
+        connection.rename_entry(&source, &target, &mut moved, resolve)?;
+        moved.source_parent = moved.resolved.as_ref().and_then(|(_, metadata)| {
             if !metadata.is_dir() {
                 return None;
             }
@@ -62,11 +84,7 @@ impl Destination {
             let (_, real, _) = connection.open(&parent.path, 0).ok()?;
             Some(crate::virtual_path(&parent.target, &real))
         });
-        Ok(Self {
-            path,
-            resolved,
-            source_parent,
-        })
+        Ok(moved)
     }
 }
 

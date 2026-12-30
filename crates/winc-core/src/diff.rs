@@ -229,10 +229,14 @@ fn hunks<T: Hash + Eq>(a: &[T], b: &[T]) -> Vec<Hunk> {
 /// 两段文本相同时结果为空。从后往前排列使 [`crate::editing::edit::Transaction`] 依次应用时，
 /// 靠前的位置不受靠后的修改影响。
 pub fn line_changes(old: &str, new: &str) -> Vec<Change> {
+    line_changes_at(0, old, new)
+}
+
+/// 比较从字符偏移 `start` 开始的一段文本，返回按原文位置从后向前排列的修改。
+pub fn line_changes_at(mut start: usize, old: &str, new: &str) -> Vec<Change> {
     let (a, b) = (lines(old), lines(new));
     let mut changes = Vec::new();
     let mut line = 0;
-    let mut start = 0;
     for (ra, rb) in hunks(&a, &b) {
         start += a[line..ra.start]
             .iter()

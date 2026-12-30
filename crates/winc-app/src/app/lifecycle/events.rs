@@ -18,14 +18,18 @@ impl ApplicationHandler<UserEvent> for App {
         if self.window.handle.is_some() {
             return;
         }
+        let startup_trace = self.frame.bench.startup_trace();
+        startup_trace("resume");
 
         // 背景图层在创建窗口的同时生成，第一帧绘制时通常已经就绪。窗口大小按上次的估计，
         // 缩放系数按主屏幕的估计，图层的大小允许与实际所需的有出入。
         let expected =
             (self.state.window).map_or((DEFAULT_WIDTH, DEFAULT_HEIGHT), |w| (w.width, w.height));
-        let screen = event_loop.primary_monitor();
-        let scale = screen.map_or(1.0, |screen| screen.scale_factor() as f32);
-        self.request_wallpaper(((expected.0 as f32, expected.1 as f32), scale));
+        self.request_wallpaper(|| {
+            let screen = event_loop.primary_monitor();
+            let scale = screen.map_or(1.0, |screen| screen.scale_factor() as f32);
+            ((expected.0 as f32, expected.1 as f32), scale)
+        });
 
         let (title, saved, frame, width, height, min_w, min_h) = if self.is_settings_window() {
             let zoom = self.zoom();
@@ -149,6 +153,7 @@ impl ApplicationHandler<UserEvent> for App {
                 .with_fullsize_content_view(true);
         }
 
+        startup_trace("before_window");
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::new(window),
             Err(e) => {
@@ -158,6 +163,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         };
 
+        startup_trace("window_created");
         #[cfg(target_os = "macos")]
         {
             crate::macos::keep_title_bar_drags(&window);
@@ -252,6 +258,7 @@ impl ApplicationHandler<UserEvent> for App {
         let renderer = FrameRenderer::unpooled(renderer);
         self.frame.renderer = Some(renderer);
         self.window.handle = Some(window.clone());
+        startup_trace("renderer_ready");
         // 同步快捷方式的 `System.AppUserModel.ID`，并清理旧版自定义图标残留。
         #[cfg(windows)]
         if let Some(dir) = self.store.state_path.as_deref().and_then(Path::parent) {
@@ -279,11 +286,6 @@ impl ApplicationHandler<UserEvent> for App {
         self.sync_zoom();
         self.sync_window_corners();
         self.place_traffic_lights();
-        // 在窗口显示后询问：提示框依附于窗口。
-        #[cfg(target_os = "macos")]
-        if let Some(proxy) = &self.link.proxy {
-            let _ = proxy.send_event(UserEvent::OfferMoveToApplications);
-        }
         self.install_system_hooks();
         // 启动时恢复的目录在事件循环创建之前打开，此时才能开始监视、读取运行配置和恢复终端、
         // 辅助栏、侧栏。
@@ -325,6 +327,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.clamp_scroll();
 
         // 先在尚未显示（Windows 上为遮蔽）的窗口上绘制第一帧，再显示窗口，避免出现一帧白屏。
+        startup_trace("before_first_draw");
         self.redraw();
         #[cfg(windows)]
         self.sync_window_input();
@@ -338,6 +341,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         #[cfg(not(target_os = "macos"))]
         window.set_visible(true);
+        startup_trace("window_shown");
         // X11 上有的窗口管理器忽略窗口显示之前的最大化请求，显示之后再请求一次。
         #[cfg(all(unix, not(target_os = "macos")))]
         if frame.is_some_and(|(frame, _)| frame.maximized) {
@@ -390,6 +394,21 @@ impl App {
 
     /// 处理窗口事件 `event`。
     fn handle_window_event(&mut self, event: WindowEvent) {
+        if self.disk.loads.launch_prefix.is_some()
+            && !matches!(
+                event,
+                WindowEvent::RedrawRequested
+                    | WindowEvent::Focused(_)
+                    | WindowEvent::Occluded(true)
+                    | WindowEvent::Moved(_)
+                    | WindowEvent::CursorEntered { .. }
+                    | WindowEvent::CursorLeft { .. }
+                    | WindowEvent::Resized(_)
+                    | WindowEvent::ScaleFactorChanged { .. }
+            )
+        {
+            self.disk.loads.launch_prefix = None;
+        }
         if matches!(
             event,
             WindowEvent::KeyboardInput { .. }
@@ -453,11 +472,17 @@ impl App {
                 if rescaled {
                     self.measure_fonts();
                 }
-                let next_w = self
+                let next_size = self
                     .frame
                     .renderer
                     .as_ref()
-                    .map_or(prev_w, |renderer| renderer.logical_size().0);
+                    .map_or((prev_w, self.layout.window.h), |renderer| {
+                        renderer.logical_size()
+                    });
+                let next_w = next_size.0;
+                if rescaled || next_size != (prev_w, self.layout.window.h) {
+                    self.disk.loads.launch_prefix = None;
+                }
                 self.note_window_resize(prev_w, next_w, Instant::now());
                 self.sync_fullscreen();
                 self.sync_window_corners();
@@ -594,7 +619,10 @@ impl App {
                 state: ElementState::Pressed,
                 button,
                 ..
-            } => self.on_mouse_down(button),
+            } => {
+                self.clear_tab_number_hints();
+                self.on_mouse_down(button);
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Released,
                 button,
@@ -619,6 +647,17 @@ impl App {
     ///
     /// `App` 的实际焦点只在这里改写，绘制后台窗格时临时隐藏。
     pub(in crate::app) fn set_focus(&mut self, focus: Focus) {
+        // 焦点交还正文时结束查找对选区的管理。切换标签时，查找条可能仍属于上一个文档。
+        if focus == Focus::Editor {
+            self.bars.find.selected_match = None;
+        } else if self.focus == Focus::Editor {
+            // 离开正文后，迟到的引用查询不能用符号名覆盖用户正在输入的搜索词。
+            self.cancel_pending_navigation();
+            self.vim_commit_insert_prefix();
+        }
+        if self.focus == Focus::PageField && focus != Focus::PageField {
+            self.vim_commit_insert_prefix();
+        }
         self.focus = focus;
         self.settle_focus();
     }
@@ -668,6 +707,7 @@ impl App {
             self.dismiss_hover_card();
         }
         self.pointer.modifiers = state;
+        self.update_tab_number_hints();
     }
 
     /// 窗口获得或失去焦点时的处理：光标闪烁、检查磁盘上的改动、自动保存等。
@@ -682,6 +722,7 @@ impl App {
         self.update_foreground(focused);
         // 离开窗口时停止录制按键，菜单项的快捷键随之恢复，不影响别的窗口和应用。
         if !focused {
+            self.clear_tab_number_hints();
             self.cancel_touch();
             self.set_recording(false);
             self.frame.after_paint = None;
@@ -695,6 +736,10 @@ impl App {
             self.reload_state();
             self.refresh_plugin_secrets();
         } else {
+            if self.editing_stepper() {
+                self.settings_leave_field();
+            }
+            self.vim_commit_insert_prefix();
             self.cancel_chord();
             self.dismiss_command_popup();
             // 离开窗口时关掉窗口内画出来的菜单：回来时它已经不对应当前看到的位置。
@@ -730,6 +775,25 @@ impl App {
     /// 提示框由窗口自行绘制时，选中按钮的事件同样直接交给此处。
     pub(in crate::app) fn handle_event(&mut self, event: UserEvent) {
         match event {
+            UserEvent::Loaded => {
+                // 已经显示只读开头时，全文就绪的通知可能在两次进度更新之间到达。
+                // 只在同一标签确实完成交接时直接画一帧，避免再等一轮窗口调度。
+                let visible = self.disk.loads.drew_prefix;
+                self.poll_loads();
+                if let Some(id) = visible
+                    && self.frame.presented >= 2
+                    && self.frame.dirty
+                    && self
+                        .editor
+                        .active()
+                        .is_some_and(|d| d.id == id && !d.is_pending())
+                    && !self.unseen()
+                    && !self.waits_for_callback()
+                {
+                    self.disk.loads.held = false;
+                    self.redraw();
+                }
+            }
             UserEvent::ThemeImportReady => self.finish_theme_import(),
             UserEvent::FontSamplesRead => self.request_redraw(),
             UserEvent::Picked(kind, path) => self.on_picked(kind, path),
@@ -738,9 +802,6 @@ impl App {
             UserEvent::BrowserOpened(result, dirty) => self.browser_opened(result, dirty),
             UserEvent::TerminalLinkResolved(path, is_dir) => {
                 self.open_terminal_resolved(path, is_dir);
-            }
-            UserEvent::ProjectConfigReady(path, result) => {
-                self.project_config_ready(path, result);
             }
             #[cfg(all(unix, not(target_os = "macos")))]
             UserEvent::PickFailed(kind, error) => self.pick_failed(kind, error.as_deref()),
@@ -802,11 +863,12 @@ impl App {
             | UserEvent::TabsResolved(..)
             | UserEvent::TabsPrepared
             | UserEvent::Saved
-            | UserEvent::Loaded
             | UserEvent::HexCopied
             | UserEvent::Counted
             | UserEvent::BackedUp
             | UserEvent::Replaced
+            | UserEvent::FindReplaced
+            | UserEvent::SearchExported
             | UserEvent::Wrapped
             | UserEvent::Compared
             | UserEvent::FilesCompared
@@ -827,6 +889,10 @@ impl App {
             }
             UserEvent::GitSwitchBranch(branch, stash) => self.switch_branch(branch, stash),
             UserEvent::GitForcePush => self.run_git_sync(true),
+            UserEvent::GitPullAndPush(push, rebase) => self.pull_and_push(push, rebase),
+            UserEvent::GitPushCanceled(message) => {
+                self.notify_with(NoticeKind::Error, message, NoticeAction::GitOutput);
+            }
             UserEvent::GitForcePushDialog => self.submit_forced_push(),
             UserEvent::GitCommitTodo(ok) => self.todo_confirmed(ok),
             UserEvent::GitSyncConfirmed(never) => self.sync_confirmed(never),
@@ -835,18 +901,15 @@ impl App {
             UserEvent::GitProgress => self.clone_progressed(),
             UserEvent::GitCommitStageAll(ok, never) => self.stage_all_confirmed(ok, never),
             UserEvent::GitCommitUnmarked(agreed) => self.unmarked_confirmed(agreed),
-            UserEvent::GitCommitAndPush(stages) => {
-                self.agree_stage_all(stages);
-                self.git_commit_and_push();
-            }
-            UserEvent::GitCommitAndSync(stages) => {
-                self.agree_stage_all(stages);
-                self.git_commit_and_sync();
-            }
+            UserEvent::GitCommitPushConfirmed(ok) => self.commit_push_confirmed(ok),
             UserEvent::GitUndoCommit => self.undo_last_commit(),
             UserEvent::ReplaceAllConfirmed(version, replacement) => {
                 self.replace_all_confirmed(version, replacement)
             }
+            UserEvent::FindReplaceConfirmed(confirmation) => {
+                self.replace_find_confirmed(Some(&confirmation))
+            }
+            UserEvent::JsonConfirmed(confirmation) => self.json_confirmed(&confirmation),
             UserEvent::ClearListedBookmarks(first, digest) => {
                 self.clear_listed_bookmarks(first, digest)
             }
@@ -877,6 +940,10 @@ impl App {
             UserEvent::CloseConfirmed(ok) => self.close_confirmed(ok),
             UserEvent::ClearRecent => self.clear_recent(),
             UserEvent::RecentChecked(change) => self.change_recent(change),
+            #[cfg(target_os = "macos")]
+            UserEvent::DockChecked(version, folders, files) => {
+                crate::macos::apply_recent_documents(version, folders, files);
+            }
             UserEvent::StateStored(request, state, lsp_ticket) => {
                 self.state_stored(request, *state, lsp_ticket);
             }
@@ -1000,14 +1067,13 @@ impl App {
             }
             UserEvent::Reopen => self.reopen_window(),
             #[cfg(target_os = "macos")]
-            UserEvent::OfferMoveToApplications => self.offer_move_to_applications(),
-            #[cfg(target_os = "macos")]
-            UserEvent::MoveToApplications(accept, never) => {
-                self.answer_move_to_applications(accept, never);
+            UserEvent::OfferMoveToApplications(location) => {
+                self.offer_move_to_applications(location)
             }
-            // 只有 macOS 发出这两个事件。
-            #[cfg(not(target_os = "macos"))]
-            UserEvent::OfferMoveToApplications | UserEvent::MoveToApplications(..) => {}
+            #[cfg(target_os = "macos")]
+            UserEvent::MoveToApplications(location, accept, never) => {
+                self.answer_move_to_applications(&location, accept, never);
+            }
             #[cfg(target_os = "macos")]
             UserEvent::RepositionTrafficLights => {
                 if let Some(lights) = &self.link.traffic_lights
@@ -1093,7 +1159,7 @@ impl App {
                 self.formatter_ready();
             }
             UserEvent::ToolsProbed => self.tools_probed(),
-            UserEvent::StdinRead => self.poll_stdin(),
+            UserEvent::StdinRead(id) => self.poll_stdin(id),
             UserEvent::ReopenEncoding(id, encoding) => self.reopen_with_encoding(id, encoding),
             UserEvent::ShowHex(id) => self.show_hex_now(id),
             UserEvent::ImageReady => self.poll_images(),
@@ -1179,8 +1245,12 @@ impl App {
             }
         }
         earliest(&mut wake, self.reading_tick(now));
+        let files = self.visible_files_tick(now);
+        earliest(&mut wake, files);
         earliest(&mut wake, self.terminal_settle_tick(now));
+        earliest(&mut wake, self.hold_terminal_preedit(now));
         earliest(&mut wake, self.auto_save_tick(now));
+        earliest(&mut wake, self.tab_number_hints_tick(now));
         let copying = self.copy_tick(now);
         earliest(&mut wake, copying);
         earliest(&mut wake, self.code_tick(now));
@@ -1358,6 +1428,7 @@ impl App {
 
     /// 在事件循环结束前收尾：等待后台保存完成，停止格式化，补写同意退出后的修改，记录会话状态。
     pub(crate) fn prepare_exit(&mut self) {
+        self.preserve_prefixes(None);
         self.overlays.picker.source = None;
         self.stop_code_plugins();
         self.wait_for_saves();

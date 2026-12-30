@@ -4,7 +4,7 @@ use winc_config::Json;
 use winc_i18n::t;
 
 use super::list::BuiltIn;
-use super::{Color, Palette, Tokens};
+use super::{Color, Palette, TokenStyle, Tokens};
 
 /// 用户主题的标识、显示名、外观及配色。
 #[derive(Debug)]
@@ -105,10 +105,14 @@ macro_rules! color_groups {
         #[derive(Debug, Clone, Copy, PartialEq)]
         pub(super) struct Overrides {
             $($( $field: Option<Color>, )+)+
+            pub(super) syntax_styles: [TokenStyle; super::SYNTAX_COUNT],
         }
 
         impl Overrides {
-            pub(super) const NONE: Self = Self { $($( $field: None, )+)+ };
+            pub(super) const NONE: Self = Self {
+                $($( $field: None, )+)+
+                syntax_styles: [TokenStyle::PLAIN; super::SYNTAX_COUNT],
+            };
 
             fn apply_fields(&self, p: &mut Palette) {
                 $($( if let Some(color) = self.$field { p.$field = color; } )+)+
@@ -158,6 +162,7 @@ color_groups! {
 impl Overrides {
     pub(super) fn apply(&self, p: &mut Palette) {
         self.apply_fields(p);
+        p.syntax_styles = self.syntax_styles;
         if let Some(bg) = self.terminal_bg {
             p.terminal_bg = super::opaque(bg, p.editor_bg);
             p.terminal_cursor_text = self.terminal_cursor_text.unwrap_or(p.terminal_bg);
@@ -237,7 +242,7 @@ pub(super) fn parse_theme(id: &str, text: &str) -> Result<(UserTheme, Vec<String
                 Some(value) => tinted_rows = Some(value),
                 None => problems.push(t!("config-not-bool", name = key.as_str())),
             },
-            "colors" => {}
+            "colors" | "syntaxStyles" => {}
             _ => problems.push(t!("config-unknown-key", key = key.as_str())),
         }
     }
@@ -254,6 +259,9 @@ pub(super) fn parse_theme(id: &str, text: &str) -> Result<(UserTheme, Vec<String
     }
     if let Some(colors) = fields.get("colors") {
         apply_colors(&mut tokens, colors, &mut problems);
+    }
+    if let Some(styles) = fields.get("syntaxStyles") {
+        apply_syntax_styles(&mut tokens.overrides.syntax_styles, styles, &mut problems);
     }
 
     let palette = base.build(tokens);
@@ -412,7 +420,7 @@ pub(super) fn theme_file(name: &str, base: &str, tokens: &Tokens, palette: &Pale
     ] {
         colors.push(format!("    \"{key}\": {}", group(keys, values)));
     }
-    let lines = [
+    let mut lines = vec![
         "{".to_owned(),
         format!("  // {}", t!("settings-theme-file-hint")),
         format!("  \"name\": {},", Json::String(name.to_owned()).compact()),
@@ -420,10 +428,62 @@ pub(super) fn theme_file(name: &str, base: &str, tokens: &Tokens, palette: &Pale
         format!("  \"dark\": {},", tokens.dark),
         format!("  \"tintedTab\": {},", tokens.tinted_tab),
         format!("  \"tintedRows\": {},", tokens.tinted_rows),
-        format!("  \"colors\": {{\n{}\n  }}", colors.join(",\n")),
-        "}\n".to_owned(),
     ];
+    let style_lines: Vec<String> = SYNTAX_KEYS
+        .iter()
+        .zip(tokens.overrides.syntax_styles)
+        .filter_map(|(key, style)| {
+            let label = match (style.bold, style.italic) {
+                (true, true) => "bold italic",
+                (true, false) => "bold",
+                (false, true) => "italic",
+                (false, false) => return None,
+            };
+            Some(format!("    \"{key}\": \"{label}\""))
+        })
+        .collect();
+    if style_lines.is_empty() {
+        lines.push(format!("  \"colors\": {{\n{}\n  }}", colors.join(",\n")));
+    } else {
+        lines.push(format!("  \"colors\": {{\n{}\n  }},", colors.join(",\n")));
+        lines.push(format!(
+            "  \"syntaxStyles\": {{\n{}\n  }}",
+            style_lines.join(",\n")
+        ));
+    }
+    lines.push("}\n".to_owned());
     lines.join("\n")
+}
+
+fn apply_syntax_styles(
+    styles: &mut [TokenStyle; super::SYNTAX_COUNT],
+    value: &Json,
+    problems: &mut Vec<String>,
+) {
+    let Some(fields) = value.as_object() else {
+        problems.push(t!("config-not-object", name = "syntaxStyles"));
+        return;
+    };
+    for (key, value) in fields {
+        let path = format!("syntaxStyles.{key}");
+        let Some(index) = SYNTAX_KEYS.iter().position(|&name| name == key) else {
+            problems.push(t!("config-unknown-key", key = path));
+            continue;
+        };
+        match value.as_str().and_then(parse_style) {
+            Some(style) => styles[index] = style,
+            None => problems.push(t!("config-custom-theme-invalid-style", name = path)),
+        }
+    }
+}
+
+fn parse_style(text: &str) -> Option<TokenStyle> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("plain") {
+        return Some(TokenStyle::PLAIN);
+    }
+    let (style, unknown) = TokenStyle::parse_flags(trimmed);
+    (!unknown).then_some(style)
 }
 
 fn apply_group(
@@ -726,5 +786,89 @@ mod tests {
         let (reloaded, problems) = parse_theme("extended-2", &file).unwrap();
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(reloaded.palette, theme.palette);
+    }
+
+    #[test]
+    fn syntax_styles_roundtrip_and_report_invalid_entries() {
+        let base = BuiltIn::by_id("winc-night").unwrap();
+        let plain_file = theme_file("Plain", base.id, &base.tokens, &base.build(base.tokens));
+        assert!(!plain_file.contains("\"syntaxStyles\""));
+
+        let text = r##"{
+            "base": "winc-night",
+            "syntaxStyles": {
+                "keyword": "bold italic",
+                "type": "bold",
+                "comment": "italic",
+                "string": "plain",
+                "number": ""
+            }
+        }"##;
+        let (theme, problems) = parse_theme("styled", text).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(
+            theme.palette.token_style(winc_syntax::TokenKind::Keyword),
+            TokenStyle {
+                italic: true,
+                bold: true
+            }
+        );
+        assert_eq!(
+            theme.palette.token_style(winc_syntax::TokenKind::Type),
+            TokenStyle {
+                italic: false,
+                bold: true
+            }
+        );
+        assert_eq!(
+            theme.palette.token_style(winc_syntax::TokenKind::Comment),
+            TokenStyle {
+                italic: true,
+                bold: false
+            }
+        );
+        assert_eq!(
+            theme.palette.token_style(winc_syntax::TokenKind::String),
+            TokenStyle::PLAIN
+        );
+        assert_eq!(
+            theme.palette.token_style(winc_syntax::TokenKind::Number),
+            TokenStyle::PLAIN
+        );
+
+        let file = theme_file("Styled", theme.base, &theme.tokens, &theme.palette);
+        assert!(file.contains("\"syntaxStyles\": {"));
+        let (reloaded, problems) = parse_theme("styled-2", &file).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(reloaded.palette, theme.palette);
+
+        let bad = r##"{
+            "base": "winc-night",
+            "syntaxStyles": {
+                "keyword": "italic",
+                "comment": "underline",
+                "unknown": "italic"
+            }
+        }"##;
+        let (theme, problems) = parse_theme("bad", bad).unwrap();
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(
+            problems[0].contains("syntaxStyles.comment")
+                || problems[1].contains("syntaxStyles.comment")
+        );
+        assert!(
+            problems[0].contains("syntaxStyles.unknown")
+                || problems[1].contains("syntaxStyles.unknown")
+        );
+        assert_eq!(
+            theme.palette.token_style(winc_syntax::TokenKind::Keyword),
+            TokenStyle {
+                italic: true,
+                bold: false
+            }
+        );
+
+        let (_, problems) = parse_theme("bad-type", r#"{"syntaxStyles": []}"#).unwrap();
+        assert_eq!(problems.len(), 1, "{problems:?}");
     }
 }

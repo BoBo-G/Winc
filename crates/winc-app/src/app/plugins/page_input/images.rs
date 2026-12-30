@@ -9,8 +9,8 @@ use super::super::pages::MAX_IMAGE;
 use super::*;
 use crate::app::editor::clipboard::ClipImage;
 
-/// 限制位图编码时的像素缓冲区大小。
-const MAX_PASTED_PIXELS: usize = 8_000_000;
+/// 粘贴的位图最多的像素数，即一张 8K 截图，限制编码时的像素缓冲区大小。
+const MAX_PASTED_PIXELS: usize = 7680 * 4320;
 
 /// 在后台处理的同一次粘贴。没有可用图片时才使用操作发生时的文字和选区。
 #[derive(Default)]
@@ -21,7 +21,8 @@ pub(in crate::app::plugins) struct Paste {
 
 pub(in crate::app::plugins) enum Content {
     Paste(Paste),
-    Drop(Vec<PathBuf>),
+    /// 放下的文件和文件夹。
+    Drop(Vec<PathBuf>, Vec<PathBuf>),
 }
 
 impl App {
@@ -51,20 +52,24 @@ impl App {
         mut deliver: impl FnMut(&mut Self, PageEvent),
     ) -> Option<FieldValue> {
         match content {
-            Content::Drop(paths) => {
-                if !paths.is_empty() {
+            Content::Drop(paths, folders) => {
+                if !paths.is_empty() || !folders.is_empty() {
                     deliver(
                         self,
                         PageEvent::Drop {
                             id: id.to_owned(),
                             paths,
+                            folders,
                         },
                     );
                 }
             }
             Content::Paste(paste) => {
                 if paste.large {
-                    self.notify(NoticeKind::Warning, t!("plugin-page-image-too-large"));
+                    self.notify(
+                        NoticeKind::Warning,
+                        t!("plugin-page-image-too-large", pixels = MAX_PASTED_PIXELS),
+                    );
                 }
                 if let Some(edit) = position {
                     let apply = !paste.large && paste.images.is_empty();
@@ -273,7 +278,7 @@ impl App {
         }
     }
 
-    /// 把放到页面 `doc` 的节点 `id` 上的 `paths` 发给插件，其中不是本机普通文件的项略去。
+    /// 把放到页面 `doc` 的节点 `id` 上的 `paths` 发给插件，其中不是本机普通文件或文件夹的项略去。
     pub(in crate::app) fn send_page_drop(
         &mut self,
         doc: DocumentId,
@@ -292,7 +297,7 @@ impl App {
         }
         paths.truncate(user_files::MAX_CANDIDATES);
         self.prepare_page_files(plugin, doc, id, false, None, move || {
-            Content::Drop(user_files::usable(&paths))
+            Content::Drop(user_files::usable(&paths), user_files::folders(&paths))
         });
     }
 }

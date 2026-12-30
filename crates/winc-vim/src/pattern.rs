@@ -117,7 +117,7 @@ fn has_uppercase(chars: &[char]) -> bool {
 }
 
 /// 把字面字符 `c` 写入正则，必要时转义。
-fn push_literal(out: &mut String, c: char) {
+pub(crate) fn push_literal(out: &mut String, c: char) {
     if "\\.+*?()|[]{}^$#&-~".contains(c) {
         out.push('\\');
     }

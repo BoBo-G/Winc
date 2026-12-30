@@ -4,6 +4,7 @@
 //! 过代码插件的窗口不创建线程，也不占用额外的内存。
 
 mod annotations;
+mod appearance;
 mod argv;
 mod asks;
 pub(super) mod assets;
@@ -12,6 +13,7 @@ pub(super) mod base64;
 mod buffers;
 mod colors;
 mod commands;
+mod commit;
 pub(in crate::app) mod completion;
 mod decorations;
 mod diagnostics;
@@ -40,6 +42,7 @@ mod saving;
 pub(super) mod scope;
 mod secrets;
 mod selection;
+mod show_page;
 mod spec;
 mod status;
 mod symbols;
@@ -181,6 +184,8 @@ struct Process {
     deferred_bytes: usize,
     /// 发给进程的最近一份设置值。
     settings: Json,
+    /// 发给进程的最近一份配色与字体。
+    appearance: Json,
     /// 最近一次插件活动，不计入向所有进程广播的通知和延迟写入。
     activity: Instant,
     /// 最近显示通知的时刻。
@@ -279,6 +284,7 @@ impl Process {
             outgoing: VecDeque::new(),
             deferred_bytes: 0,
             settings: Json::Null,
+            appearance: Json::Null,
             activity: now,
             notices: Vec::new(),
             ignored: 0,
@@ -361,11 +367,24 @@ impl Process {
             .is_some_and(|at| at.elapsed() <= INTERACTION_WINDOW)
     }
 
+    /// 收到消息之前是否有仍在有效时间内的操作，不取用它。
+    fn has_interaction(&self, received: Instant) -> bool {
+        self.interaction
+            .is_some_and(|at| at <= received && at.elapsed() <= INTERACTION_WINDOW)
+    }
+
     /// 已入队的协议消息可能还在等待窗口处理唤醒事件。
     fn has_unread(&self) -> bool {
         self.peer
             .as_ref()
             .is_some_and(|peer| self.read < peer.received())
+    }
+
+    /// 只等首次检查时已入队的消息，后续输出不延长等待。
+    fn waiting_for_messages(&self, through: &mut Option<u64>) -> bool {
+        self.peer
+            .as_ref()
+            .is_some_and(|peer| self.read < *through.get_or_insert_with(|| peer.received()))
     }
 
     fn idle(&self) -> bool {
@@ -644,6 +663,10 @@ impl CodeProcesses {
 }
 
 impl App {
+    fn code_process_mut(&mut self, plugin: &str) -> Option<&mut Process> {
+        self.plugins.as_mut()?.code.running.get_mut(plugin)
+    }
+
     /// 把插件 `plugin` 的页面 `page` 上发生的 `event` 交给插件进程，事件发生在页面最先打开的
     /// 标签中。
     #[cfg(test)]
@@ -779,16 +802,27 @@ impl App {
                 let params = with_tab(&[("page", page), ("url", &url)]);
                 self.code_send(plugin, "winc/click", params);
             }
-            PageEvent::Drop { id, paths } => {
+            PageEvent::SelectionMenu { id, text, node } => {
+                self.code_interacted(plugin);
+                let mut pairs = vec![("page", page), ("id", &id), ("text", &text)];
+                pairs.extend(node.as_deref().map(|node| ("node", node)));
+                self.code_send(plugin, "winc/selectionMenu", with_tab(&pairs));
+            }
+            PageEvent::Drop { id, paths, folders } => {
                 self.code_interacted(plugin);
                 let paths = self.code_grant_files(plugin, &paths);
-                if paths.is_empty() {
+                if paths.is_empty() && folders.is_empty() {
                     return;
                 }
                 let mut params = with_tab(&[("page", page), ("id", &id)]);
                 if let Json::Object(fields) = &mut params {
                     let list = paths.into_iter().map(Json::String).collect();
                     fields.insert("paths".into(), Json::Array(list));
+                    if !folders.is_empty() {
+                        let folders = folders.iter().map(|f| f.to_string_lossy().into_owned());
+                        let list = folders.map(Json::String).collect();
+                        fields.insert("folders".into(), Json::Array(list));
+                    }
                 }
                 self.code_send(plugin, "winc/drop", params);
             }

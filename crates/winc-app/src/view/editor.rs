@@ -5,7 +5,7 @@
 mod area;
 mod caret;
 pub(in crate::view) mod color_picker;
-mod glyphs;
+pub(super) mod glyphs;
 mod hex;
 pub(super) mod hint;
 mod minimap;
@@ -45,7 +45,7 @@ use super::*;
 use crate::app::plugins::pages::PageState;
 use crate::app::{BraceKey, Focus, MARK_W, PlaceholderAction, fold_column, mark_x, ruler_rows};
 use crate::system;
-use winc_layout::{GIT_LANE, MARK_LANE, Ruler, editor_content_height};
+use winc_layout::{GIT_LANE, MARK_LANE, Ruler};
 
 /// 行号栏里问题圆点的直径（逻辑像素，6）：LaTeX 编译出错的行和带语言服务器诊断的行。
 ///
@@ -324,8 +324,12 @@ fn draw_surface(app: &mut App, frame: &mut Frame<'_>) -> Option<usize> {
         hex::draw_hex(app, frame, index);
         return None;
     }
-    // 文件仍在读取（仅读取耗时较长时执行到此处）：提示正在读取的文件名和读了多少。
+    // 先显示已索引的开头。保持标签待载入，不让选区、查找和编辑命令把它当成全文。
     if app.editor.documents[index].is_pending() {
+        if draw_reading_lines(app, frame, index) {
+            app.drew_reading_lines(app.editor.documents[index].id);
+            return None;
+        }
         let name = app.editor.documents[index].name().into_owned();
         match app.reading_bar(app.editor.documents[index].id) {
             Some(fraction) => draw_reading(app, frame, &name, fraction),
@@ -343,8 +347,21 @@ fn draw_surface(app: &mut App, frame: &mut Frame<'_>) -> Option<usize> {
                 (Reveal, system::reveal_label()),
                 (SearchMarketplace, t!("editor-search-marketplace")),
             ],
+            Unsupported::TooLarge(_)
+                if app.editor.documents[index]
+                    .path
+                    .as_deref()
+                    .is_some_and(winc_backend::is_remote) =>
+            {
+                &[
+                    (BrowseText, t!("hex-page-open")),
+                    (ShowHex, t!("editor-browse-hex")),
+                    (OpenWithDefaultApp, t!("common-open-with-default-app")),
+                    (Reveal, system::reveal_label()),
+                ]
+            }
             Unsupported::TooLarge(_) => &[
-                (ShowHex, t!("editor-show-hex")),
+                (ShowHex, t!("editor-browse-hex")),
                 (OpenWithDefaultApp, t!("common-open-with-default-app")),
                 (Reveal, system::reveal_label()),
             ],

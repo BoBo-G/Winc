@@ -44,7 +44,7 @@ impl App {
     }
 
     /// 请代码插件 `plugin` 的主进程格式化文档 `id`，进程没有在运行时先启动它。`save` 为真时完成
-    /// 后继续保存，`selection` 为真时只格式化文档的选区。
+    /// 后继续保存，`sections` 指定要格式化的区段。
     ///
     /// # Errors
     ///
@@ -54,7 +54,7 @@ impl App {
         plugin: String,
         id: DocumentId,
         save: bool,
-        selection: bool,
+        sections: Option<Box<Sections>>,
     ) -> Result<(), FormatError> {
         let doc = self.editor.document(id).ok_or(FormatError::Cancelled)?;
         let sent = doc.format_source().map_err(FormatError::Unavailable)?;
@@ -75,21 +75,21 @@ impl App {
         }
         let revision = doc.revision;
         let language = doc.highlighter.language().id;
-        let range = selection.then(|| doc.selection.from()..doc.selection.to());
+        let range = sections.as_ref().map(|s| s.current());
         if !self.code_format_reaches(&plugin, id) {
             return Err(self.plugin_no_access_error(&plugin));
         }
         self.code_activate(&plugin, false)
             .map_err(FormatError::Unavailable)?;
-        let timeout = if save { SAVE_TIMEOUT } else { TIMEOUT };
+        let (started, timeout) = selection::timing(save, sections.as_deref());
         self.format.running.push(Running {
             id,
             task: Task::Format,
             code_action: None,
             source: RunningSource::Rope(sent),
             save,
-            partial: selection,
-            started: Instant::now(),
+            sections,
+            started,
             shown: false,
             cancel: Cancel::default(),
             call: Some(PluginCall {

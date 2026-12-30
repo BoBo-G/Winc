@@ -4,6 +4,30 @@
 use super::*;
 
 impl App {
+    /// 语言服务器与调试的启用偏好。自动模式下保留未设置状态。
+    pub(in crate::app) fn tool_mode(&self, setting: Setting) -> Option<bool> {
+        match setting {
+            Setting::LspEnabled => self.config.lsp_enabled,
+            Setting::DebugEnabled => self.config.debug_enabled,
+            _ => None,
+        }
+    }
+
+    /// 复用从配置文件同步的流程，服务可用性变化时同步更新插件和已打开的面板。
+    pub(in crate::app) fn set_tool_mode(&mut self, setting: Setting, mode: Option<bool>) {
+        if self.tool_mode(setting) == mode {
+            return;
+        }
+        let mut config = self.config.clone();
+        match setting {
+            Setting::LspEnabled => config.lsp_enabled = mode,
+            Setting::DebugEnabled => config.debug_enabled = mode,
+            _ => return,
+        }
+        self.adopt_config(config);
+        self.save_config();
+    }
+
     /// 放大或缩小字号（`⌘+` `⌘−`），`⌘0` 还原（`up` 为 `None`）。
     ///
     /// 焦点在终端时调整终端字号，否则调整编辑区字号，两者互不影响；还原即回到默认字号。改动
@@ -24,7 +48,7 @@ impl App {
     pub(in crate::app) fn step_font_size_in(&mut self, terminal: bool, up: Option<bool>) {
         let pick = |fonts: ViewFonts| if terminal { fonts.terminal } else { fonts.code };
         let current = pick(ViewFonts::of(&self.config));
-        let next = up.map(|up| step(current, up, Config::EDITOR_SIZE_RANGE));
+        let next = up.map(|up| step_amount(current, 1.0, up, Config::EDITOR_SIZE_RANGE));
         if next == Some(current) {
             let size = current.to_string();
             self.flash(if terminal {

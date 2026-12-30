@@ -808,7 +808,7 @@ impl App {
         } else if self.picker_filters_log() {
             let name = self.log_branch_filter().unwrap_or("HEAD");
             rows.iter()
-                .position(|row| self.log_reference_matches(row, name))
+                .position(|row| self.log_reference_matches(None, row, name))
                 .or_else(|| rows.iter().position(|row| *row == BranchRow::Head))
         } else if matches!(rows.first(), Some(BranchRow::Locals { recent: true, .. })) {
             None
@@ -939,7 +939,7 @@ impl App {
         let list = BranchList {
             branches: &self.git.branches,
             recent: if form { &[] } else { &self.git.recent_branches },
-            favorites: self.favorite_branches_for_current(),
+            favorites: self.favorite_branches_for(None),
             query: &query,
             text: self.overlays.picker.input.text(),
             toggled: if !query.is_empty() {
@@ -1087,12 +1087,13 @@ impl App {
         }
         // 行历史始终只选择一个起点，组和目录仍然展开或收起。
         if self.picker_filters_log() {
-            let chosen = row.as_ref().and_then(|r| self.log_reference(r));
+            let chosen = row.as_ref().and_then(|r| self.log_reference(None, r));
             if let Some(branch) = chosen {
                 self.close_picker();
                 self.change_log_query(|q| {
                     q.branch_scope = BranchScope::All;
                     q.branches = vec![branch];
+                    q.repository_branches.clear();
                 });
                 return;
             }

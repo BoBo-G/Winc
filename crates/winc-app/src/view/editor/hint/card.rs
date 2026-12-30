@@ -43,7 +43,7 @@ pub(super) fn draw_diagnostic_card(
     if app.overlay_area() != app.layout.editor {
         return None;
     }
-    let anchor = anchor.or_else(|| language_anchor(app, card.at))?;
+    let anchor = anchor.or_else(|| language_anchor(app, None, card.at))?;
     let mark = 2.0 * PROBLEM_DOT;
     let max_w = TOOLTIP_MAX_WIDTH.min(app.layout.window.w - 8.0);
     let p = &*app.palette;

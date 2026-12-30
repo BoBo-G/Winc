@@ -92,7 +92,7 @@ impl App {
             return;
         };
         match workspace.add_folder(path) {
-            Ok(_) => self.folders_changed(),
+            Ok(_) => self.save_folder_changes(),
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
                 self.notify(NoticeKind::Warning, t!("workspace-add-folder-overlaps"));
             }
@@ -113,8 +113,14 @@ impl App {
     /// 从窗口中移除附加的目录 `path`。
     pub(in crate::app) fn remove_folder(&mut self, path: &Path) {
         if self.detach_folder(path) {
-            self.folders_changed();
+            self.save_folder_changes();
         }
+    }
+
+    /// 增减目录后写回项目，载入或恢复项目时保留文件原文。
+    fn save_folder_changes(&mut self) {
+        self.write_back_project();
+        self.folders_changed();
     }
 
     /// 从工作区中移除附加的目录 `path` 和其中的仓库，返回是否移除了。其余状态由调用方更新
@@ -137,7 +143,7 @@ impl App {
             }
         }
         // 其中的仓库不再属于这个窗口；正在看的是其中之一时换到剩下的第一个。
-        self.git.repositories.retain(|repo| !repo.starts_with(path));
+        self.retain_git_repositories(|repo| !repo.starts_with(path));
         if (self.git.root.as_deref()).is_some_and(|root| root.starts_with(path)) {
             let next = self.git.repositories.first().cloned();
             self.git_set_root(next);
@@ -253,14 +259,14 @@ impl App {
         links.map(|row| row.path.clone()).collect()
     }
 
-    /// 附加目录或项目名称变化后：重新监视，写回项目文件，记录现场和最近列表，重新读取运行配置，
+    /// 附加目录或项目名称变化后重新监视，记录现场和最近列表，重新读取运行配置，
     /// 更新窗口标题并重新布局。
     pub(in crate::app) fn folders_changed(&mut self) {
+        self.panels.tree.scans.cancel_fetches();
         self.prune_config_problems();
         self.refresh_exclude();
         self.watch_extra_folders();
         self.reload_run_configs();
-        self.write_back_project();
         self.remember_workspace();
         self.git_discover();
         self.git_scan_repositories();

@@ -43,13 +43,13 @@ impl Tool {
             if tools.iter().any(|t: &Tool| t.kind == kind) {
                 return None;
             }
-            let high = kind == "highlighter";
+            let high = matches!(kind, "highlighter" | "highlight");
             let text = kind == "text";
             let rgb = match v.get("color") {
                 Some(raw) => colour(raw)?,
                 None => match kind {
                     "pen" => 0x2563eb,
-                    "highlighter" => 0xfacc15,
+                    "highlighter" | "highlight" => 0xfacc15,
                     "text" => 0x111827,
                     _ => 0xdc2626,
                 },
@@ -384,6 +384,11 @@ impl Toolbar {
             Button::Redo => self.redo,
             Button::Save | Button::Revert => !self.busy && self.dirty,
             Button::Tool(i) => i < self.tools.len(),
+            Button::Smaller | Button::Larger
+                if objects::marks_text(self.tools[self.active].kind) =>
+            {
+                false
+            }
             _ => !matches!(self.tools[self.active].kind, "select" | "eraser"),
         }
     }

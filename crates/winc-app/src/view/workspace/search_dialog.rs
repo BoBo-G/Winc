@@ -4,7 +4,7 @@ use winc_i18n::t;
 use winc_syntax::Token;
 
 use super::*;
-use crate::app::editor::definition::{Place, Places};
+use crate::app::editor::definition::{Place, Places, PlacesKind};
 use crate::app::hits::SearchPreview;
 use crate::app::workspace::search_dialog::preview::PreviewLines;
 use crate::app::workspace::search_dialog::{
@@ -276,19 +276,32 @@ fn draw_scopes(app: &App, frame: &mut Frame<'_>, parts: &DialogParts) {
             _ => true,
         };
         let hover = enabled && app.pointer.hover == Hover::SearchDialog(DialogPart::Scope(i));
-        if hover && i != selected {
-            frame.rect_clipped(*rect, RADIUS_ROW, p.hover, card);
-        }
-        let color = match (enabled, i == selected || hover) {
-            (false, _) => p.text_dim,
-            (true, true) => p.text,
-            (true, false) => p.text_muted,
-        };
-        let text = ellipsize(frame, label, app.fonts.ui_small, (rect.w - 4.0).max(0.0));
-        let w = frame.measure(Font::ui(app.fonts.ui_small), &text);
-        let at = (rect.x + (rect.w - w) / 2.0).round();
-        ui_text_small(frame, app, at, *rect, &text, color, *rect);
+        draw_segment(app, frame, *rect, label, enabled, i == selected, hover);
     }
+}
+
+fn draw_segment(
+    app: &App,
+    frame: &mut Frame<'_>,
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+    selected: bool,
+    hover: bool,
+) {
+    let p = &*app.palette;
+    if hover && !selected {
+        frame.rect_clipped(rect, RADIUS_ROW, p.hover, rect);
+    }
+    let color = match (enabled, selected || hover) {
+        (false, _) => p.text_dim,
+        (true, true) => p.text,
+        (true, false) => p.text_muted,
+    };
+    let text = ellipsize(frame, label, app.fonts.ui_small, (rect.w - 4.0).max(0.0));
+    let w = frame.measure(Font::ui(app.fonts.ui_small), &text);
+    let at = (rect.x + (rect.w - w) / 2.0).round();
+    ui_text_small(frame, app, at, rect, &text, color, rect);
 }
 
 /// 「在辅助栏中显示」按钮的名称：结果标签放进下方还是右侧的辅助栏。
@@ -437,8 +450,19 @@ pub(in crate::view) fn draw_dock(app: &mut App, frame: &mut Frame<'_>) {
             let view = PlacesView::of(places, &d.hits, d.selected, hover, d.scroll);
             let list = dock.list.list;
             frame.within(list, |frame| draw_rows(app, frame, &dock.list, &view, None));
-            let divider = Rect::new(dock.preview.x, dock.preview.y, 1.0, dock.preview.h);
-            frame.rect_clipped(divider, 0.0, p.separator, card);
+            let active = app.pointer.hover == Hover::SearchDock(DialogPart::CallDivider);
+            let (width, color) = if active {
+                (2.0, p.accent)
+            } else {
+                (1.0, p.separator)
+            };
+            let divider = Rect::new(
+                dock.preview.x + 1.0 - width,
+                dock.preview.y,
+                width,
+                dock.preview.h,
+            );
+            frame.rect_clipped(divider, 0.0, color, card);
             let place = places.items.get(d.selected)?;
             let lines = d.preview.lines()?;
             // 第一行与列表的第一行在同一高度上居中。
@@ -570,11 +594,70 @@ fn draw_export_buttons(
     icons::open_file(frame, center(open_in_editor), color, clip);
 }
 
-/// 绘制从位置浮窗放进底部面板的条目的顶部一行：标题与位置浮窗的标题行相同，右端是数量与导出按钮。
+/// 标题中的箭头始终从调用者指向被调用者。先给选中项和相邻一层留位置，再显示更远的祖先。
+fn draw_call_path(app: &App, frame: &mut Frame<'_>, area: Rect) {
+    const ARROW: f32 = 26.0;
+    const NAME_MIN: f32 = 24.0;
+    let p = &*app.palette;
+    let size = app.fonts.ui;
+    let mut path = app.call_path().peekable();
+    let mut labels = Vec::new();
+    let mut room = area.w;
+    while room >= NAME_MIN
+        && let Some(name) = path.next()
+    {
+        let selected = labels.is_empty();
+        let limit = if selected
+            && room >= 2.0 * NAME_MIN + ARROW
+            && let Some(next) = path.peek()
+        {
+            let pair = room - ARROW;
+            pair - frame
+                .measure(Font::ui(size), next)
+                .clamp(NAME_MIN, pair / 2.0)
+        } else {
+            room
+        };
+        let label = ellipsize(frame, name, size, limit);
+        room -= frame.measure(Font::ui(size), &label) + ARROW;
+        labels.push((label, selected));
+    }
+    if !app.calls_incoming() {
+        labels.reverse();
+    }
+    let cy = icon_center_y(app, area, size);
+    let mut x = area.x;
+    for (i, (label, selected)) in labels.into_iter().enumerate() {
+        if i > 0 {
+            icons::nav_arrow(frame, (x + ARROW / 2.0, cy), true, p.text_dim, area);
+            x += ARROW;
+        }
+        let color = if selected { p.text } else { p.text_muted };
+        x = ui_text(frame, app, x, area, &label, color, area);
+    }
+}
+
+/// 位置列表沿用浮窗的标题和数量。调用树的行数随折叠变化，改为显示选中项的调用链。
 fn draw_pinned_title(app: &App, frame: &mut Frame<'_>, dock: &DockParts, places: &Places) {
     let row = dock.summary;
     let card = app.results_card();
     draw_dock_actions(app, frame, dock, card);
+    if places.kind == PlacesKind::Calls {
+        let (track, slots) = dock.call_directions();
+        let selected = usize::from(!app.calls_incoming());
+        let enabled = app.calls_current();
+        let p = &*app.palette;
+        controls::segment_track(frame, p, track, p.editor_bg, Some(slots[selected]), card);
+        let labels = [t!("editor-call-incoming"), t!("editor-call-outgoing")];
+        for (i, label) in labels.iter().enumerate() {
+            let hover = enabled
+                && app.pointer.hover == Hover::SearchDock(DialogPart::CallDirection(i == 0));
+            draw_segment(app, frame, slots[i], label, enabled, i == selected, hover);
+        }
+        let x = track.right() + PICKER_ICON_X;
+        let width = (dock.copy_all.x - x - 12.0).max(0.0);
+        return draw_call_path(app, frame, Rect::new(x, row.y, width, row.h));
+    }
     let count = places_count(places);
     let count_w = frame.measure(Font::ui(app.fonts.ui_small), &count);
     let count_x = dock.copy_all.x - 10.0 - count_w;
@@ -599,6 +682,8 @@ fn draw_empty(app: &App, frame: &mut Frame<'_>, area: Rect, dialog: bool) {
         t!("workspace-search-empty")
     } else if !searching && !failed && d.engine.remote_failed() {
         t!("workspace-search-remote-failed")
+    } else if !searching && !failed && d.engine.skipped_files() {
+        t!("workspace-search-skipped-files")
     } else if !searching && !failed && d.engine.is_truncated() {
         t!("workspace-search-stopped")
     } else if !searching && !failed {
@@ -690,27 +775,8 @@ fn summary(app: &App) -> (String, Color) {
         };
         return (text, p.text_dim);
     }
-    let more = if engine.is_truncated() || engine.gave_up() || engine.remote_failed() {
-        "+"
-    } else {
-        ""
-    };
     let (files, total) = (engine.results.len(), engine.total());
-    let text = if searching {
-        t!(
-            "workspace-search-summary-searching",
-            files = files,
-            total = total,
-            more = more
-        )
-    } else {
-        t!(
-            "workspace-search-summary",
-            files = files,
-            total = total,
-            more = more
-        )
-    };
+    let text = crate::app::GlobalSearch::summary(engine, files, total, searching);
     (text, p.text_muted)
 }
 

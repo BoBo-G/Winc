@@ -4,6 +4,9 @@
 //! 按时间片重新填充窗口。
 
 use winc_search::Replacement;
+
+mod batch;
+pub use batch::{PreparedReplacement, ReplaceAll, ReplaceAllJob, ReplaceConfirmation};
 pub(crate) use winc_search::{Matcher, Options, Pattern, count_chars, joined};
 
 use std::cell::Cell;
@@ -44,6 +47,11 @@ const CLOCK_INTERVAL: usize = 256;
 ///
 /// 只按行数计时，大文件中每行几 MB 时 256 行就是数百 MB，一次调用会阻塞界面数秒。取自调参。
 const CLOCK_BYTES: usize = 256 << 10;
+
+/// 返回按原文匹配 `text` 的查询：`regex` 为真时转义正则表达式的特殊字符。
+pub fn literal_query(text: String, regex: bool) -> String {
+    if regex { regex::escape(&text) } else { text }
+}
 
 /// 不依赖文档的查找：使用与 [`Search`] 相同的查找条件，忽略空匹配。
 #[derive(Debug)]
@@ -854,9 +862,23 @@ impl Search {
             return None;
         };
 
+        Some(self.select_index(index))
+    }
+
+    /// 打开查找时只认已有的精确匹配，不绕回、不触发大文件匹配窗口的重载。
+    pub fn select_cached_match(&mut self, range: (usize, usize)) -> bool {
+        let Ok(index) = self.matches.binary_search(&range) else {
+            self.current = None;
+            return false;
+        };
+        self.select_index(index);
+        true
+    }
+
+    fn select_index(&mut self, index: usize) -> (usize, usize) {
         self.current = Some(self.base + index);
         self.current_range = self.matches[index];
-        Some(self.current_range)
+        self.current_range
     }
 
     /// 返回 `ranges`（按位置排序、互不重叠）中仍是匹配的位置及各自的替换文字，正则模式下已
@@ -987,6 +1009,13 @@ impl Search {
 
         self.ensure_matcher();
         let edits = self.edits_for(doc, ranges);
+        Self::apply_edits(doc, edits)
+    }
+
+    fn apply_edits(
+        doc: &mut Document,
+        edits: Vec<((usize, usize), String)>,
+    ) -> Result<usize, &'static str> {
         let Some(&((first, _), _)) = edits.first() else {
             return Ok(0);
         };
@@ -995,43 +1024,6 @@ impl Search {
         let transaction = replace_transaction(doc, edits, Selection::point(first))?;
         doc.apply(transaction);
         Ok(count)
-    }
-
-    /// 替换全部匹配，作为一次可撤销的修改。
-    ///
-    /// 返回替换的处数。
-    ///
-    /// # Errors
-    ///
-    /// 文档只读、搜索尚未完成、匹配过多（大文件超过 [`MAX_MATCHES`] 处，其他文件超过全部替换的
-    /// 上限），或被替换的文字超过复制上限而无法取出时，返回错误说明。
-    pub fn replace_all(&mut self, doc: &mut Document) -> Result<usize, &'static str> {
-        if let Some(reason) = doc.readonly_reason() {
-            return Err(reason);
-        }
-
-        self.update(doc);
-
-        if !self.is_counted() {
-            return Err(t!("editor-replace-all-pending"));
-        }
-
-        // 放弃查找的行里可能还有匹配，只替换找到的会留下一部分没换。
-        if self.gave_up() {
-            return Err(t!("editor-replace-all-gave-up"));
-        }
-
-        // 匹配超过窗口时需要重新查找整个文件。大文件的耗时随文件大小增长，而查找本身是分时间片的。
-        let ranges = if !self.exceeds_match_limit() {
-            self.matches.clone()
-        } else if doc.is_large() {
-            return Err(t!("editor-large-whole-file"));
-        } else if self.total > MAX_REPLACE_ALL {
-            return Err(t!("editor-replace-all-too-many"));
-        } else {
-            self.all_matches(doc.text())
-        };
-        self.replace_ranges(doc, &ranges)
     }
 
     /// 返回全部匹配的位置范围，按位置排序。须在计数完成后调用。

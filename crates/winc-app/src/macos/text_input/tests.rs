@@ -135,7 +135,18 @@ fn commits_reset_the_input_state_for_the_next_key() {
     // 发出和替换的消息与 `AppKit` 中的声明一致。
     let bool = Bool::ENCODING.to_string();
     let range = NSRange::ENCODING.to_string();
+    let rect = CGRect::ENCODING.to_string();
     let cases = [
+        (
+            c"NSView",
+            sel!(convertRect:toView:),
+            format!("{rect}@:{rect}@"),
+        ),
+        (
+            c"NSWindow",
+            sel!(convertRectToScreen:),
+            format!("{rect}@:{rect}"),
+        ),
         (c"NSEvent", sel!(modifierFlags), "Q@:".to_owned()),
         (c"NSResponder", sel!(keyDown:), "v@:@".to_owned()),
         (

@@ -324,9 +324,23 @@ pub(crate) fn labelled_path(root: &Path, extra: &[(String, PathBuf)], path: &Pat
 /// 返回各个附加目录 `extra` 在相对路径中使用的前缀，与 `extra` 一一对应：快速打开的文件表和全局
 /// 搜索的结果用它标明文件所在的目录。
 ///
-/// 前缀是目录名；与根目录 `root` 下的同名项或其他前缀相同时加上上级目录的名字，仍相同时改为
-/// 加序号。
+/// 本机用目录名，重名时加上上级目录或序号。远端不能在界面线程查询同名项，
+/// 按共同上级计算相对路径，工作区外的目录不会和根目录内的文件混淆。
 pub(crate) fn folder_prefixes(root: &Path, extra: &[PathBuf]) -> Vec<String> {
+    if !extra.is_empty() && winc_backend::is_remote(root) {
+        return extra
+            .iter()
+            .map(|folder| {
+                root.ancestors()
+                    .enumerate()
+                    .find_map(|(levels, base)| {
+                        let rest = winc_backend::relative_lossy(folder, base)?;
+                        Some("../".repeat(levels) + &rest)
+                    })
+                    .unwrap_or_else(|| winc_backend::native_lossy(folder).into_owned())
+            })
+            .collect();
+    }
     let mut labels: Vec<String> = Vec::with_capacity(extra.len());
     for folder in extra {
         let name = segment_name(folder).into_owned();

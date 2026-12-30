@@ -294,6 +294,13 @@ impl WrappedLine {
     }
 }
 
+/// 普通选区与当前搜索匹配使用底色，链接使用下划线。
+#[derive(Clone, Copy)]
+pub(super) enum SelectionStyle {
+    Fill(Color),
+    Underline(Color),
+}
+
 /// 绘制自动换行时的选区 `selection`：每一段一块，相邻的块连成一片。
 ///
 /// `held` 是上一个选区读取的最后一行，同一行上的下一个选区不再读取。
@@ -304,7 +311,7 @@ impl WrappedLine {
 pub(super) fn draw_wrapped_selection(
     app: &App,
     frame: &mut Frame<'_>,
-    (selection, underline): (Selection, Option<Color>),
+    (selection, style): (Selection, SelectionStyle),
     segments: &[Range<usize>],
     origin_x: f32,
     row_y: &dyn Fn(usize) -> f64,
@@ -312,7 +319,6 @@ pub(super) fn draw_wrapped_selection(
 ) {
     let doc = app.editor.active().expect("调用方保证有当前文档");
     let text = doc.text();
-    let (clip, lh) = (app.layout.text, app.fonts.line_height);
     // 屏幕上从上到下的每一段：（y，选中部分的 x 范围）。
     let mut rows: Vec<(f32, Option<(f32, f32)>)> = Vec::new();
     let lines = selection_lines(text, selection);
@@ -339,16 +345,31 @@ pub(super) fn draw_wrapped_selection(
         });
     }
 
-    let color = selection_color(app);
+    draw_spans(app, frame, style, &rows, Some);
+}
+
+/// 将相邻的选区连成一片。视口外的行只参与判断圆角，`row_y` 对这些行返回 `None`。
+fn draw_spans<R: Copy>(
+    app: &App,
+    frame: &mut Frame<'_>,
+    style: SelectionStyle,
+    rows: &[(R, Option<(f32, f32)>)],
+    row_y: impl Fn(R) -> Option<f32>,
+) {
+    let (clip, lh) = (app.layout.text, app.fonts.line_height);
     let covers = |other: Option<(f32, f32)>, x: f32| {
         other.is_some_and(|(a, b)| a <= x + 0.5 && b >= x - 0.5)
     };
-    for (i, &(y, span)) in rows.iter().enumerate() {
+    for (i, &(row, span)) in rows.iter().enumerate() {
         let Some((x0, x1)) = span else { continue };
-        if let Some(color) = underline {
-            frame.rect_clipped(underline_rect(x0, x1, y, lh), 0.0, color, clip);
-            continue;
-        }
+        let Some(y) = row_y(row) else { continue };
+        let color = match style {
+            SelectionStyle::Fill(color) => color,
+            SelectionStyle::Underline(color) => {
+                frame.rect_clipped(underline_rect(x0, x1, y, lh), 0.0, color, clip);
+                continue;
+            }
+        };
         let above = i.checked_sub(1).and_then(|j| rows[j].1);
         let below = rows.get(i + 1).and_then(|r| r.1);
         let radius = |covered: bool| if covered { 0.0 } else { RADIUS_SELECTION };
@@ -367,15 +388,6 @@ pub(in crate::view) fn underline_rect(x0: f32, x1: f32, y: f32, line_height: f32
     Rect::new(x0, y + line_height - 2.0, x1 - x0, 1.0)
 }
 
-/// 返回选区的底色；编辑区没有键盘焦点时使用较淡的 `Palette::selection_inactive`。
-fn selection_color(app: &App) -> Color {
-    if app.editor_focused() {
-        app.palette.selection
-    } else {
-        app.palette.selection_inactive
-    }
-}
-
 /// 绘制选区 `selection`：每行一块，跨行时相邻的块相连，只有外露的角绘制为圆角。
 ///
 /// `columns` 是 CSV 按列对齐时各列的位置（调用方每帧取一次）。
@@ -386,7 +398,7 @@ fn selection_color(app: &App) -> Color {
 pub(super) fn draw_selection(
     app: &App,
     frame: &mut Frame<'_>,
-    (selection, underline): (Selection, Option<Color>),
+    (selection, style): (Selection, SelectionStyle),
     segments: &[Range<usize>],
     columns: Option<&Columns>,
     origin_x: f32,
@@ -396,11 +408,8 @@ pub(super) fn draw_selection(
     let text = doc.text();
     // 选区在文本区右边缘之外的部分不可见，各行只读取到右边缘（见 `line_read_cap`）。
     let span = (origin_x, app.layout.text.right(), app.metrics.cell);
-    let (cell, tab_width, clip) = (
-        app.metrics.cell,
-        doc.tab_width(app.editor.tab_width),
-        app.layout.text,
-    );
+    let cell = app.metrics.cell;
+    let tab_width = doc.tab_width(app.editor.tab_width);
     let (Some(first), Some(last)) = (segments.first(), segments.last()) else {
         return;
     };
@@ -417,7 +426,13 @@ pub(super) fn draw_selection(
     if below < text.line_count() {
         ranges.push(below..below + 1);
     }
-    let cap = line_read_cap(doc, columns.is_some(), &ranges, span, (clip.x, tab_width));
+    let cap = line_read_cap(
+        doc,
+        columns.is_some(),
+        &ranges,
+        span,
+        (app.layout.text.x, tab_width),
+    );
 
     let mut spans: Vec<(usize, Option<(f32, f32)>)> = Vec::new();
     // CSV 按列对齐时各字符的显示列：各行共用一个缓冲区，只计算到选区在本行的终点为止。
@@ -483,36 +498,12 @@ pub(super) fn draw_selection(
         });
     }
 
-    // 某个角被相邻行的选区覆盖时不绘制圆角。
-    let color = selection_color(app);
-    let covers = |other: Option<(f32, f32)>, x: f32| {
-        other.is_some_and(|(a, b)| a <= x + 0.5 && b >= x - 0.5)
-    };
-
-    for (i, &(line, span)) in spans.iter().enumerate() {
-        let Some((x0, x1)) = span else { continue };
-
-        if !segments.iter().any(|r| r.contains(&line)) {
-            continue;
-        }
-        if let Some(color) = underline {
-            let rect = underline_rect(x0, x1, row_y(line), app.fonts.line_height);
-            frame.rect_clipped(rect, 0.0, color, clip);
-            continue;
-        }
-
-        let above = i.checked_sub(1).and_then(|j| spans[j].1);
-        let below = spans.get(i + 1).and_then(|s| s.1);
-        let radius = |covered: bool| if covered { 0.0 } else { RADIUS_SELECTION };
-        let radii = [
-            radius(covers(above, x0 + 1.0)),
-            radius(covers(above, x1 - 1.0)),
-            radius(covers(below, x1 - 1.0)),
-            radius(covers(below, x0 + 1.0)),
-        ];
-        let rect = Rect::new(x0, row_y(line), x1 - x0, app.fonts.line_height);
-        frame.rect_clipped(rect, radii, color, clip);
-    }
+    draw_spans(app, frame, style, &spans, |line| {
+        segments
+            .iter()
+            .any(|r| r.contains(&line))
+            .then(|| row_y(line))
+    });
 }
 
 /// 组字文字的字符和定点宽度，行内占位和绘制共用一次测量。
@@ -652,6 +643,30 @@ pub(in crate::view) fn draw_modal_caret(
         }
     });
     let block = Rect::new(x, y, width.max(1.0), app.fonts.line_height);
+    if modal_block(app, frame, block, shape, clip)
+        && let Some((chars, col)) = under
+    {
+        let c = chars[col];
+        if app.render_control_characters()
+            && let Some(label) = text::control_label(c)
+        {
+            draw_control_label(app, frame, (x, y, width), label, p.editor_bg, clip);
+        } else if !c.is_whitespace() && !c.is_control() {
+            let font = (Font::mono(app.fonts.code), cell, width);
+            draw_grid_cluster(frame, font, (x, baseline), (chars, col), p.editor_bg, clip);
+        }
+    }
+}
+
+/// 在 `block` 处绘制形状为 `shape` 的 Vim 光标，返回是否绘制了实心块：其下的文字须用背景色重绘。
+pub(in crate::view) fn modal_block(
+    app: &App,
+    frame: &mut Frame<'_>,
+    block: Rect,
+    shape: CaretShape,
+    clip: Rect,
+) -> bool {
+    let p = &*app.palette;
     match shape {
         CaretShape::Hollow => {
             for edge in [
@@ -674,21 +689,11 @@ pub(in crate::view) fn draw_modal_caret(
             app.note_blink_rect(block.intersect(clip));
             if app.blink.visible {
                 frame.rect_clipped(block, 1.0, p.caret, clip);
-                if let Some((chars, col)) = under {
-                    let c = chars[col];
-                    if app.render_control_characters()
-                        && let Some(label) = text::control_label(c)
-                    {
-                        draw_control_label(app, frame, (x, y, width), label, p.editor_bg, clip);
-                    } else if !c.is_whitespace() && !c.is_control() {
-                        let font = (Font::mono(app.fonts.code), cell, width);
-                        let at = (x, baseline);
-                        draw_grid_cluster(frame, font, at, (chars, col), p.editor_bg, clip);
-                    }
-                }
             }
+            return app.blink.visible;
         }
     }
+    false
 }
 
 /// 绘制可编辑文字中的主光标，形状取自 [`App::styled_caret`]；返回输入法候选框应对齐的矩形。

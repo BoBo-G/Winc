@@ -44,6 +44,11 @@ pub enum PlaceholderAction {
     OpenAsText,
     /// 按十六进制查看文件的字节。
     ShowHex,
+    /// 按页浏览远端 UTF-8 文本及切换页面。
+    BrowseText,
+    PreviousPage,
+    NextPage,
+    GoToOffset,
     /// 读取失败时重试。
     Retry,
     /// 用系统默认应用打开。
@@ -75,11 +80,50 @@ pub struct TabHit {
     pub elided: bool,
 }
 
+/// 按住标签切换修饰键后等待多久再在关闭按钮位置显示数字序号（避免日常快捷键闪烁）。
+const TAB_NUMBER_DELAY: Duration = Duration::from_millis(150);
+
+/// 按住 `FocusTab1..9` 的修饰键时，在标签关闭按钮位置显示数字序号的状态。
+#[derive(Debug, Default)]
+pub(in crate::app) enum TabNumberHints {
+    #[default]
+    Idle,
+    /// 等待延迟到期的修饰键、显示时刻与第 1–9 个标签对应的字符。
+    Pending(winc_keymap::Mods, Instant, [Option<char>; 9]),
+    /// 正在显示的修饰键与第 1–9 个标签对应的字符。
+    Shown(winc_keymap::Mods, [Option<char>; 9]),
+}
+
+/// 返回按住 `mods` 时，`bindings` 中单段 `FocusTab1..9` 绑定对应的按键字符。
+pub(in crate::app) fn tab_number_hints_in(
+    bindings: &[winc_keymap::Binding],
+    mods: winc_keymap::Mods,
+) -> Option<[Option<char>; 9]> {
+    if mods == winc_keymap::Mods::NONE {
+        return None;
+    }
+    let mut slots = [None; 9];
+    for binding in bindings {
+        if binding.second.is_some() || binding.first.mods != mods {
+            continue;
+        }
+        let Some(index) = binding.action.tab_index() else {
+            continue;
+        };
+        if let winc_keymap::KeyCode::Char(c) = binding.first.key {
+            slots[index].get_or_insert(c.to_ascii_uppercase());
+        }
+    }
+    slots.iter().any(Option::is_some).then_some(slots)
+}
+
 /// 标签栏的滚动位置，以及绘制时记录的几何信息，供点击和滚轮使用。
 #[derive(Debug, Default)]
 pub struct TabBar {
     /// 当前窗格的预览标签，见 [`App::preview_index`]。
     pub(in crate::app) preview: Option<DocumentId>,
+    /// 按住标签切换修饰键时的数字序号提示状态。
+    pub(in crate::app) number_hints: TabNumberHints,
     /// 标签栏最左端的「后退」「前进」按钮；在设置中关闭或标签栏过窄时为 `None`。
     pub nav: Option<[Rect; 2]>,
     /// 标签的可见范围；放不下全部标签时，右侧为新建按钮和「⌄」留出位置。
@@ -108,6 +152,8 @@ pub struct TabBar {
     pub drag: Option<TabDrag>,
     /// 拖到文件树上的未命名文档此刻松开时另存进的目录（见 `App::tab_save_dir_at`）。
     pub save_into: Option<std::path::PathBuf>,
+    /// 拖出标签栏的标签此刻松开时，接收其文件的插件页面节点。
+    pub page_into: Option<DropZone>,
     /// 正在滑动的标签。
     pub slides: Vec<TabSlide>,
     /// 正在标签栏中内联重命名的文件标签（文档编号，输入框）。
@@ -169,6 +215,8 @@ pub(in crate::app) enum OpenOrigin {
     Lsp(LspSource),
     /// 由调试器停在调用栈帧时打开。
     Debug,
+    /// 由插件打开的项目外文件，使用当前项目的语言服务器，不记入最近打开的文件列表。
+    Workspace,
 }
 
 impl App {
@@ -228,16 +276,37 @@ impl App {
     /// 从窗口外（命令行、文件管理器、程序坞、拖入、「打开」面板）或最近列表打开了文件
     /// `path`：立即记入最近打开的文件。目录不记，设置中停用了记录最近打开的文件时也不记。
     pub(crate) fn note_opened_file(&mut self, path: &Path) {
+        if let Some((path, time)) = self.recent_opened_path(path) {
+            self.update_state(move |state| state.remember_file(&path, time));
+        }
+    }
+
+    /// 启动后显示第一个文件，最后记入使它排在最前。整批只复制一次现场并同步一次系统最近列表。
+    pub(crate) fn note_launch_files(&mut self, files: &[PathBuf]) {
+        let entries: Vec<_> = files
+            .iter()
+            .rev()
+            .filter_map(|p| self.recent_opened_path(p))
+            .collect();
+        if !entries.is_empty() {
+            self.update_state(move |state| state.remember_files(&entries));
+        }
+    }
+
+    fn recent_opened_path(&mut self, path: &Path) -> Option<(PathBuf, u64)> {
         if !self.records_recent_files() {
-            return;
+            return None;
         }
         let path = self.editor.document_path(path);
-        if self.ignores_recent_remote(&path) || self.is_folder(&path) || !self.may_be_file(&path) {
-            return;
+        // 本机 is_file 已经排除目录。远端对未知路径仍按原规则查询，避免把目录记成文件。
+        if self.ignores_recent_remote(&path)
+            || (winc_backend::is_remote(&path) && self.is_folder(&path))
+            || !self.may_be_file(&path)
+        {
+            return None;
         }
         (self.history.pending_recent).retain(|(file, _)| *file != path);
-        let time = super::recent::recent_time();
-        self.update_state(move |state| state.remember_file(&path, time));
+        Some((path, super::recent::recent_time()))
     }
 
     /// 在预览标签中打开文件 `path`。
@@ -247,8 +316,13 @@ impl App {
         self.open_file(path, true, false, None);
     }
 
+    /// 从文件树或位置历史打开 `path`。要求保留标签（`keep`）时直接打开，否则按预览标签设置打开。
+    pub(in crate::app) fn open_from_navigation(&mut self, path: &Path, keep: bool) {
+        self.open_file(path, !keep && self.preview_on_click(), false, None);
+    }
+
     /// 设置中是否启用了预览标签（`tree.previewOnClick`）。
-    pub(in crate::app) fn preview_on_click(&self) -> bool {
+    pub(super) fn preview_on_click(&self) -> bool {
         self.config.preview_on_click == Some(true)
     }
 
@@ -265,18 +339,18 @@ impl App {
     /// 返回前台窗格中预览标签的序号。没有预览标签，或者它不在前台窗格、已固定、已关闭或已修改时
     /// 为 `None`。
     ///
-    /// 未启用预览标签时，提交视图仍在预览标签中打开未跟踪的文件。修改过（有可撤销或重做的修改）
-    /// 的预览标签成为普通标签，撤销修改后仍是普通标签。
+    /// 未启用预览标签时，提交视图仍在预览标签中打开未跟踪的文件。未保存的内容不能替换，
+    /// 有撤销或重做记录的标签在保存或撤销修改后也保留。
     pub(crate) fn preview_index(&self) -> Option<usize> {
         let id = self.tabs.preview?;
         let index = self.tab_index(id)?;
         let doc = &self.editor.documents[index];
-        (!doc.is_pinned() && !doc.history.has_changes()).then_some(index)
+        (!doc.is_pinned() && !doc.is_dirty() && !doc.history.has_changes()).then_some(index)
     }
 
-    /// 第 `index` 个标签是预览标签时，使其成为普通标签。
+    /// 将第 `index` 个文档在各窗格中的预览标签转为普通标签。
     pub(in crate::app) fn keep_tab(&mut self, index: usize) {
-        if let Some(tab) = self.editor.tabs().get(index)
+        if let Some(tab) = self.editor.documents.get(index)
             && self.forget_preview_tab(tab.id)
         {
             self.queue_recent_file(index);
@@ -403,19 +477,25 @@ impl App {
     }
 
     /// 直接使用在工作线程核对的路径和同一次读取的内容。
-    pub(in crate::app) fn open_checked_text(&mut self, path: &Path, opened: winc_editor::Opened) {
-        self.open_text_tab(false, Some(opened), None, |editor| {
+    pub(in crate::app) fn open_checked_text(
+        &mut self,
+        path: &Path,
+        opened: winc_editor::Opened,
+        origin: Option<OpenOrigin>,
+    ) {
+        self.open_text_tab(false, Some(opened), origin, |editor| {
             editor.open_resolved(path)
         });
     }
 
-    fn open_text_tab(
+    pub(in crate::app) fn open_text_tab(
         &mut self,
         preview: bool,
         opened: Option<winc_editor::Opened>,
         origin: Option<OpenOrigin>,
         open: impl FnOnce(&mut Editor) -> usize,
     ) {
+        self.vim_commit_insert_prefix();
         let replace = self.preview_index().map(|at| self.editor.documents[at].id);
         if replace.is_none()
             && let Some(id) = self.tabs.preview.take()
@@ -436,7 +516,11 @@ impl App {
                 (true, OpenOrigin::Lsp(source)) => self.record_lsp_origin(id, source),
                 (false, OpenOrigin::Lsp(source)) => self.rebind_lsp_origin(id, source),
                 (true, OpenOrigin::Debug) => self.debug.record_opened(id),
-                (false, OpenOrigin::Debug) => {}
+                (true, OpenOrigin::Workspace) => {
+                    self.debug.record_opened(id);
+                    self.record_workspace_origin(id);
+                }
+                (false, OpenOrigin::Debug | OpenOrigin::Workspace) => {}
             }
         }
         // 从别的窗格带入固定标签时，原标签的下标可能已经改变。
@@ -453,6 +537,7 @@ impl App {
             self.tabs.preview = Some(id);
         }
         if let Some(opened) = opened
+            && !self.editor.active().is_some_and(|d| d.recovery_pending())
             && let Some(job) = self.editor.active.and_then(|at| self.editor.begin_load(at))
         {
             self.accept_loaded_file(id, job.with_opened(opened));
@@ -711,6 +796,10 @@ impl App {
         match action {
             PlaceholderAction::ShowSource => self.toggle_preview(),
             PlaceholderAction::ShowHex => self.show_hex(),
+            PlaceholderAction::BrowseText => self.browse_text(),
+            PlaceholderAction::PreviousPage => self.turn_text_page(false),
+            PlaceholderAction::NextPage => self.turn_text_page(true),
+            PlaceholderAction::GoToOffset => self.open_goto_offset(),
             PlaceholderAction::OpenAsText | PlaceholderAction::Retry => {
                 let as_text = action == PlaceholderAction::OpenAsText;
                 // 读好后由 `poll_loads` 换入标签并提示只读的原因。
@@ -952,15 +1041,18 @@ impl App {
         let index = self.editor.bring(index);
 
         if self.editor.active != Some(index) {
+            self.vim_commit_insert_prefix();
             self.auto_save_active();
         }
         self.editor.active = Some(index);
+        self.disk.rereads.poll_due = None;
         self.load_active_in_background();
         self.make_room_for_editor();
         self.set_focus(Focus::Editor);
         self.activate_editor_terminal();
         self.note_recent_file();
         self.relayout();
+        self.clamp_text_scroll();
         self.auto_reveal_active();
         self.request_redraw();
     }
@@ -1087,7 +1179,7 @@ impl App {
         if let Some(id) = opener {
             self.editor.set_tab_opener(id);
         }
-        self.focus_new_file(None);
+        self.finish_new_file(None, true, opener);
     }
 
     /// 将插件输出或恢复的文字放入新文档，保留未保存状态，标签仍放在同组末尾。
@@ -1096,20 +1188,46 @@ impl App {
         text: String,
         language: Option<&'static winc_syntax::Language>,
     ) {
+        self.add_text_tab(text, language, true);
+    }
+
+    /// 加入带文字的未命名标签。切到新标签时返回原标签，否则保留当前文档和输入焦点。
+    pub(in crate::app) fn add_text_tab(
+        &mut self,
+        text: String,
+        language: Option<&'static winc_syntax::Language>,
+        activate: bool,
+    ) -> Option<DocumentId> {
+        let opener = self.editor.active().map(|doc| doc.id);
         let mut doc = self.editor.untitled_document();
         doc.replace_text_range(0..0, text, Selection::point(0));
         if let Some(rope) = doc.text().rope() {
             doc.line_ending = winc_core::text::LineEnding::detect(rope);
         }
         self.editor.insert_document(doc);
-        self.focus_new_file(language);
+        self.finish_new_file(language, activate, opener);
+        opener.filter(|_| activate)
     }
 
-    fn focus_new_file(&mut self, language: Option<&'static winc_syntax::Language>) {
+    fn finish_new_file(
+        &mut self,
+        language: Option<&'static winc_syntax::Language>,
+        activate: bool,
+        opener: Option<DocumentId>,
+    ) {
         if let Some(language) = language.or_else(|| self.default_language()) {
             self.editor.choose_active_language(language);
+            if language.id == "markdown"
+                && let Some(index) = self.editor.active
+            {
+                self.editor.apply_default_preview(index);
+            }
         }
-        self.set_focus(Focus::Editor);
+        if activate {
+            self.set_focus(Focus::Editor);
+        } else if let Some(id) = opener {
+            self.editor.active = self.editor.index_of(id);
+        }
         self.relayout();
         self.request_redraw();
     }
@@ -1138,6 +1256,95 @@ impl App {
     pub(in crate::app) fn focus_tab_number(&mut self, index: usize) {
         if index < self.editor.tab_count() {
             self.activate_tab(index);
+        }
+    }
+
+    /// 返回第 `index` 个标签（从 0 起）此刻应在关闭按钮位置显示的快捷键字符。
+    pub(crate) fn tab_number_hint(&self, index: usize) -> Option<char> {
+        match self.tabs.number_hints {
+            TabNumberHints::Shown(_, slots) => slots.get(index).copied().flatten(),
+            _ => None,
+        }
+    }
+
+    /// 清除标签数字序号提示（含等待中的延迟）。
+    pub(in crate::app) fn clear_tab_number_hints(&mut self) {
+        if matches!(
+            std::mem::take(&mut self.tabs.number_hints),
+            TabNumberHints::Shown(..)
+        ) {
+            self.request_redraw();
+        }
+    }
+
+    /// 修饰键变化后更新标签数字序号提示状态。
+    pub(in crate::app) fn update_tab_number_hints(&mut self) {
+        self.update_tab_number_hints_with(&winc_keymap::current(), Instant::now());
+    }
+
+    /// 使用给定绑定表 `bindings` 与时刻 `now` 更新标签数字序号提示状态。
+    pub(in crate::app) fn update_tab_number_hints_with(
+        &mut self,
+        bindings: &[winc_keymap::Binding],
+        now: Instant,
+    ) {
+        let mods = winc_keymap::Mods::from_winit(self.pointer.modifiers);
+        if !self.window.focused || self.tab_switch.list.is_some() || self.editor.tab_count() == 0 {
+            self.clear_tab_number_hints();
+            return;
+        }
+        if matches!(
+            self.tabs.number_hints,
+            TabNumberHints::Pending(m, ..) | TabNumberHints::Shown(m, ..) if m == mods
+        ) {
+            return;
+        }
+        let next = tab_number_hints_in(bindings, mods).map_or(TabNumberHints::Idle, |slots| {
+            TabNumberHints::Pending(mods, now + TAB_NUMBER_DELAY, slots)
+        });
+        if matches!(
+            std::mem::replace(&mut self.tabs.number_hints, next),
+            TabNumberHints::Shown(..)
+        ) {
+            self.request_redraw();
+        }
+    }
+
+    /// 事件循环空闲时推进标签数字序号提示的延迟显示。
+    pub(in crate::app) fn tab_number_hints_tick(&mut self, now: Instant) -> Option<Instant> {
+        let TabNumberHints::Pending(mods, due, slots) = self.tabs.number_hints else {
+            return None;
+        };
+        if now < due {
+            return Some(due);
+        }
+        self.tabs.number_hints = TabNumberHints::Shown(mods, slots);
+        self.request_redraw();
+        None
+    }
+
+    /// 按下非修饰键时处理标签数字序号提示：取消尚未显示的延迟；已显示时仅在按下对应字符
+    /// 键（含 Option/输入法改写逻辑键时的物理键）期间保留，其余按键立即隐藏。
+    pub(in crate::app) fn tab_number_hints_key(
+        &mut self,
+        key: &winit::keyboard::Key,
+        physical: winit::keyboard::PhysicalKey,
+    ) {
+        match self.tabs.number_hints {
+            TabNumberHints::Idle => {}
+            TabNumberHints::Pending(..) => self.tabs.number_hints = TabNumberHints::Idle,
+            TabNumberHints::Shown(_, slots) => {
+                let matched = |c: char| slots.contains(&Some(c.to_ascii_uppercase()));
+                let keeps = winc_keymap::us_char(physical).is_some_and(matched)
+                    || matches!(
+                        key,
+                        winit::keyboard::Key::Character(s)
+                            if s.chars().count() == 1 && s.chars().next().is_some_and(matched)
+                    );
+                if !keeps {
+                    self.clear_tab_number_hints();
+                }
+            }
         }
     }
 
@@ -1259,17 +1466,32 @@ impl App {
 
     /// 窗口上是否有提示框、尚未答复的关闭询问，或已同意退出：此时不自动保存。
     fn auto_save_blocked(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        if self
-            .window
-            .handle
-            .as_deref()
-            .is_some_and(crate::macos::has_sheet)
-        {
-            return true;
+        self.save_resume_blocked() || self.closing.quit_requested
+    }
+
+    /// 只撤销尚未写出的自动保存，保留已经开始的写入和手动接管的保存。
+    pub(in crate::app) fn cancel_auto_save(&mut self, id: DocumentId) {
+        if self.disk.saves.again.get(&id) == Some(&true) {
+            self.disk.saves.again.remove(&id);
         }
-        // 窗口内绘制的提示框与系统的提示框同样处理。
-        self.overlays.alert.is_some() || self.close_dialog_pending() || self.closing.quit_requested
+        self.disk
+            .file_work
+            .deferred
+            .retain(|&(doc, quiet, ..)| doc != id || !quiet);
+        if self.format.auto_saving(id) {
+            self.cancel_format(id);
+        }
+    }
+
+    /// 代码操作或文件移动结束后只继续写盘。路径仍在变化时由写入队列推迟到新路径确定。
+    pub(in crate::app) fn resume_auto_save(&mut self, id: DocumentId) {
+        if !self.discarding_document(id)
+            && let Some(doc) = self.editor.document(id)
+            && doc.is_dirty()
+            && (self.path_changing(id) || doc.can_save_quietly())
+        {
+            self.write_document_with(id, None, true, true);
+        }
     }
 
     /// 开启「自动保存」时，保存 `ids` 中有修改的文档。
@@ -1291,6 +1513,7 @@ impl App {
             };
             // 处于临时编辑中（就地重命名）的内容在结束时撤回，不写入文件。
             let candidate = doc.is_dirty()
+                && !doc.recovery_failed()
                 && doc.title.is_none()
                 && !self.discarding_document(id)
                 && doc.unwritable_reason().is_none()
@@ -1348,6 +1571,11 @@ impl App {
     pub(in crate::app) fn check_disk(&mut self) {
         self.check_remote(None);
         self.sync_documents(|_| true);
+        if !self.panels.global.engine.sessions_current() {
+            self.files_changed_under_results();
+        } else if !self.search_dialog.engine.sessions_current() {
+            self.search_dialog.outdated = true;
+        }
         let reading = self.git_rediscover();
         self.restart_exited_watcher();
         self.check_user_config();

@@ -274,6 +274,36 @@ fn source_list_tab_rechecks_fences_after_an_earlier_edit() {
 }
 
 #[test]
+fn copying_a_fold_to_eof_keeps_it_closed_through_list_renumbering() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fold.md");
+    let original = format!("1. before\n# H\n{}1. end", "body\n".repeat(60));
+    std::fs::write(&path, &original).unwrap();
+    let mut app = app_with(&path, false);
+    app.focus = Focus::Editor;
+    let doc = app.editor.active_mut().unwrap();
+    let last = doc.text().line_count() - 1;
+    doc.fold_lines(1, last);
+    // 拖到文末空白处，选区终点在折叠块的隐藏末行。
+    doc.selection = Selection::new(0, doc.text().end_pos());
+
+    app.run(Command::CopyLines { down: true });
+    let copied = doc_text(&app);
+    assert!(copied.contains("1. end\n2. before"));
+    let folds = [(1, last), (last + 2, last * 2 + 1)];
+    assert_eq!(app.editor.active().unwrap().folded(), folds);
+    app.run(Command::Undo);
+    assert_eq!(doc_text(&app), original);
+    assert_eq!(app.editor.active().unwrap().folded(), [(1, last)]);
+    app.run(Command::Redo);
+    let doc = app.editor.active().unwrap();
+    assert_eq!(doc_text(&app), copied);
+    assert_eq!(doc.folded(), folds);
+    assert_eq!(doc.selection.head, doc.text().end_pos());
+    assert_eq!(doc.scroll_line, 0.0);
+}
+
+#[test]
 fn shifting_a_list_preserves_blank_lines_and_selection_history() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("list.md");

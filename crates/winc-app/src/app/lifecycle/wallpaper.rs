@@ -181,10 +181,14 @@ impl App {
     /// 为窗口 `window` 准备背景图层：现有的或其他窗口的图层合用时直接采用，否则在后台生成。
     ///
     /// 窗口创建之前即可调用（按预计的窗口大小），使图层在第一帧之前就绪。
-    pub(in crate::app) fn request_wallpaper(&mut self, window: Window) {
+    /// 仅在需要背景图时取得窗口尺寸和缩放，避免启动时额外查询主屏幕。
+    pub(in crate::app) fn request_wallpaper(&mut self, window: impl FnOnce() -> Window) {
         let Some(wanted) = self.wallpaper_source() else {
+            self.appearance.wallpaper.shown = None;
+            self.appearance.wallpaper.failed = None;
             return;
         };
+        let window = window();
         if window.0.0 < 1.0 || window.0.1 < 1.0 {
             return;
         }
@@ -225,13 +229,8 @@ impl App {
     /// 需要重新生成时在后台进行，完成前继续显示原来的图层。
     pub(in crate::app) fn sync_wallpaper(&mut self, renderer: &mut Renderer) {
         self.accept_wallpapers();
-        if self.wallpaper_source().is_none() {
-            self.appearance.wallpaper.shown = None;
-            self.appearance.wallpaper.failed = None;
-        } else {
-            let window = self.layout.window;
-            self.request_wallpaper(((window.w, window.h), renderer.scale()));
-        }
+        let window = self.layout.window;
+        self.request_wallpaper(|| ((window.w, window.h), renderer.scale()));
         // 渲染器的图层与状态不一致（刚生成好、从其他窗口采用，或已取消）时更换。
         let state = &mut self.appearance.wallpaper;
         let layer = state.shown.as_ref().map(|layer| &layer.wallpaper);
@@ -287,7 +286,7 @@ impl App {
     pub(in crate::app) fn set_background_image(&mut self, path: Option<PathBuf>) {
         self.config.ui_background_image = path.map(|p| p.to_string_lossy().into_owned());
         self.appearance.wallpaper.failed = None;
-        self.save_config();
+        self.with_settings_fold(winc_layout::Setting::BackgroundImage, App::save_config);
         self.request_redraw();
     }
 

@@ -5,10 +5,14 @@ use std::collections::HashSet;
 
 pub(super) type Point = (f64, f64);
 pub(super) type Sample = (f64, f64, Option<f64>);
-pub(super) const TOOLS: [&str; 9] = [
+pub(super) const MAX_MARK_LINES: usize = 2048;
+pub(super) const TOOLS: [&str; 12] = [
     "select",
     "pen",
     "highlighter",
+    "highlight",
+    "underline",
+    "strikeout",
     "line",
     "arrow",
     "rectangle",
@@ -16,6 +20,11 @@ pub(super) const TOOLS: [&str; 9] = [
     "text",
     "eraser",
 ];
+
+/// 是否是标注文字的工具或批注。
+pub(super) fn marks_text(kind: &str) -> bool {
+    matches!(kind, "highlight" | "underline" | "strikeout")
+}
 
 pub(super) fn colour(value: &Json) -> Option<u32> {
     let hex = value.as_str()?.strip_prefix('#')?;
@@ -40,6 +49,7 @@ pub(super) struct Mark {
     pub rgb: u32,
     pub opacity: f64,
     pub weight: f64,
+    /// 笔迹和线条经过的点，标注文字时每两点是一行文字的左上角和右下角。
     pub samples: Vec<Sample>,
     pub rect: [f64; 4],
     pub text: Arc<str>,
@@ -66,6 +76,11 @@ impl Mark {
         };
         self.samples.push((x, y, p));
     }
+    /// 加入一行被标注的文字的范围。
+    pub fn add_line(&mut self, [x, y, w, h]: [f64; 4]) {
+        self.add((x, y, None));
+        self.add((x + w, y + h, None));
+    }
     pub fn bytes(&self) -> usize {
         256 + self.id.len() + self.text.len() + self.samples.capacity() * size_of::<Sample>()
     }
@@ -82,10 +97,10 @@ impl Mark {
             id: id.into(),
             rgb: colour(v.get("color")?)?,
             opacity: scalar(v.get("opacity")?, 0., 1.)?,
-            weight: if kind == "text" {
-                scalar(v.get("fontSize")?, 4., 512.)?
-            } else {
-                scalar(v.get("width")?, 0.25, 200.)?
+            weight: match kind {
+                "text" => scalar(v.get("fontSize")?, 4., 512.)?,
+                _ if marks_text(kind) => 0.,
+                _ => scalar(v.get("width")?, 0.25, 200.)?,
             },
             samples: Vec::new(),
             rect: [0.; 4],
@@ -100,7 +115,22 @@ impl Mark {
                 coord(a.get(1)?, page.height)?,
             ))
         };
-        if mark.stroke() {
+        let area = |a: &[Json]| {
+            let [_, _, w, h] = a else { return None };
+            let (x, y) = point(a)?;
+            let w = scalar(w, 0.001, page.width - x + 1e-6)?;
+            Some([x, y, w, scalar(h, 0.001, page.height - y + 1e-6)?])
+        };
+        if marks_text(kind) {
+            let lines = v.get("rects")?.as_array()?;
+            if !(1..=MAX_MARK_LINES).contains(&lines.len()) {
+                return None;
+            }
+            mark.samples.reserve_exact(lines.len() * 2);
+            for line in lines {
+                mark.add_line(area(line.as_array()?)?);
+            }
+        } else if mark.stroke() {
             let samples = v.get("points")?.as_array()?;
             if !(1..=4096).contains(&samples.len()) {
                 return None;
@@ -127,15 +157,7 @@ impl Mark {
                 mark.add((x, y, None));
             }
         } else {
-            let a = v.get("rect")?.as_array()?;
-            let [_, _, w, h] = a else { return None };
-            let (x, y) = point(a)?;
-            mark.rect = [
-                x,
-                y,
-                scalar(w, 0.001, page.width - x + 1e-6)?,
-                scalar(h, 0.001, page.height - y + 1e-6)?,
-            ];
+            mark.rect = area(v.get("rect")?.as_array()?)?;
             if kind == "text" {
                 let text = v.get("text")?.as_str()?;
                 if text.is_empty() || text.contains('\0') || text.chars().count() > 10000 {
@@ -157,10 +179,17 @@ impl Mark {
                 ("text", string(&self.text)),
                 ("fontSize", Json::Number(self.weight)),
             ]);
-        } else {
+        } else if !marks_text(self.kind) {
             f.push(("width", Json::Number(self.weight)))
         }
-        if self.stroke() {
+        if marks_text(self.kind) {
+            let lines = (self.samples.as_chunks().0.iter())
+                .map(|&[(x, y, _), (u, v, _)]| {
+                    Json::Array([x, y, u - x, v - y].map(Json::Number).to_vec())
+                })
+                .collect();
+            f.push(("rects", Json::Array(lines)))
+        } else if self.stroke() {
             f.push((
                 "points",
                 Json::Array(
@@ -194,6 +223,11 @@ impl Mark {
         };
         if x < a - t || y < b - t || x > a + w + t || y > b + h + t {
             return false;
+        }
+        if marks_text(self.kind) {
+            return (self.samples.as_chunks().0.iter()).any(|&[(a, b, _), (u, v, _)]| {
+                x >= a - t && x <= u + t && y >= b - t && y <= v + t
+            });
         }
         if self.samples.is_empty() {
             let (u, v) = ((x - a - w / 2.).abs(), (y - b - h / 2.).abs());

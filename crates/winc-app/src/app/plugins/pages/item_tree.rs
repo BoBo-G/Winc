@@ -65,6 +65,8 @@ pub(crate) struct ItemTree {
     pub icons: Arc<[ButtonImage]>,
     /// 插件给出的选中项的标识，内层为 `None` 时不选中任何项。没有给出时为 `None`。
     pub selected: Option<Option<Arc<str>>>,
+    /// 放不下的行是否横向滚动。为假时缩进有上限，放不下的文字截短或淡出。
+    pub scroll_x: bool,
 }
 
 impl ItemTree {
@@ -143,6 +145,9 @@ pub(crate) struct TreeState {
     pub revision: u64,
     /// 上次绘制时列表所在滚动区域的高度（逻辑像素）。
     pub view_h: f32,
+    /// 横向滚动时最宽一行的内容宽度，和测量时的界面字号（逻辑像素）。只计入绘制过的行，各行或
+    /// 展开状态变化后重新计算。
+    pub widest: (f32, f32),
 }
 
 impl TreeState {
@@ -207,6 +212,7 @@ impl TreeState {
         self.folds
             .insert(Arc::clone(&item.id), Fold { given, open });
         self.revision = super::tree::next_revision();
+        self.widest = Default::default();
         open
     }
 
@@ -225,6 +231,9 @@ impl TreeState {
         let same = (self.items.as_ref()).is_some_and(|old| Arc::ptr_eq(old, &tree.items));
         if same && tree.selected == self.given {
             return false;
+        }
+        if !same {
+            self.widest = Default::default();
         }
         self.items = Some(Arc::clone(&tree.items));
         self.sync_folds(tree);

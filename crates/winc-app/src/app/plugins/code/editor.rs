@@ -1,5 +1,5 @@
 //! 代码插件读取和修改文本文档的请求：`winc/getEditor` 与 `winc/applyEdit`。设置选区的
-//! `winc/setSelection` 见 `selection` 模块。
+//! `winc/setSelection` 和 `winc/scrollEditor` 见 `selection` 模块。
 //!
 //! 读取和修改的文字以 [`PLUGIN_TEXT_LIMIT`] 为上限。
 
@@ -177,12 +177,7 @@ pub(super) fn snapshot_bytes(content: &Content, with_text: bool) -> Result<usize
 
 /// 共享编辑器版本，在写入线程展开全文，避免在窗口线程复制文字。
 pub(super) fn snapshot(content: &Content) -> Result<Content, Failure> {
-    Ok(match content {
-        Content::Rope(text) => Content::Rope(text.clone()),
-        Content::Large(text) => {
-            Content::Large(Box::new(text.try_clone().map_err(|_| Failure::Changed)?))
-        }
-    })
+    content.snapshot().ok_or(Failure::Changed)
 }
 
 pub(super) fn full_text(content: &Content) -> String {
@@ -235,7 +230,10 @@ impl App {
         // 语言请求的应答按请求方法核对工作区；参数有误时也要如此，因此同时按方法名判断。
         let editor_request = matches!(
             &request,
-            Ok(Request::GetEditor { .. } | Request::ApplyEdit(_) | Request::SetSelection(_))
+            Ok(Request::GetEditor { .. }
+                | Request::ApplyEdit(_)
+                | Request::SetSelection(_)
+                | Request::ScrollEditor(_))
         ) || matches!(method, "winc/lspRequest" | "winc/lspServers");
         let result = match request {
             Err(reason) => Err(Failure::Params(reason)),
@@ -270,12 +268,21 @@ impl App {
                 }
                 Err(failure) => Err(failure),
             },
-            Ok(Request::Navigate { page, tab, id, end }) => self
-                .navigate_page(plugin, &page, tab, id, end, received)
+            Ok(Request::Navigate {
+                page,
+                tab,
+                id,
+                end,
+                top,
+            }) => self
+                .navigate_page(plugin, &page, tab, id, (end, top), received)
                 .map(|()| Json::Null),
             Ok(Request::ApplyEdit(edit)) => self.code_apply_edit(plugin, &edit, received, receipt),
             Ok(Request::SetSelection(request)) => {
                 self.code_set_selection(plugin, &request, receipt)
+            }
+            Ok(Request::ScrollEditor(request)) => {
+                self.code_scroll_editor(plugin, &request, receipt)
             }
             Ok(Request::Host(request)) => {
                 return self.code_host(plugin, id, method, request, received, receipt);
@@ -297,6 +304,17 @@ impl App {
             Ok(Request::Secret(key)) => return self.code_get_secret(plugin, id, key),
             Ok(Request::WatchFiles(patterns)) => {
                 let result = self.code_watch_files(plugin, patterns);
+                return self.code_answer(plugin, id, method, result);
+            }
+            Ok(Request::ShowPage { page, focus }) => {
+                let result = self.code_show_page(plugin, &page, focus, received);
+                return self.code_answer(plugin, id, method, result);
+            }
+            Ok(Request::PageSelection { page, tab }) => {
+                Ok(self.code_page_selection(plugin, &page, tab))
+            }
+            Ok(Request::CommitMessage(message)) => {
+                let result = self.code_commit_message(plugin, message, received);
                 return self.code_answer(plugin, id, method, result);
             }
             Ok(Request::Projects(watch)) => {

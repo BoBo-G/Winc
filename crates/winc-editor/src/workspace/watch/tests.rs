@@ -175,7 +175,52 @@ fn distribution_watchers_become_reliable_only_after_starting_and_rescan_once() {
     assert_eq!(seen.paths, [file]);
     assert!(seen.git);
     assert!(!seen.rescan);
+    // 只监视未被忽略的目录时断线，恢复连接后仍应重新启动监视。
+    let (filtered, _) = in_distro(&dir, r#"printf 'S\0I\0'"#);
+    assert!(eventually(|| filtered.exited()));
+    assert!(!filtered.take_limit());
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn only_watchers_that_started_before_hitting_the_limit_restart_after_exit() {
+    let dir = Path::new("/");
+    let timeout = Duration::from_secs(10);
+    // 启动时已无监视名额，退出后不应重复启动和扫描。
+    let (limited, woken) = in_distro(dir, r#"printf 'E\0'"#);
+    woken.recv_timeout(timeout).unwrap();
+    assert_eq!(
+        woken.recv_timeout(timeout),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert!(limited.take_limit());
+    assert!(!limited.exited());
+    assert!(!limited.take().rescan);
+
+    // 先监视未被忽略的目录，运行期间再超限。已有监视在断线之前仍然有效。
+    let script = r#"printf 'S\0I\0'; read -r _go; printf 'E\0'; read -r _go"#;
+    let (mut watcher, woken) = in_distro(dir, script);
+    woken.recv_timeout(timeout).unwrap();
+    assert!(watcher.take().rescan);
+    let advance = |watcher: &mut Watcher| {
+        let Inner::Distro(helper) = &mut watcher.inner else {
+            panic!("应当是发行版内的监视程序");
+        };
+        assert!(helper.watching());
+        helper.send_line();
+        woken.recv_timeout(timeout).unwrap();
+    };
+    advance(&mut watcher);
+    assert!(watcher.take_limit());
+    assert!(!watcher.reliable());
+    assert!(!watcher.exited());
+    assert!(!watcher.take().rescan);
+
+    advance(&mut watcher);
+    assert!(watcher.exited());
+    assert!(watcher.take().rescan);
+    assert!(!watcher.take_limit());
 }
 
 /// 监视一个指向目录的符号链接：其中的变化按链接下的路径报告，文件树按这个路径刷新。

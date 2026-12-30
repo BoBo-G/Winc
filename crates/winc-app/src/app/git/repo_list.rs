@@ -171,6 +171,13 @@ impl App {
                 && self.git_repository_ignored(root))
     }
 
+    /// 仓库数量从多个变为一个时，共用草稿也要切回单仓库草稿。
+    pub(in crate::app) fn retain_git_repositories(&mut self, keep: impl FnMut(&PathBuf) -> bool) {
+        let shared = self.commit_shares_draft();
+        self.git.repositories.retain(keep);
+        self.switch_commit_draft(shared);
+    }
+
     /// 把 `found` 中尚未列出、未被移除的仓库加在列表末尾，返回是否加入了仓库。
     ///
     /// 菜单与选择器按下标引用仓库，已有仓库的下标不变。
@@ -179,11 +186,13 @@ impl App {
         found: impl IntoIterator<Item = PathBuf>,
     ) -> bool {
         let known = self.git.repositories.len();
+        let shared = self.commit_shares_draft();
         for repo in found {
             if !self.git.repositories.contains(&repo) && !self.git_repository_removed(&repo) {
                 self.git.repositories.push(repo);
             }
         }
+        self.switch_commit_draft(shared);
         self.git.repositories.len() > known
     }
 
@@ -346,7 +355,7 @@ impl App {
                 edits.removed.push(repo.clone());
             }
         });
-        self.git.repositories.retain(|r| r != root);
+        self.retain_git_repositories(|r| r != root);
         if self.git.root.as_deref() == Some(root) {
             let next = self.git.repositories.first().cloned();
             self.git_set_root(next);

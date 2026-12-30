@@ -133,6 +133,54 @@ fn commits_pushed_by_others_are_pulled_before_pushing() {
     );
 }
 
+/// 手选上游被拒后，不能把另一分支的提交送出去，也不能改推配置里的默认远程。
+#[test]
+fn retry_only_pushes_the_rejected_branch_to_the_selected_remote() {
+    let Some(git) = real_git() else {
+        return;
+    };
+    let (work, origin) = three_lines("retry-push");
+    let fork = crate::test_util::scratch("retry-push-fork");
+    init_bare(&fork);
+    sh(&work, &["remote", "add", "fork", fork.to_str().unwrap()]);
+    sh(&work, &["config", "branch.main.pushRemote", "fork"]);
+    push_from_peer("retry-push-peer", &origin, "other.txt", "theirs");
+    sh(&work, &["commit", "--allow-empty", "-m", "ours"]);
+    let Pushed::Rejected(_, push) = git
+        .push_current(&work, "main", Some(("origin", "main", true)))
+        .unwrap()
+    else {
+        panic!("上游已分叉，应先询问拉取方式");
+    };
+
+    // 同一提交上切出新分支，不能仅凭提交号认定分支未变。
+    sh(&work, &["switch", "-c", "side"]);
+    assert!(git.retry_push(&work, &push, false).is_err());
+    sh(&work, &["switch", "main"]);
+    // 远程名没变，推送地址变了。应在拉取改写工作区之前停止。
+    sh(
+        &work,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            fork.to_str().unwrap(),
+        ],
+    );
+    assert!(git.retry_push(&work, &push, false).is_err());
+    assert_eq!(sh(&work, &["rev-parse", "HEAD"]), push.oid);
+    sh(&work, &["config", "--unset", "remote.origin.pushurl"]);
+    sh(&work, &["tag", "private"]);
+    git.retry_push(&work, &push, false).unwrap();
+    assert_eq!(
+        sh(&origin, &["rev-parse", "main"]),
+        sh(&work, &["rev-parse", "HEAD"])
+    );
+    assert!(sh(&fork, &["branch", "--list"]).is_empty());
+    assert!(sh(&origin, &["tag", "--list"]).is_empty());
+}
+
 fn initial_peer(name: &str, remote: &Path, three_lines: bool) -> PathBuf {
     let peer = crate::test_util::scratch(name);
     copy_template(&peer, Template::SyncPeer(three_lines), |dir| {
@@ -240,6 +288,10 @@ fn an_untracked_file_in_the_way_stops_the_pull_without_losing_changes() {
     let text = std::fs::read_to_string(work.join("a.txt")).unwrap();
     assert_eq!(text, "one\ntwo\nTHREE\n");
     assert_eq!(git.stash_tip(&work), None);
+}
+
+fn upstream_target(values: &str, branch: &str) -> Option<(String, String)> {
+    SyncConfig::parse(values, branch).upstream_target(branch)
 }
 
 /// 上游与当前分支不同名（从别人的合并请求签出的分支常常这样）：推送、同步写明推到上游；

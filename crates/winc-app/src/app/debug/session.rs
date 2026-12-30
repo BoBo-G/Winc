@@ -86,6 +86,8 @@ pub(super) struct Session {
     adapter: Adapter,
     /// 启动请求的参数。
     arguments: String,
+    /// 不含终端参数的启动参数，适配器不支持在终端中启动程序时以它重新启动。
+    pub plain: Option<String>,
     capabilities: Capabilities,
     /// 适配器是否应答过初始化：没有时多半没有安装。
     ready: bool,
@@ -99,8 +101,10 @@ pub(super) struct Session {
     placed: HashMap<i64, (PathBuf, usize)>,
     /// 告知过断点的文件，和其中没有被接受的行。
     rejected: HashMap<PathBuf, Vec<usize>>,
-    /// 适配器请求过在终端中启动程序。
-    pub terminal: bool,
+    /// 调试程序使用的终端标签名，启动后不随界面语言改变。
+    pub terminal: Option<String>,
+    /// 程序读写的终端由 Winc 打开，会话结束时关闭。
+    pub held: bool,
     pub threads: Vec<Thread>,
     /// 选中的线程。
     thread: Option<i64>,
@@ -155,6 +159,7 @@ impl Session {
             entry,
             adapter,
             arguments,
+            plain: None,
             capabilities: Capabilities::default(),
             ready: false,
             state: State::Starting,
@@ -163,7 +168,8 @@ impl Session {
             synced: HashMap::new(),
             placed: HashMap::new(),
             rejected: HashMap::new(),
-            terminal: false,
+            terminal: None,
+            held: false,
             threads: Vec::new(),
             thread: None,
             frames: Vec::new(),
@@ -568,9 +574,11 @@ impl App {
                 }
                 session.client.answer(run.ask, None);
                 let root = &mut self.debug.sessions[0];
-                root.terminal = true;
                 let folder = root.entry.folder.clone();
-                let name = debuggee_tab(&root.entry);
+                let name = root
+                    .terminal
+                    .get_or_insert_with(|| debuggee_tab(&root.entry))
+                    .clone();
                 let cwd = run_cwd(&folder, &run.cwd);
                 self.run_debuggee(&folder, name, &run.args, cwd, run.env);
             }
@@ -646,6 +654,17 @@ impl App {
                     self.debug.note(&error, true);
                     self.close_child_session(at);
                 } else if session.state != State::Ending {
+                    if let Some(plain) = session.plain.take().filter(|_| session.ready) {
+                        let (entry, adapter) = (session.entry.clone(), session.adapter.clone());
+                        if let Ok(client) = self.connect_debugger(&adapter, &entry) {
+                            self.stop_debuggee();
+                            self.debug.console.clear();
+                            let session = Session::new(client, entry, adapter, plain);
+                            self.debug.sessions = vec![session];
+                            self.debug.focus = 0;
+                            return;
+                        }
+                    }
                     self.report_debug_failure(&error);
                     self.end_debugging();
                 }
@@ -1074,6 +1093,9 @@ impl App {
 
     /// 丢弃全部会话，输出留在面板中。
     pub(super) fn drop_debug_session(&mut self) {
+        if self.debug.sessions.first().is_some_and(|s| s.held) {
+            self.stop_debuggee();
+        }
         self.debug.sessions.clear();
         self.debug.focus = 0;
         self.debug.visit += 1;
@@ -1082,10 +1104,10 @@ impl App {
 
     /// 停止适配器请求在终端中启动、仍在运行的程序，用于没有请适配器结束程序时。
     pub(super) fn stop_debuggee(&mut self) {
-        if let Some(session) = self.debug.sessions.first()
-            && session.terminal
+        if let Some(session) = self.debug.sessions.first_mut()
+            && let Some(name) = session.terminal.take()
         {
-            let (folder, name) = (session.entry.folder.clone(), debuggee_tab(&session.entry));
+            let folder = session.entry.folder.clone();
             self.stop_run_tab(&folder, &name);
         }
     }

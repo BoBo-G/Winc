@@ -19,7 +19,9 @@ use crate::app::workspace::picker::places_parts;
 use crate::app::workspace::search_dialog::preview::Preview;
 use crate::app::{Focus, PICKER_ICON_X, PICKER_TEXT_X, PickerPart, PlacesGhost};
 use crate::view::overlays::{draw_picker_remove, picker_input_area};
+use crate::view::workspace::outline::symbol_look;
 use crate::view::workspace::search_dialog::draw_context;
+use crate::view::workspace::sidebar::row::{TreeRow, tree_label_x, tree_row_pill};
 use winc_layout::PickerParts;
 
 /// 文件名与行号之后、代码之前的间距（逻辑像素）。
@@ -208,16 +210,16 @@ fn draw_places(
         .hits
         .get(view.selected)
         .and_then(|&i| view.places.items.get(i));
-    let area = parts.preview();
     let mut shown = None;
-    if area.h >= 1.0 {
+    if let Some((preview, height)) = view.preview
+        && *height > 0.0
+    {
+        let area = parts.preview();
         frame.rect_clipped(line(area.y), 0.0, p.separator, rect);
-        let lines = view.preview.and_then(|(preview, _)| preview.lines());
-        if let (Some(place), Some(lines)) = (selected, lines) {
+        if let (Some(place), Some(lines)) = (selected, preview.lines()) {
             let len = place.marks.first().map(|mark| mark.len());
-            let x = view.preview.and_then(|(preview, _)| preview.x);
             shown = Some(frame.within(area, |frame| {
-                draw_context(app, frame, area, lines, (place, len), x)
+                draw_context(app, frame, area, lines, (place, len), preview.x)
             }));
         }
     }
@@ -369,7 +371,7 @@ pub(in crate::view) fn draw_title(
         PlacesKind::TypeDefinitions => (name, t!("editor-places-type-definitions-suffix")),
         PlacesKind::Bookmarks => (t!("editor-places-bookmarks"), ""),
         PlacesKind::JumpHistory => (t!("editor-places-jump-history"), ""),
-        PlacesKind::Search => (name, ""),
+        PlacesKind::Search | PlacesKind::Calls => (name, ""),
     };
     let title = ellipsize(frame, title, app.fonts.ui, (clip.right() - x) * 0.5);
     x = ui_text(frame, app, x, bar, &title, p.text, clip);
@@ -381,7 +383,68 @@ pub(in crate::view) fn draw_title(
     }
 }
 
-/// 绘制列表中可见的几行：文件图标、文件名与行号、那一行的代码。
+/// 调用树沿用文件树的缩进和箭头、大纲的符号图标。文件名与行号标明预览的调用点。
+fn draw_call_row(
+    app: &App,
+    frame: &mut Frame<'_>,
+    row: Rect,
+    clip: Rect,
+    index: usize,
+    location: &str,
+    fill: Option<Color>,
+) {
+    let Some(call) = app.call_row(index) else {
+        return;
+    };
+    let p = &*app.palette;
+    if let Some(color) = fill {
+        let (pill, radii) = tree_row_pill(row, false);
+        frame.rect_clipped(pill, radii, color, clip);
+    }
+    let depth = call.visible_depth(row.w);
+    let tree = TreeRow {
+        rect: row,
+        clip,
+        depth,
+        shift: 0.0,
+    };
+    tree.draw_lead(
+        app,
+        frame,
+        call.expanded.map(|open| f32::from(u8::from(open))),
+        None,
+    );
+    let (x, cy) = tree.icon_at(app);
+    let (glyph, color) = symbol_look(p, call.kind);
+    icons::symbol(frame, (x + 1.5, cy - 7.5), glyph, color, clip);
+
+    let x = tree_label_x(row, depth, 0.0);
+    let right = row.right() - 12.0;
+    let width = (right - x).max(0.0);
+    let small = app.fonts.ui_small;
+    // 优先保留加载、重试等状态。窄栏里文件名可以省略，符号名始终在前。
+    const DETAIL_MIN: f32 = 24.0;
+    let reserve = if !call.note.is_empty() {
+        (frame.measure(Font::ui(small), call.note) + 8.0).min(width * 0.65)
+    } else if width * LABEL_SHARE >= DETAIL_MIN + 8.0 {
+        (frame.measure(Font::ui(small), location) + 8.0).min(width * LABEL_SHARE)
+    } else {
+        0.0
+    };
+    let symbol = ellipsize(frame, call.name, app.fonts.ui, width - reserve);
+    let mut end = ui_text(frame, app, x, row, &symbol, p.text, clip);
+    if !call.note.is_empty() {
+        let note = ellipsize(frame, call.note, small, right - end - 8.0);
+        end = ui_text_small(frame, app, end + 8.0, row, &note, p.text_muted, clip);
+    }
+    let room = right - end - 8.0;
+    if room >= DETAIL_MIN {
+        let label = ellipsize(frame, location, small, room);
+        ui_text_small(frame, app, end + 8.0, row, &label, p.text_muted, clip);
+    }
+}
+
+/// 绘制列表中可见的几行：文件图标、文件名与行号、那一行的代码。调用层级使用符号树。
 pub(in crate::view) fn draw_rows(
     app: &App,
     frame: &mut Frame<'_>,
@@ -392,7 +455,7 @@ pub(in crate::view) fn draw_rows(
     let (p, list, scroll) = (&*app.palette, parts.list, drawn_scroll(view.scroll));
     // 书签按文件排列，文件名和行号放在左侧，代码从同一列开始。定义和用法仍以代码为主。
     let bookmarks = buttons.is_some();
-    let mut number = String::new();
+    let mut suffix = String::new();
     let label_w = (list.w * LABEL_SHARE).max(0.0);
     let (label_w, icon_w) = if bookmarks {
         (
@@ -411,18 +474,24 @@ pub(in crate::view) fn draw_rows(
         let clip = row.intersect(list);
         let selected = i == view.selected;
         let hovered = view.hovered == Some(i);
+        let name = file_name(place);
+        suffix.clear();
+        if view.places.kind == PlacesKind::Calls {
+            let _ = write!(suffix, "{name}:{}", place.line + 1);
+            let fill = row_color(p, selected, app.focus == Focus::SearchDock, hovered);
+            draw_call_row(app, frame, row, clip, index, &suffix, fill);
+            continue;
+        }
         if selected || hovered {
             let color = if selected { p.selected } else { p.hover };
             frame.rect_clipped(row.inset(6.0, 1.0), RADIUS_ROW, color, clip);
         }
 
-        let name = file_name(place);
-        number.clear();
         if bookmarks && !name.is_empty() {
-            number.push(':');
+            suffix.push(':');
         }
-        let _ = write!(number, "{}", place.line + 1);
-        let line_w = frame.measure(Font::ui(app.fonts.ui_small), &number);
+        let _ = write!(suffix, "{}", place.line + 1);
+        let line_w = frame.measure(Font::ui(app.fonts.ui_small), &suffix);
         let gap = if bookmarks || name.is_empty() {
             0.0
         } else {
@@ -450,7 +519,7 @@ pub(in crate::view) fn draw_rows(
         };
         let end = ui_text(frame, app, label_x + icon_w, row, &shown, color, label);
         let line_color = if bookmarks { p.text_muted } else { p.text_dim };
-        ui_text_small(frame, app, end + gap, row, &number, line_color, label);
+        ui_text_small(frame, app, end + gap, row, &suffix, line_color, label);
 
         let code = Rect::new(code_x, row.y, (code_end - code_x).max(0.0), row.h);
         frame.within(clip, |frame| {
@@ -582,7 +651,7 @@ pub(in crate::view) fn draw_code_from(
         };
         let slot = x_of(at + width) - x_of(at);
         let at = (x_of(at), baseline);
-        let font = (token_font(kind, size, italic_comments), cell, slot);
+        let font = (token_font(p, kind, size, italic_comments), cell, slot);
         joined = col + draw_grid_char(frame, font, at, (&chars, col), color, area);
     }
 }

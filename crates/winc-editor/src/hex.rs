@@ -8,6 +8,9 @@
 //! 复制（[`HexView::fetch_bytes`]）。
 
 mod fetch;
+mod page;
+pub use fetch::CopyVersion;
+pub use page::TextPage;
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
@@ -16,6 +19,8 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use winc_backend::fs::{Handle, Metadata, Stamp};
+use winc_backend::remote::Session;
+use winc_i18n::t;
 
 /// 每行的字节数。
 pub const ROW: u64 = 16;
@@ -33,6 +38,7 @@ pub struct HexView {
     file: RefCell<Option<Handle>>,
     /// 远端的文件：按块在后台取回，不用 `file`。本机的文件为 `None`。
     remote: Option<fetch::Fetcher>,
+    pager: Option<page::Pager>,
     size: u64,
     mtime: Option<Stamp>,
     /// 读过的块：（块号，内容），最近用过的在后。
@@ -62,6 +68,7 @@ impl HexView {
             path: path.to_path_buf(),
             file: RefCell::default(),
             remote: None,
+            pager: None,
             size: 0,
             mtime: None,
             blocks: RefCell::default(),
@@ -69,37 +76,66 @@ impl HexView {
             head: 0,
             error: None,
         };
-        match winc_backend::fs::open(path, 0) {
+        // 在读取文件信息前记下连接，重连后必须从新会话重新打开。
+        let remote = winc_backend::locate(path).map(|at| Session::capture(&at.target));
+        match winc_backend::fs::open_for_ranges(path) {
             Ok(opened) => {
-                (view.size, view.mtime) = (opened.metadata.len, opened.metadata.modified);
-                let handle = opened.into_handle();
-                match winc_backend::is_remote(path) {
-                    true => view.remote = Some(fetch::Fetcher::new(handle, view.size)),
-                    false => *view.file.get_mut() = Some(handle),
+                let metadata = opened.metadata;
+                match remote {
+                    Some(Some(session)) if session.current() => {
+                        view.remote = Some(fetch::Fetcher::new(session, path.to_owned(), metadata));
+                    }
+                    Some(_) => {
+                        view.error = Some(t!("hex-session-changed").to_owned());
+                        return view;
+                    }
+                    None => *view.file.get_mut() = Some(opened.into_handle()),
                 }
+                (view.size, view.mtime) = (metadata.len, metadata.modified);
             }
             Err(e) => view.error = Some(e.to_string()),
         }
         view
     }
 
+    /// 打开失败或后台读取停下时给出原因。
+    pub fn failure(&self) -> Option<String> {
+        self.error
+            .clone()
+            .or_else(|| self.remote.as_ref()?.error())
+            .or_else(|| self.page_error())
+    }
+
     /// 文件变成了 `metadata` 所示的样子：清空读过的块，下次读取时重新打开文件（远端的文件重新
     /// 在后台取回）；选区收到新的大小以内。不访问磁盘。
     pub fn refresh(&mut self, metadata: &Metadata) {
+        // 远端打开失败时没有后台读取器，只能重试打开，不能退到界面线程按本机文件读取。
+        if self.remote.is_none() && winc_backend::is_remote(&self.path) {
+            return;
+        }
         self.blocks.get_mut().clear();
         *self.file.get_mut() = None;
         if let Some(remote) = &self.remote {
-            remote.reset(metadata.len);
+            remote.reset(*metadata);
         }
         (self.size, self.mtime) = (metadata.len, metadata.modified);
         self.error = None;
         let last = self.size.saturating_sub(1);
         (self.anchor, self.head) = (self.anchor.min(last), self.head.min(last));
+        if self.paged() {
+            self.show_page(self.head);
+        }
     }
 
-    /// 文件信息 `metadata` 是否与打开时的不同：大小或修改时间变了。
+    /// 文件信息是否变化。远端还要识别长度和修改时间都没变的文件替换。
     pub fn outdated(&self, metadata: &Metadata) -> bool {
-        metadata.len != self.size || metadata.modified != self.mtime
+        match &self.remote {
+            Some(remote) => remote.outdated(metadata),
+            None => {
+                (self.error.is_none() || !winc_backend::is_remote(&self.path))
+                    && (metadata.len != self.size || metadata.modified != self.mtime)
+            }
+        }
     }
 
     /// 文件的大小（字节）。
@@ -109,15 +145,25 @@ impl HexView {
 
     /// 行数：每行 [`ROW`] 个字节，空文件也有一行。
     pub fn rows(&self) -> usize {
+        if self.paged() {
+            return self.page().map_or(1, TextPage::rows);
+        }
         usize::try_from(self.size.div_ceil(ROW))
             .unwrap_or(usize::MAX)
             .max(1)
     }
 
     /// 块取回后调用 `wake`（在后台线程上），界面线程据此重绘；只用于远端的文件。
-    pub fn set_wake(&self, wake: impl Fn() + Send + 'static) {
+    pub fn set_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
         if let Some(remote) = &self.remote {
-            remote.set_wake(Box::new(wake));
+            remote.set_wake(std::sync::Arc::new(wake));
+        }
+    }
+
+    /// 移入窗口时保留缓存，后续请求按新窗口排队。旧重绘回调失效，接收方重新调用 [`Self::set_wake`]。
+    pub fn move_to_window(&self, window: u32) {
+        if let Some(remote) = &self.remote {
+            remote.move_to_window(window);
         }
     }
 
@@ -127,12 +173,22 @@ impl HexView {
     /// 的回调。
     pub fn bytes(&self, start: u64, len: u64) -> Vec<u8> {
         if let Some(remote) = &self.remote {
-            for (index, data) in remote.take_arrived() {
+            let Some(arrived) = remote.take_arrived() else {
+                self.blocks.borrow_mut().clear();
+                return Vec::new();
+            };
+            for (index, data) in arrived {
                 self.keep(index, data);
             }
         }
         let end = start.saturating_add(len).min(self.size);
-        let mut out = Vec::with_capacity(end.saturating_sub(start) as usize);
+        let len = end.saturating_sub(start);
+        let capacity = if self.remote.is_some() {
+            len.min(BLOCK)
+        } else {
+            len
+        };
+        let mut out = Vec::with_capacity(capacity as usize);
         let mut at = start;
         while at < end {
             let index = at / BLOCK;
@@ -150,20 +206,18 @@ impl HexView {
         out
     }
 
+    /// 记住远端视图的版本，在界面线程写入剪贴板前再次检查。
+    pub fn copy_version(&self) -> Option<CopyVersion> {
+        self.remote.as_ref().map(fetch::Fetcher::copy_version)
+    }
+
     /// 远端文件中 `range` 的字节，在后台线程上读取：返回读取的任务。本机的文件为 `None`，直接
     /// 用 [`HexView::bytes`]。
     pub fn fetch_bytes(
         &self,
         range: Range<u64>,
-    ) -> Option<impl FnOnce() -> io::Result<Vec<u8>> + Send + 'static> {
-        let handle = self.remote.as_ref()?.handle();
-        Some(move || {
-            let handle = handle?;
-            let mut data = vec![0; range.end.saturating_sub(range.start) as usize];
-            let n = handle.read_full(range.start, &mut data)?;
-            data.truncate(n);
-            Ok(data)
-        })
+    ) -> Option<impl FnOnce() -> io::Result<Vec<u8>> + Send + 'static + use<>> {
+        Some(self.remote.as_ref()?.copy(range))
     }
 
     /// 用第 `index` 块的内容运行 `f`：缓存里没有时从磁盘读入；读不到时返回 `None`。
@@ -220,6 +274,11 @@ impl HexView {
 
     /// 选中的字节：从选区较小的一端到较大的一端（含）；空文件为空。
     pub fn selection(&self) -> Range<u64> {
+        if self.paged() {
+            return self
+                .page()
+                .map_or(0..0, |page| page.selection(self.anchor, self.head));
+        }
         if self.size == 0 {
             return 0..0;
         }
@@ -237,6 +296,12 @@ impl HexView {
 
     /// 选中整个文件。
     pub fn select_all(&mut self) {
+        if self.paged() {
+            if let Some(page) = self.page() {
+                (self.anchor, self.head) = (page.start(), page.end().saturating_sub(1));
+            }
+            return;
+        }
         self.anchor = 0;
         self.head = self.size.saturating_sub(1);
     }

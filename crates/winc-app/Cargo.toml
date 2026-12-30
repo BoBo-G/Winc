@@ -14,6 +14,7 @@ winc-backend.workspace = true
 winc-config.workspace = true
 winc-core.workspace = true
 winc-syntax.workspace = true
+winc-search.workspace = true
 cpui-render.workspace = true
 cpui-icons.workspace = true
 winc-editor.workspace = true
@@ -140,7 +141,6 @@ arboard = { workspace = true, features = ["image-data"] }
 [dev-dependencies]
 winc-backend = { workspace = true, features = ["test-support"] }
 winc-editor = { workspace = true, features = ["test-support"] }
-winc-search.workspace = true
 
 [lints]
 workspace = true

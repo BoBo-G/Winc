@@ -366,7 +366,13 @@ fn draw_tree_tools(app: &App, frame: &mut Frame<'_>) {
         // 透明度比位置变化得快：滑到「⋯」上时已经接近透明，几个图标叠在一起也不会混成一片。
         frame.with_opacity(shown * shown, |frame| {
             draw_button(frame, p, button, clip, hovered, false);
-            draw_tree_tool_icon(frame, tool, center(button), color, button.intersect(clip));
+            draw_tree_tool_icon(
+                frame,
+                app.tree_tool(tool),
+                center(button),
+                color,
+                button.intersect(clip),
+            );
         });
     }
 
@@ -398,7 +404,9 @@ fn draw_tree_tool_icon(
         TreeTool::NewFile => icons::add_file(frame, center, color, clip),
         TreeTool::NewFolder => icons::add_folder(frame, center, color, clip),
         TreeTool::Refresh => icons::refresh(frame, center, color, clip),
-        TreeTool::CollapseAll => icons::collapse_all(frame, center, color, clip),
+        TreeTool::CollapseAll | TreeTool::ExpandAll => {
+            icons::fold_all(frame, center, tool == TreeTool::ExpandAll, color, clip);
+        }
         TreeTool::Locate => icons::locate(frame, center, color, clip),
     }
 }

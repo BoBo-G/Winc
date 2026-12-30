@@ -3,6 +3,7 @@
 //! 快捷键与命令面板的内容都来自键位表；鼠标事件按绘制时记下的可点击区域找到目标。
 
 use super::*;
+use winit::keyboard::PhysicalKey;
 
 pub(super) mod actions;
 pub(super) mod context_menu;
@@ -17,12 +18,27 @@ pub(super) mod touch;
 pub(crate) struct InputState {
     /// 正在分派长按产生的重复按键。文件删除和提示框按钮不能因长按而连续触发。
     pub(super) repeating_key: bool,
+    /// 触发菜单命令的物理键。菜单关闭后，长按不能在活动标签上再次执行命令。
+    menu_key: Option<PhysicalKey>,
     /// 当前的触摸接触点与正在识别的触摸手势。
     pub(in crate::app) touch: touch::TouchState,
     /// 两段组合键（如 `⌘K ⌘S`）的第一段，正在等待第二段。
     pub(crate) pending_chord: Option<keyboard::PendingChord>,
     /// 单按修饰键的状态，用于连按两下修饰键的快捷键。
     pub(crate) taps: tap::Taps,
+}
+
+impl InputState {
+    /// 物理键 `key` 是否仍在重复触发菜单命令。松开或重新按下时结束这次长按。
+    pub(super) fn menu_repeat(&mut self, key: PhysicalKey, repeat: bool) -> bool {
+        if self.menu_key != Some(key) {
+            return false;
+        }
+        if !repeat {
+            self.menu_key = None;
+        }
+        repeat
+    }
 }
 
 /// 鼠标与修饰键的状态：位置、悬停与拖动的目标、按下时所在的控件。

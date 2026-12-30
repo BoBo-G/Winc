@@ -75,10 +75,8 @@ impl Vim {
             Operator::Delete => self.delete(shared, host, command, range),
             Operator::Change => self.change(shared, host, command, range),
             Operator::Indent | Operator::Outdent => {
-                // 增加的缩进按每行、每级一个字节估算，超过上限时不执行。
                 let lines = range.last - range.first + 1;
-                let by = host.indentation().width.max(1).saturating_mul(amount);
-                if operator == Operator::Indent && lines.saturating_mul(by) > super::MAX_OUTPUT {
+                if operator == Operator::Indent && !operator::indent_fits(host, lines, amount) {
                     self.error(host, Message::TooLarge);
                     false
                 } else {
@@ -113,7 +111,7 @@ impl Vim {
                 done
             }
             Operator::Reindent => {
-                let done = host.format_lines(range.first, range.last);
+                let done = host.format_lines(vec![(range.first, range.last)]);
                 if !done {
                     self.error(host, Message::Unsupported);
                 }
@@ -398,14 +396,7 @@ impl Vim {
         let text = host.text();
         let (from, to) = match range.region {
             Region::Chars { from, to } => (from, to),
-            Region::Lines { first, last } => {
-                let keep = if host.keeps_indent() {
-                    text::indent_chars(text, first)
-                } else {
-                    0
-                };
-                (text.line_start(first) + keep, text.line_end(last))
-            }
+            Region::Lines { first, last } => (kept_indent(host, first), text.line_end(last)),
         };
         let linewise = matches!(range.region, Region::Lines { .. });
         // 含终点的动作在空行上范围不为空，寄存器写入空的内容。
@@ -448,6 +439,17 @@ impl Vim {
     }
 }
 
+/// 返回重写第 `line` 行时保留的缩进之后的位置，不保留缩进时为行首。
+pub(super) fn kept_indent(host: &impl Host, line: usize) -> usize {
+    let text = host.text();
+    let start = text.line_start(line);
+    if host.keeps_indent() {
+        start + text::indent_chars(text, line)
+    } else {
+        start
+    }
+}
+
 /// 返回区域覆盖的位置区间：按行的区域从首行行首到末行行尾。
 fn bounds<H: Host>(host: &H, region: Region) -> (usize, usize) {
     let text = host.text();
@@ -461,14 +463,13 @@ fn bounds<H: Host>(host: &H, region: Region) -> (usize, usize) {
 pub(super) fn content_of<H: Host>(host: &H, region: Region) -> Content {
     let text = host.text();
     match region {
-        Region::Chars { from, to } => Content {
-            kind: Kind::Charwise,
-            text: operator::normalized(text.substring(from, to)),
-        },
-        Region::Lines { first, last } => Content {
-            kind: Kind::Linewise,
-            text: operator::lines_text(text, first, last),
-        },
+        Region::Chars { from, to } => Content::new(
+            Kind::Charwise,
+            operator::normalized(text.substring(from, to)),
+        ),
+        Region::Lines { first, last } => {
+            Content::new(Kind::Linewise, operator::lines_text(text, first, last))
+        }
     }
 }
 

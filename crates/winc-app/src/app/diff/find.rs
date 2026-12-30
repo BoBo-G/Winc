@@ -9,7 +9,10 @@ impl App {
     /// 是否可以在当前标签中替换：右侧没有对应工作区文件的差异（例如从 Git 日志打开的提交）、
     /// 「未提交的更改」、只读的表格预览和插件页面不能替换。
     pub(crate) fn can_replace(&self) -> bool {
-        if self.table_find_subject() || self.searches_page() {
+        if self.editor.active().is_some_and(|d| d.is_pending())
+            || self.table_find_subject()
+            || self.searches_page()
+        {
             return false;
         }
         let snapshot = (self.editor.active())

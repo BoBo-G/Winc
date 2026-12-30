@@ -24,7 +24,7 @@ impl App {
     pub(in crate::app) fn git_folder_changed(&mut self) {
         self.git.scan_again = None;
         self.git.summaries_due = None;
-        self.git.repositories.clear();
+        self.retain_git_repositories(|_| false);
         self.load_repository_edits();
         self.git.followed = None;
         // 切换到同一仓库的另一个工作树时，已读取的状态仍然有效，切换后可立即显示。
@@ -177,7 +177,7 @@ impl App {
         });
         let stale = self.git.root.as_ref().is_some_and(|r| missing.contains(r));
         if !missing.is_empty() {
-            self.git.repositories.retain(|repo| !missing.contains(repo));
+            self.retain_git_repositories(|repo| !missing.contains(repo));
         }
         if self.git_adopt_repositories(found) || !missing.is_empty() {
             if self.git.root.is_none() || stale {
@@ -288,6 +288,7 @@ impl App {
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|path, _| !evicted.contains(path));
         self.git.summaries_changed();
+        self.forget_log_repositories(&evicted);
     }
 
     /// 重新查找打开的目录中的仓库，并读取各仓库的状态。
@@ -302,7 +303,7 @@ impl App {
     /// Git 未启用或目录在远端时不查找，返回 `None`。
     fn git_update_repositories(&mut self) -> Option<(Vec<PathBuf>, bool)> {
         let Some(dir) = self.editor.root().filter(|_| self.git_enabled()) else {
-            self.git.repositories.clear();
+            self.retain_git_repositories(|_| false);
             return None;
         };
         // 远端的目录不在界面线程上查找：仓库由后台的查找加入（`git_scan_repositories`），
@@ -347,7 +348,9 @@ impl App {
             }
         }
         found.retain(|repo| !self.git_repository_removed(repo));
+        let shared = self.commit_shares_draft();
         let mut removed = std::mem::replace(&mut self.git.repositories, found);
+        self.switch_commit_draft(shared);
         let added = self.git.repositories.iter().any(|r| !removed.contains(r));
         removed.retain(|r| !self.git.repositories.contains(r));
         if !removed.is_empty() {
@@ -637,15 +640,14 @@ impl App {
             return;
         }
         self.close_git_repository_overlays();
-        // 未完成的提交信息按位置保存，切换回来时恢复。多仓库时列表里的各个仓库共用一条提交信息、
-        // 各文件的勾选也仍然留着：在列表里点另一个仓库只换当前仓库，不换要提交的内容。
+        // 仅在一并提交时共用草稿。暂存区只提交当前仓库时，即使列出其他仓库，仍按位置保存草稿。
         let carried = self
-            .commit_shows_others()
+            .commit_shares_draft()
             .then(|| self.git.commit.draft_text());
         let carrying = carried.is_some() && self.git.root.is_some();
         self.carry_checks_out();
         if let Some(old) = self.git.root.clone().filter(|_| carried.is_none()) {
-            self.git.commit.keep_draft(old);
+            self.git.commit.keep_draft(Some(old));
         }
         // 保存即将离开的仓库的状态，切换回来时可立即显示。
         if let Some(old) = self.git.root.clone() {
@@ -688,7 +690,7 @@ impl App {
             Some(text) => self.git.commit.message.set_text(&text),
             None => {
                 if let Some(root) = self.git.root.clone() {
-                    self.git.commit.restore_draft(&root);
+                    self.git.commit.restore_draft(Some(root));
                 }
             }
         }

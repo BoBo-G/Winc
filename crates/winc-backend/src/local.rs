@@ -16,6 +16,8 @@ mod pipe;
 #[cfg(windows)]
 pub use pipe::PipeStop;
 
+mod space;
+pub use space::volume_space;
 mod desktop;
 pub(crate) use desktop::is_desktop;
 mod environment;
@@ -66,11 +68,18 @@ pub fn truncate_for_overwrite(file: &std::fs::File) -> std::io::Result<()> {
 ///
 /// 改名失败（Windows 上重试和移开都不行）时返回对应的 `std::io::Error`。
 pub fn replace_file(temp: &Path, path: &Path) -> std::io::Result<()> {
-    replace_file_within(temp, path, 20)
+    replace_file_within(temp, path, 20, true, || Ok(()))
 }
 
 /// 同 [`replace_file`]，最多重试 `limit` 次，第 n 次之前等待 5n 毫秒。
-pub(crate) fn replace_file_within(temp: &Path, path: &Path, limit: u64) -> std::io::Result<()> {
+/// 等待期间其他程序可能写入文件。每次重试和移开原件前都要复核目标，受限写入禁止移开原件。
+pub(crate) fn replace_file_within(
+    temp: &Path,
+    path: &Path,
+    limit: u64,
+    allow_aside: bool,
+    mut recheck: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let mut tries = 0;
     loop {
         match std::fs::rename(temp, path) {
@@ -80,13 +89,15 @@ pub(crate) fn replace_file_within(temp: &Path, path: &Path, limit: u64) -> std::
                 }
                 if tries >= limit {
                     // 被打开的是 `temp`，移开目标不能解决。
-                    if is_sharing_violation(&e) {
+                    if !allow_aside || is_sharing_violation(&e) {
                         return Err(e);
                     }
-                    return replace_aside(temp, path).map_err(|_| e);
+                    recheck()?;
+                    return replace_aside(temp, path);
                 }
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(5 * tries));
+                recheck()?;
             }
             result => return result,
         }
@@ -108,8 +119,9 @@ fn replace_aside(temp: &Path, path: &Path) -> std::io::Result<()> {
         .map_or(0, |d| d.as_nanos());
     let aside = dir.join(format!(".{name}.{}-{stamp}.old", std::process::id()));
     std::fs::rename(path, &aside)?;
-    if let Err(e) = std::fs::rename(temp, path) {
-        let _ = std::fs::rename(&aside, path);
+    if let Err(e) = publish_new_file(temp, path) {
+        // 移开后出现的新文件不能被新内容或回滚覆盖。
+        let _ = publish_new_file(&aside, path);
         return Err(e);
     }
     remove_held(&aside);

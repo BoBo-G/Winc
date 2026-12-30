@@ -1,6 +1,6 @@
 //! 只把所选内容交给命令：截出所选的文本并去掉公共的缩进，命令的输出补回缩进后放回原处。
 
-use super::FormatRange;
+use super::{FormatRange, LineEnding, MAX_OUTPUT};
 
 /// 从文本里截出来、交给命令的所选内容。
 pub(super) struct Fragment {
@@ -47,22 +47,43 @@ impl Fragment {
     }
 
     /// 返回把命令的输出 `output` 放回所选内容的位置之后的全文；`text` 同 [`Fragment::cut`]。
-    pub fn join(&self, text: &str, output: &str) -> String {
+    /// 先核算恢复公共缩进后的片段，未改动的前后文不占工具输出额度。
+    pub fn join(&self, text: &str, output: &str, ending: LineEnding) -> Option<String> {
         let (start, end) = self.span;
         let output = output.trim_end_matches(['\n', '\r']);
-        let mut joined = String::with_capacity(text.len() + output.len());
+        let indented = |at, line: &str| {
+            (at > 0 || self.whole_first) && !line.trim_end_matches('\r').is_empty()
+        };
+        let mut size = output.len();
+        if !self.indent.is_empty() {
+            for (at, line) in output.split('\n').enumerate() {
+                if indented(at, line) {
+                    size = size.checked_add(self.indent.len())?;
+                    if size > MAX_OUTPUT {
+                        return None;
+                    }
+                }
+            }
+        }
+        if !fits_output(output, size - output.len(), ending, MAX_OUTPUT) {
+            return None;
+        }
+        let tail = &text[end - self.tail..];
+        let capacity = start.checked_add(size)?.checked_add(tail.len())?;
+        let mut joined = String::new();
+        joined.try_reserve_exact(capacity).ok()?;
         joined.push_str(&text[..start]);
         for (at, line) in output.split('\n').enumerate() {
             if at > 0 {
                 joined.push('\n');
             }
-            if (at > 0 || self.whole_first) && !line.trim_end_matches('\r').is_empty() {
+            if indented(at, line) {
                 joined.push_str(&self.indent);
             }
             joined.push_str(line);
         }
-        joined.push_str(&text[end - self.tail..]);
-        joined
+        joined.push_str(tail);
+        Some(joined)
     }
 }
 
@@ -87,4 +108,44 @@ fn byte_at(text: &str, units: usize) -> usize {
         seen += c.len_utf16();
     }
     text.len()
+}
+
+/// 原始输出和补回缩进后的输出都受限。只有转换为 CRLF 可能进一步放大结果，
+/// 即使所有字节都是换行也不会超额时，跳过计数。
+pub(super) fn fits_output(text: &str, indent: usize, ending: LineEnding, limit: usize) -> bool {
+    let Some(remaining) = limit
+        .checked_sub(indent)
+        .and_then(|n| n.checked_sub(text.len()))
+    else {
+        return false;
+    };
+    if ending != LineEnding::CrLf || remaining >= text.len() {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    let mut extra = 0;
+    for at in memchr::memchr2_iter(b'\r', b'\n', bytes) {
+        let paired = if bytes[at] == b'\r' {
+            bytes.get(at + 1) == Some(&b'\n')
+        } else {
+            at > 0 && bytes[at - 1] == b'\r'
+        };
+        if !paired {
+            extra += 1;
+            if extra > remaining {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[test]
+fn output_limit_includes_restored_indent_and_newline_expansion() {
+    let output = "a\r\nb\nc\rd";
+    let exact = crate::normalize_newlines(output, "\r\n").len() + 3;
+    assert!(fits_output(output, 3, LineEnding::CrLf, exact));
+    assert!(!fits_output(output, 3, LineEnding::CrLf, exact - 1));
+    assert!(fits_output(output, 3, LineEnding::Lf, output.len() + 3));
+    assert!(!fits_output(output, 3, LineEnding::Lf, output.len() + 2));
 }

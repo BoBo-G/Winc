@@ -15,15 +15,15 @@ mod save;
 mod tests;
 
 pub use bounded::{
-    FileAccess, lexical_normalize, path_inside, relative_touches_git, resolve_nested, same_path,
-    save_bounded, strip_root_relative, touches_git,
+    FileAccess, Patch, lexical_normalize, path_inside, relative_touches_git, resolve_nested,
+    same_path, save_bounded, strip_root_relative, touches_git,
 };
 pub use change::{
     Destination, copy, copy_symlink, copy_watched, create_dir, create_dir_all, create_new,
     remove_all, remove_file, rename, set_mode, write,
 };
 pub use dir::{Entry, ReadDir, read_dir};
-pub use open::{Handle, Opened, open};
+pub use open::{Handle, Opened, open, open_for_ranges};
 pub(crate) use save::save_local;
 pub use save::{
     BeforeReplace, SaveError, SaveOptions, StagedSave, link_target, save, save_resolved,
@@ -135,10 +135,6 @@ pub struct Unix {
     pub uid: u32,
     /// 硬链接数。
     pub nlink: u64,
-    /// 所在设备的编号；与 `ino` 一起标识同一个文件。
-    pub dev: u64,
-    /// inode 编号。
-    pub ino: u64,
 }
 
 /// 文件信息。
@@ -152,6 +148,10 @@ pub struct Metadata {
     pub modified: Option<Stamp>,
     /// 是否只读：Unix 上所有写权限位均未设置，Windows 上设置了只读属性。
     pub readonly: bool,
+    /// 卷或设备编号与文件编号。文件改名后保留，不能仅用大小和修改时间区分同名替换。
+    pub identity: Option<(u64, u64)>,
+    /// 文件状态变更时间，文件系统不提供时为 `None`。
+    pub changed: Option<Stamp>,
     /// Unix 系统上的属性；文件位于 Windows 时为 `None`。
     pub unix: Option<Unix>,
 }
@@ -176,32 +176,120 @@ impl Metadata {
     pub fn is_symlink(&self) -> bool {
         self.kind.is_symlink()
     }
+
+    /// 同一文件句柄上的属性与文件编号，不把一次打开与后来按路径查询的结果拼接。
+    ///
+    /// # Errors
+    ///
+    /// 无法读取句柄的文件信息时返回系统错误。
+    pub fn from_file(file: &std::fs::File) -> io::Result<Self> {
+        inspect_file(file).map(|(_, info)| info)
+    }
+
+    fn attributes(raw: &std::fs::Metadata) -> Self {
+        let info = Self {
+            kind: raw.file_type().into(),
+            len: raw.len(),
+            modified: raw.modified().ok().map(Stamp::from),
+            readonly: raw.permissions().readonly(),
+            identity: None,
+            changed: None,
+            unix: None,
+        };
+        #[cfg(unix)]
+        let info = {
+            use std::os::unix::fs::MetadataExt;
+            let mut info = info;
+            info.unix = Some(Unix {
+                mode: raw.mode(),
+                uid: raw.uid(),
+                nlink: raw.nlink(),
+            });
+            info.identity = Some((raw.dev(), raw.ino()));
+            info.changed = Some(Stamp {
+                secs: raw.ctime(),
+                nanos: raw.ctime_nsec() as u32,
+            });
+            info
+        };
+        info
+    }
 }
 
-impl From<&std::fs::Metadata> for Metadata {
-    fn from(metadata: &std::fs::Metadata) -> Self {
-        let kind = Kind::from(metadata.file_type());
-        #[cfg(unix)]
-        let unix = {
-            use std::os::unix::fs::MetadataExt;
-            Some(Unix {
-                mode: metadata.mode(),
-                uid: metadata.uid(),
-                nlink: metadata.nlink(),
-                dev: metadata.dev(),
-                ino: metadata.ino(),
-            })
+/// 只用于本机路径。保存还需要原生权限，和用于版本核对的数据一并取得。
+pub(crate) fn inspect(path: &Path, follow: bool) -> io::Result<(std::fs::Metadata, Metadata)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
         };
-        #[cfg(not(unix))]
-        let unix = None;
-        Self {
-            kind,
-            len: metadata.len(),
-            modified: metadata.modified().ok().map(Stamp::from),
-            readonly: metadata.permissions().readonly(),
-            unix,
+        let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+        if !follow {
+            flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+        }
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(flags)
+            .open(path)?;
+        inspect_file(&file)
+    }
+    #[cfg(not(windows))]
+    {
+        let raw = if follow {
+            std::fs::metadata(path)?
+        } else {
+            std::fs::symlink_metadata(path)?
+        };
+        let info = Metadata::attributes(&raw);
+        Ok((raw, info))
+    }
+}
+
+fn inspect_file(file: &std::fs::File) -> io::Result<(std::fs::Metadata, Metadata)> {
+    let raw = file.metadata()?;
+    let info = Metadata::attributes(&raw);
+    #[cfg(windows)]
+    let info = windows_version(file, info);
+    Ok((raw, info))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn windows_version(file: &std::fs::File, mut info: Metadata) -> Metadata {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+    let handle = file.as_raw_handle();
+    let mut id = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: file 在两次调用期间保持打开，缓冲区仅在对应的系统调用成功后读取。
+    unsafe {
+        if GetFileInformationByHandle(handle, id.as_mut_ptr()) != 0 {
+            let id = id.assume_init();
+            let index = u64::from(id.nFileIndexHigh) << 32 | u64::from(id.nFileIndexLow);
+            if index != 0 {
+                info.identity = Some((u64::from(id.dwVolumeSerialNumber), index));
+            }
+        }
+        let mut basic = std::mem::MaybeUninit::<FILE_BASIC_INFO>::uninit();
+        if GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            basic.as_mut_ptr().cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        ) != 0
+        {
+            // FILETIME 是从 1601 年起算的 100 纳秒数。
+            let ticks = basic.assume_init().ChangeTime;
+            info.changed = Some(Stamp {
+                secs: ticks.div_euclid(10_000_000) - 11_644_473_600,
+                nanos: ticks.rem_euclid(10_000_000) as u32 * 100,
+            });
         }
     }
+    info
 }
 
 /// 返回 `path` 的文件信息，跟随符号链接。
@@ -212,8 +300,25 @@ impl From<&std::fs::Metadata> for Metadata {
 pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
     let path = path.as_ref();
     match locate(path) {
-        None => std::fs::metadata(path).map(|m| Metadata::from(&m)),
+        None => inspect(path, true).map(|(_, m)| m),
         Some(at) => remote::connection(&at.target)?.metadata(&at.path, true),
+    }
+}
+
+/// 查询保存目标。只有路径确实不存在时返回 `None`。
+///
+/// # Errors
+///
+/// 权限不足、连接中断等错误原样返回，不能据此把已有目标当作新文件。
+pub fn metadata_if_exists(path: &Path) -> io::Result<Option<Metadata>> {
+    optional_metadata(metadata(path))
+}
+
+pub(crate) fn optional_metadata(result: io::Result<Metadata>) -> io::Result<Option<Metadata>> {
+    match result {
+        Ok(found) => Ok(Some(found)),
+        Err(error) if is_absent(&error) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -239,7 +344,7 @@ pub fn remote_directory(path: &Path) -> io::Result<PathBuf> {
 pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
     let path = path.as_ref();
     match locate(path) {
-        None => std::fs::symlink_metadata(path).map(|m| Metadata::from(&m)),
+        None => inspect(path, false).map(|(_, m)| m),
         Some(at) => remote::connection(&at.target)?.metadata(&at.path, false),
     }
 }
@@ -266,14 +371,7 @@ fn lookup_many<P: AsRef<Path>>(paths: &[P], follow: bool) -> Vec<io::Result<Meta
     for (index, path) in paths.iter().enumerate() {
         let path = path.as_ref();
         match locate(path) {
-            None => {
-                let found = if follow {
-                    std::fs::metadata(path)
-                } else {
-                    std::fs::symlink_metadata(path)
-                };
-                results.push(Some(found.map(|m| Metadata::from(&m))));
-            }
+            None => results.push(Some(inspect(path, follow).map(|(_, m)| m))),
             Some(at) => {
                 results.push(None);
                 match groups.iter_mut().find(|(target, _)| *target == at.target) {

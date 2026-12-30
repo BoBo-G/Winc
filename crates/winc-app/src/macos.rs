@@ -50,7 +50,7 @@ pub use accessibility::{SelectedText, expose_selection, publish_selection};
 pub use pasteboard::{
     pasteboard_has_image, pasteboard_png, pasteboard_vscode_files, set_pasteboard_png,
 };
-pub use recent_documents::sync_recent_documents;
+pub use recent_documents::{apply_recent_documents, sync_recent_documents};
 pub use text_input::{
     InputContext, hook_text_input, show_definition, system_word_at, with_inserted_text,
 };

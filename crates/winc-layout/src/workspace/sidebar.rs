@@ -14,12 +14,14 @@ pub enum TreeTool {
     Refresh,
     /// 折叠所有目录。
     CollapseAll,
+    /// 展开所有目录，与折叠共用一个按钮。
+    ExpandAll,
     /// 在文件树中定位当前文件。
     Locate,
 }
 
 impl TreeTool {
-    /// 全部工具，顺序与工具栏从左到右的顺序一致。
+    /// 工具栏从左到右的按钮，展开和折叠共用的位置以 `CollapseAll` 表示。
     pub const ALL: [TreeTool; 5] = [
         TreeTool::NewFile,
         TreeTool::NewFolder,
@@ -35,6 +37,7 @@ impl TreeTool {
             TreeTool::NewFolder => t!("workspace-tree-tool-new-folder"),
             TreeTool::Refresh => t!("workspace-tree-tool-refresh"),
             TreeTool::CollapseAll => t!("workspace-tree-tool-collapse-all"),
+            TreeTool::ExpandAll => t!("workspace-tree-tool-expand-all"),
             TreeTool::Locate => t!("workspace-tree-tool-locate"),
         }
     }

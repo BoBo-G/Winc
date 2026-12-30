@@ -165,6 +165,7 @@ impl App {
                     kind: kind @ (SelectKind::Dropdown | SelectKind::Menu),
                     options,
                     groups,
+                    notes,
                     selected,
                     up,
                     ..
@@ -182,6 +183,7 @@ impl App {
                     id.to_owned(),
                     options.clone(),
                     groups.clone(),
+                    notes.clone(),
                     picked,
                 );
                 return self.open_button_menu(MenuButton::PageSelect, target, menu_below(rect));

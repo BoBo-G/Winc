@@ -17,7 +17,8 @@ use super::keys::{COMPLETION_FIELDS, FORMATTING_FIELDS, MAIN_FIELDS, PAGE_FIELDS
 use super::scope::Scope;
 use super::snippets::split_owned;
 use super::{
-    ContextVariable, KeybindingTarget, Platform, Platforms, Plugin, Reference, references, written,
+    ContextVariable, KeybindingTarget, Platform, Platforms, Plugin, Reference, When, references,
+    written,
 };
 
 pub use binaries::{Arch, Binary, BinaryEntry};
@@ -99,10 +100,14 @@ pub struct Page {
     /// 由这个页面打开的文件的文件名模式，`*` 匹配任意多个字符，`?` 匹配一个字符。为空时页面
     /// 不打开文件。
     pub opens: Vec<String>,
+    /// 是否只在“打开方式”中列出，而不作为 `opens` 所匹配文件的默认打开方式。
+    pub open_with_only: bool,
     /// 作为源文档的预览时使用的条件。
     pub preview: Option<Preview>,
     /// 是否显示在侧栏。
     pub sidebar: bool,
+    /// 侧栏页面显示图标的条件：项目中存在其中之一的路径，`None` 时总是显示。
+    pub project_files: Option<Vec<String>>,
     /// 是否作为收缩栏显示在文件视图底部。
     pub section: bool,
     /// 是否显示在编辑区右边的面板。
@@ -162,6 +167,9 @@ impl MainProcess {
                 let mut rules = Vec::new();
                 if !page.opens.is_empty() {
                     rules.push(("opens", patterns(&page.opens)));
+                    if page.open_with_only {
+                        rules.push(("openWithOnly", Json::Bool(true)));
+                    }
                 }
                 if let Some(preview) = &page.preview {
                     rules.push((
@@ -666,13 +674,27 @@ impl Page {
         if (sidebar || section || panel || dock || preview.is_some()) && !opens.is_empty() {
             return Err(Issue::from(Reason::Exclusive("where")).at("opens"));
         }
+        let open_with_only = optional_bool(item, "openWithOnly")? == Some(true);
+        if open_with_only && opens.is_empty() {
+            return Err(Issue::from(Reason::Requires("opens")).at("openWithOnly"));
+        }
+        let project_files = When::parse_project_files(item, notes)?;
+        if project_files.is_some() && !sidebar {
+            let reason = match place {
+                Some(_) => Reason::Exclusive("where"),
+                None => Reason::Requires("where"),
+            };
+            return Err(Issue::from(reason).at("when"));
+        }
         let icon = (item.get("icon").map(button_icon).transpose()).map_err(|i| i.at("icon"))?;
         Ok(Self {
             id,
             title,
             opens,
+            open_with_only,
             preview,
             sidebar,
+            project_files,
             section,
             panel,
             dock,

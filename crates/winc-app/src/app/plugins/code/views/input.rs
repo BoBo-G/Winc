@@ -233,6 +233,14 @@ impl App {
             .map(|m| m.view)
     }
 
+    /// 坐标处是否为编辑区或分栏预览中页面的文档视图。
+    pub(in crate::app) fn on_document_view(&self, x: f32, y: f32) -> bool {
+        self.plugins.is_some()
+            && self
+                .page_at(x, y)
+                .is_some_and(|doc| self.under(doc, (x, y)).is_some())
+    }
+
     /// 指针所指的位置是链接或正文。
     pub(in crate::app) fn document_hover(&self) -> Option<bool> {
         let v = self.views()?;
@@ -381,7 +389,7 @@ impl App {
 
     /// 内部位置直接滚动，外部地址须从提示条确认。
     pub(in crate::app) fn release_document(&mut self, doc: DocumentId) {
-        if self.ink_move(doc, true) {
+        if self.ink_move(doc, true) || self.mark_selected_text(doc) {
             return;
         }
         let pos = self.pointer.mouse;
@@ -488,7 +496,7 @@ impl App {
             return true;
         }
         let ticket = if !all && self.document_selection(doc).is_some() {
-            self.clipboard.image_ticket().at()
+            self.clipboard.write_ticket().at()
         } else {
             0
         };

@@ -138,8 +138,7 @@ impl App {
         }
     }
 
-    /// 打开 `targets` 里的文件（目录跳过：已经是本窗口的目录），`文件:行:列` 跳到该位置，再把
-    /// 窗口切到前台。
+    /// 打开 `targets` 里的文件，`文件:行:列` 跳到该位置，再把窗口切到前台。
     pub(crate) fn open_files(&mut self, targets: &[crate::cli::Target]) {
         self.open_files_for_caller(targets, None);
     }
@@ -155,13 +154,15 @@ impl App {
             self.refresh_config_notice(true);
         }
         for target in targets {
-            if self.is_folder(&target.path) {
-                continue;
-            }
-            // 项目文件：窗口已按其第一个目录选定，此处载入项目。
-            if crate::app::workspace::project::is_project(&target.path) {
-                self.open_folder(&target.path);
-                continue;
+            // 本机目录和项目文件已在选窗时处理。远端路径要在连接后才能判断是否为目录。
+            if winc_backend::is_remote(&target.path) {
+                if self.is_folder(&target.path) {
+                    continue;
+                }
+                if winc_config::project_kind(&target.path).is_some() {
+                    self.open_folder(&target.path);
+                    continue;
+                }
             }
             self.open_path_or_new(&target.path, target.pos);
             if answer.is_some()
@@ -597,6 +598,7 @@ impl App {
         );
         self.frame.incremental.partial = self.begin_frame_damage(renderer, damage);
         self.prepare_background_hover();
+        (self.frame.page_moving, self.frame.page_spinning) = (false, false);
         let drawn = renderer.draw(|frame| view::draw(self, frame));
         self.end_frame_damage();
         self.end_scroll_frame(scrolled);
@@ -656,7 +658,7 @@ impl App {
         }
         // 切换标签的路径很多，个别没经过 `activate_tab` 的也在绘制之前开始读（见
         // `Document::pending`）。
-        self.load_active_in_background();
+        self.load_before_frame();
         // 当前标签在读：先不画，屏幕上留着上一帧，读好了或到时再画（见 `App::holding_frame`）。
         if self.holding_frame(Instant::now()).is_some() {
             self.disk.loads.held = true;
@@ -675,10 +677,13 @@ impl App {
         };
         let started = Instant::now();
         self.declare_base(&mut renderer);
+        self.disk.loads.drew_prefix = None;
         let drawn = self.draw_scrolled(&mut renderer);
+        let prefix = self.disk.loads.drew_prefix.is_some();
         let elapsed = started.elapsed();
         self.frame.renderer = Some(renderer);
         if !drawn {
+            self.disk.loads.drew_prefix = None;
             self.frame.frame_log.frame_skipped();
             self.retry_frame(started);
             return;
@@ -716,7 +721,10 @@ impl App {
         let table = self.table_find_subject()
             && (self.bars.find.open || self.preview.table_search.has_pending());
         self.frame.dirty |= self.caches.highlight_pending
-            || (searching && !table && !self.bars.search.is_complete())
+            || (searching
+                && !table
+                && !self.bars.search.is_complete()
+                && !self.editor.active().is_some_and(|doc| doc.is_pending()))
             || self.table_find_scanning();
         // 终端查找同样按时间片进行：这一帧之后再找一个时间片，没找完就马上绘制下一帧。
         self.frame.dirty |= self.terminal_find_tick();
@@ -731,14 +739,23 @@ impl App {
         self.after_terminal_frame();
         self.frame.presented += 1;
 
-        let loading = self.editor.active().is_some_and(|d| d.is_pending());
+        let document = self.editor.active();
+        let loading = document.is_some_and(|d| d.is_pending());
         if self.frame.presented >= 2 && !loading && !self.frame.bench.silent() {
             crate::telemetry::start(
                 self.config.telemetry_enabled,
                 self.store.state_path.as_deref(),
             );
         }
-        let next = (self.frame.bench).on_present(self.frame.presented, elapsed, loading);
+        let next = self
+            .frame
+            .bench
+            .on_present(self.frame.presented, elapsed, document, prefix);
+        // 初次绘制时窗口尚未显示。可见帧提交后再探测安装位置，避免磁盘映像拖慢首次呈现。
+        #[cfg(target_os = "macos")]
+        if self.frame.presented == 2 {
+            self.check_install_location();
+        }
         match next {
             Next::Continue => {}
             // 应用层看到以后结束事件循环（测量时只有一个窗口）。

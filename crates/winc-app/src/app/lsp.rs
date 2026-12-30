@@ -4,6 +4,8 @@
 
 pub(in crate::app) mod actions;
 mod association;
+mod boxes;
+mod calls;
 pub(crate) mod card;
 pub(crate) mod catalog;
 mod commands;
@@ -12,6 +14,7 @@ mod completion;
 mod config_fix;
 mod configured;
 pub(in crate::app) mod edits;
+mod expand;
 mod failure;
 pub(in crate::app) mod features;
 mod folding;
@@ -33,7 +36,7 @@ mod semantic;
 mod settings;
 mod show;
 mod signature;
-mod symbols;
+pub(in crate::app) mod symbols;
 pub(crate) mod tip;
 mod tree_marks;
 pub(crate) use tree_marks::DiagSummary;
@@ -103,6 +106,8 @@ pub struct ServerKey {
     pub(crate) overrides: Vec<(String, String)>,
     /// 插件提供的环境变量仅补充用户未设置的值。
     pub(crate) plugin_env: bool,
+    /// 代码框声明的 Python 解释器，使用项目的解释器时为 `None`。
+    pub(crate) python: Option<String>,
     /// 该服务器使用的项目选项。
     pub(crate) project: Option<std::sync::Arc<configured::ProjectOptions>>,
 }
@@ -133,6 +138,8 @@ pub struct Probe {
     configured: Option<Vec<winc_config::LspCommand>>,
     plugin: bool,
     platform: Option<winc_config::plugin::Platform>,
+    /// 查找时代码框声明的 Python 解释器。
+    python: Option<String>,
     /// 查找发出时的项目操作序号。晚到的结果不得覆盖其后作出的停用决定。
     epoch: u64,
     /// 是否为用户明确要求启动而查找。
@@ -301,6 +308,10 @@ pub(crate) struct Manager {
     card: card::CardState,
     /// 正在就地重命名的符号。
     rename: Option<rename::Renaming>,
+    /// 等待应答的扩大选区操作。
+    expanding: Option<expand::Expanding>,
+    /// 由插件页面中的代码框拼成的文档。
+    boxes: boxes::Boxes,
     /// 语义标记的查询和文档缓存。
     semantic: semantic::Semantic,
     /// 内联提示的请求状态。
@@ -308,15 +319,19 @@ pub(crate) struct Manager {
     /// 拉取诊断的请求状态和各文档的结果标识。
     pull: pull::PullState,
     /// 供符号列表、大纲与粘滞滚动共用的缓存。
-    symbols: symbols::Symbols,
+    pub(in crate::app) symbols: symbols::Symbols,
     /// 折叠范围的请求计时。
     folding: folding::Folding,
     /// 快速打开中 `#` 模式的工作区符号。
     workspace_symbols: workspace_symbols::WorkspaceSymbols,
     /// 引用查询在状态栏中的等待提示。
     references: navigation::ReferenceProgress,
+    /// 等待项目配置或语言服务器查找结果的导航。
+    navigation: Option<navigation::DeferredNavigation>,
     /// 正在后台读取预览行的定义或引用列表。
     previews: Option<navigation::PlacePreviews>,
+    /// 辅助栏中当前的调用层级。
+    calls: Option<calls::Tree>,
     /// 问题面板。
     pub(in crate::app) panel: problems::ProblemsPanel,
     /// 按插件清单检查的文档。
@@ -489,6 +504,9 @@ impl App {
     /// 优先使用用户在当前工作区选择的解释器（`chosen_python`），其次自动探测服务器根目录及
     /// 所属工作区根目录中的 `.venv` / `venv`。
     fn lsp_python_for(&self, key: &ServerKey) -> Option<String> {
+        if key.python.is_some() {
+            return key.python.clone();
+        }
         let folder = self.project_for_lsp(&key.root);
         if let Some(chosen) = self.chosen_python()
             && let Some(root) = self.editor.root()
@@ -567,7 +585,7 @@ impl App {
         });
         self.release_unused_lsp(unused);
         self.lsp.pending.clear();
-        let ids: Vec<_> = self.editor.documents.iter().map(|doc| doc.id).collect();
+        let ids: Vec<_> = self.editor.every().map(|doc| doc.id).collect();
         for id in ids {
             self.probe_lsp(id, false);
         }
@@ -683,7 +701,7 @@ impl App {
         });
         self.lsp
             .pending
-            .retain(|id, _| self.editor.index_of(*id).is_some());
+            .retain(|id, _| self.editor.document(*id).is_some());
         if !self.lsp.origins.is_empty() {
             self.lsp.origins.retain(|id, origin| {
                 self.editor
@@ -696,20 +714,29 @@ impl App {
             return;
         }
         self.sync_lsp_documents();
-        let ids: Vec<_> = self.editor.documents.iter().map(|doc| doc.id).collect();
+        let ids: Vec<_> = self.editor.every().map(|doc| doc.id).collect();
         for id in ids {
             self.probe_lsp(id, false);
         }
     }
 
-    /// 绘制前同步正在编辑的文档。其余文档在后台读取和批量修改完成时同步。
+    /// 绘制前同步正在编辑的文档和代码框拼成的文档。其余文档在后台读取和批量修改完成时同步。
     pub(in crate::app) fn track_lsp(&mut self) {
+        self.sync_code_boxes();
+        for id in self.lsp.boxes.documents() {
+            self.track_lsp_document(id, false);
+        }
         let active = self.editor.active().map(|doc| doc.id);
         let changed = std::mem::replace(&mut self.lsp.active, active) != active;
         let Some(id) = active else { return };
         if changed {
             self.install_used_plugins();
         }
+        self.track_lsp_document(id, changed);
+    }
+
+    /// 向各服务器发送文档 `id` 的修改，`changed` 表示刚切换到该文档，需要查找服务器。
+    fn track_lsp_document(&mut self, id: DocumentId, changed: bool) {
         let hub = self.lsp_hub();
         let running = hub.borrow().running();
         if changed || running {
@@ -721,7 +748,7 @@ impl App {
         let Some(probe) = self.lsp.probes.get(&id) else {
             return;
         };
-        let Some(doc) = self.editor.active_mut() else {
+        let Some(doc) = self.editor.document_mut(id) else {
             return;
         };
         // 文档已更名或换了语言：解除与各服务器的关联，之后按新的查找结果重新关联。
@@ -839,7 +866,7 @@ impl App {
                     && probe.folder == folder
                     && doc.supports_lsp()
             };
-            if self.editor.documents.iter().any(&belongs) {
+            if self.editor.every().any(&belongs) {
                 hub.join(&key, owner);
             }
             let session = self.lsp.sessions.entry(key.clone()).or_default();
@@ -860,7 +887,7 @@ impl App {
                     doc.detach_lsp(sent.server);
                 }
             }
-            for doc in self.editor.documents.iter_mut().filter(|doc| belongs(doc)) {
+            for doc in self.editor.every_mut().filter(|doc| belongs(doc)) {
                 if let Some(sent) = session.documents.get_mut(&doc.id)
                     && doc.lsp_attached_to(sent.server)
                 {

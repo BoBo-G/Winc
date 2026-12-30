@@ -14,6 +14,8 @@ pub(super) struct Page {
     pub width: f64,
     pub height: f64,
     before: f64,
+    /// 图块画好之前的底色，未提供时为白色。
+    pub background: Option<SpanColor>,
 }
 
 pub(super) struct Book {
@@ -77,6 +79,7 @@ impl Book {
                 width: dimension("width")?,
                 height: dimension("height")?,
                 before,
+                background: nodes::color(item.get("background")),
             };
             width = width.max(page.width);
             before += page.height;

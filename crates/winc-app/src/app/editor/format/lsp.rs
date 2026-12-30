@@ -7,7 +7,6 @@
 
 mod commands;
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use winc_config::plugin::Server;
@@ -87,7 +86,7 @@ impl App {
     }
 
     /// 由语言服务器处理文档 `id` 的格式化或代码操作，返回任务是否已接手。
-    /// `sent` 为发出请求时的快照，`selected` 为选区的字符偏移，`only` 限定服务器。
+    /// `sent` 为发出请求时的快照，`sections` 记录要格式化的区段，`only` 限定服务器。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn start_lsp_task(
         &mut self,
@@ -95,10 +94,11 @@ impl App {
         id: DocumentId,
         sent: Rope,
         save: bool,
-        selected: Option<Range<usize>>,
+        sections: &mut Option<Box<Sections>>,
         only: Option<ServerKey>,
         code_action: Option<String>,
     ) -> bool {
+        let selected = sections.as_ref().map(|s| s.current());
         let selection = selected.is_some();
         if save
             && code_action.is_none()
@@ -158,7 +158,7 @@ impl App {
             return false;
         }
 
-        let timeout = if save { SAVE_TIMEOUT } else { TIMEOUT };
+        let (started, timeout) = selection::timing(save, sections.as_deref());
         if save && let LspTaskStep::Source(kind, _) = step {
             let actions = self.format.code_actions.entry(id).or_default();
             actions.started.insert(kind);
@@ -169,8 +169,8 @@ impl App {
             code_action,
             source: RunningSource::Rope(sent),
             save,
-            partial: selection,
-            started: Instant::now(),
+            sections: sections.take(),
+            started,
             shown: false,
             cancel: Cancel::default(),
             call: None,
@@ -203,9 +203,9 @@ impl App {
     ///
     /// 项目中有使用预设工具的迹象（`launch.sign`，如 `.prettierrc`）时，只交给以它为自己工具的
     /// 服务器，没有这样的服务器时返回 `false`。
-    pub(super) fn launch_lsp(&mut self, launch: &Launch) -> bool {
+    pub(super) fn launch_lsp(&mut self, launch: &mut Launch) -> bool {
         let (id, step) = (launch.id, task_step(launch.task));
-        let selected = launch.range.as_ref().map(FormatRange::chars);
+        let selected = launch.range.is_some();
         // Windows 上程序的文件名带扩展名，如 `eslint.cmd`。
         let sign = launch
             .sign
@@ -213,7 +213,7 @@ impl App {
             .map(|tool| Path::new(tool).with_extension(""));
         let sign = sign.as_deref().and_then(Path::to_str);
         let known = self.lsp_choices();
-        let server = self.lsp_task_server(&step, id, selected.is_some(), |server| {
+        let server = self.lsp_task_server(&step, id, selected, |server| {
             sign.is_none_or(|tool| runs_tool(&known, server, tool))
         });
         let Some(server) = server else {
@@ -227,9 +227,7 @@ impl App {
             return false;
         };
         // 选中的部分按修改前的内容记录，修改后不再对应。
-        if selected.is_some()
-            && !matches!(&launch.source, LaunchSource::Rope(before) if *before == sent)
-        {
+        if selected && !matches!(&launch.source, LaunchSource::Rope(before) if *before == sent) {
             if launch.save {
                 self.save_step_done(launch.task, id, None);
             } else {
@@ -238,7 +236,7 @@ impl App {
             return true;
         }
         let only = sign.is_some().then_some(server);
-        self.start_lsp_task(step, id, sent, launch.save, selected, only, None)
+        self.start_lsp_task(step, id, sent, launch.save, &mut launch.range, only, None)
     }
 
     /// 处理语言服务器对格式化或全文修复任务 `token` 的应答。

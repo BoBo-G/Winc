@@ -14,11 +14,27 @@ pub(super) struct Loaded {
     pub(super) source: Option<Source>,
 }
 
+/// 文件号识别同名替换，状态变更时间识别恢复了修改时间的原地改写。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FileVersion {
+    pub(super) identity: Option<(u64, u64)>,
+    pub(super) changed: Option<Stamp>,
+}
+
+impl From<&winc_backend::fs::Metadata> for FileVersion {
+    fn from(metadata: &winc_backend::fs::Metadata) -> Self {
+        Self {
+            identity: metadata.identity,
+            changed: metadata.changed,
+        }
+    }
+}
+
 /// 本机沿用文档规范路径，远端另存打开时解析出的路径。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Source {
     remote: Option<Arc<Path>>,
-    inode: Option<(u64, u64)>,
+    pub(super) version: FileVersion,
 }
 
 impl Source {
@@ -40,7 +56,7 @@ impl Source {
     pub(super) fn new(remote: Option<Arc<Path>>, metadata: &winc_backend::fs::Metadata) -> Self {
         Self {
             remote,
-            inode: metadata.unix.map(|u| (u.dev, u.ino)),
+            version: metadata.into(),
         }
     }
 }
@@ -69,6 +85,7 @@ impl Document {
             doc.path = None;
             doc.opened_path = None;
             doc.source = None;
+            doc.observed_version = None;
             doc.disk_mtime = None;
             doc.disk_len = 0;
             doc.deleted_on_disk = false;
@@ -89,11 +106,11 @@ impl Document {
         &mut self,
         from: &Path,
         to: &Path,
-        resolved: Option<&(PathBuf, winc_backend::fs::Metadata)>,
+        destination: &winc_backend::fs::Destination,
         source_dir: Option<&Path>,
     ) {
         if let Some(source) = &mut self.source {
-            if let Some((real, metadata)) = resolved
+            if let Some((real, metadata)) = &destination.resolved
                 && let Some(old) = self.path.as_deref()
                 && let Ok(rest) = old.strip_prefix(from)
             {
@@ -103,9 +120,22 @@ impl Document {
                         source.moved(base, real);
                     }
                 } else if rest.as_os_str().is_empty()
-                    && source.inode == metadata.unix.map(|u| (u.dev, u.ino))
+                    && source.version.identity == metadata.identity
                 {
-                    source.remote = Some(Arc::from(real.as_path()));
+                    // 改名前已有就地改写时，不能把它误认成这次改名造成的时间变化。
+                    if let Some(previous) = destination.previous_change
+                        && source.version.changed == Some(previous)
+                        && (self.disk_mtime, self.disk_len) == (metadata.modified, metadata.len)
+                    {
+                        let current = FileVersion::from(metadata);
+                        if let Content::Large(large) = &mut self.text {
+                            large.moved(source.version, current);
+                        }
+                        source.version = current;
+                    }
+                    if source.remote.is_some() {
+                        source.remote = Some(Arc::from(real.as_path()));
+                    }
                 }
             } else {
                 source.moved(from, to);
@@ -120,12 +150,12 @@ impl Document {
         }
     }
 
-    /// 返回文本载入或成功写入时对应的路径及可用的设备号和文件号。
+    /// 返回文本载入或成功写入时对应的路径及可用的文件标识。
     pub fn file_source(&self) -> Option<(&Path, Option<(u64, u64)>)> {
         let source = self.source.as_ref()?;
         Some((
             source.remote.as_deref().or(self.path.as_deref())?,
-            source.inode,
+            source.version.identity,
         ))
     }
 }

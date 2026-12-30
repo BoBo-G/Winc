@@ -99,6 +99,23 @@ fn outside_changes_reach_the_tree_the_index_and_open_files() {
 }
 
 #[test]
+fn moving_a_parent_folder_marks_the_open_file_deleted_without_losing_edits() {
+    let dir = search_folder("watch-moved-folder");
+    let mut app = app_with(&dir, false);
+    app.open_path(&dir.join("src/main.rs"));
+    app.run(Command::Insert("// draft\n".into()));
+    let draft = app.editor.active().unwrap().text().rope().unwrap().clone();
+
+    std::fs::rename(dir.join("src"), dir.join("old-src")).unwrap();
+    app.apply_changes(changes(&dir, &["src", "old-src"]));
+
+    let doc = app.editor.active().unwrap();
+    assert!(doc.is_deleted_on_disk());
+    assert_eq!(doc.text().rope().unwrap(), &draft);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn no_save_path_overwrites_a_conflict() {
     let dir = sample_folder("watch-no-overwrite");
     let dir = winc_config::files::canonicalize(&dir).unwrap();

@@ -397,6 +397,8 @@ fn a_second_winc_on_the_same_folder_leaves_the_first_ones_backups_alone() {
     let mut second = App::for_test(editor, Config::default());
     second.backup.root = Some(root.clone());
     second.adopt_restored(restored);
+    second.load_at_launch(Vec::new(), None);
+    second.poll_loads();
     assert!(
         second
             .notices
@@ -721,4 +723,67 @@ fn keeping_untitled_documents_on_closing_a_folder_moves_their_backups_out_with_t
     drop(app);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn workspace_search_filters_persist_per_workspace_and_reset_on_close() {
+    let a = search_folder("search-filters-a");
+    let b = sample_folder("search-filters-b");
+    let c = sample_folder("search-filters-c");
+    let mut app = app_with(&a, false);
+    app.panels.global.include.set_text("*.c, *.h");
+    app.panels.global.exclude.set_text("build");
+    app.panels.global.include_ignored = true;
+    app.panels.global.details_open = true;
+    app.remember_session();
+
+    app.open_folder_now(&b);
+    assert_eq!(app.panels.global.include.text(), "");
+    assert_eq!(app.panels.global.exclude.text(), "");
+    assert!(!app.panels.global.include_ignored);
+    assert!(!app.panels.global.details_open);
+
+    app.panels.global.include.set_text("*.py");
+    app.panels.global.exclude.set_text(".venv");
+    app.panels.global.mask_off = true;
+    app.panels.global.details_open = false;
+    app.remember_session();
+
+    let state = app.state.clone();
+    let mut restarted = app_with(&a, false);
+    restarted.state = state;
+    restarted.restore_launch_group();
+    assert_eq!(restarted.panels.global.include.text(), "*.c, *.h");
+    assert_eq!(restarted.panels.global.exclude.text(), "build");
+    assert!(restarted.panels.global.include_ignored);
+    assert!(!restarted.panels.global.mask_off);
+    assert!(restarted.panels.global.details_open);
+
+    restarted.open_folder_now(&b);
+    assert_eq!(restarted.panels.global.include.text(), "*.py");
+    assert_eq!(restarted.panels.global.exclude.text(), ".venv");
+    assert!(!restarted.panels.global.include_ignored);
+    assert!(restarted.panels.global.mask_off);
+    assert!(!restarted.panels.global.details_open);
+
+    restarted.open_folder_now(&c);
+    assert_eq!(restarted.panels.global.include.text(), "");
+    assert_eq!(restarted.panels.global.exclude.text(), "");
+    assert!(!restarted.panels.global.mask_off);
+    assert!(!restarted.panels.global.include_ignored);
+    assert!(!restarted.panels.global.details_open);
+
+    restarted.open_folder_now(&a);
+    assert_eq!(restarted.panels.global.include.text(), "*.c, *.h");
+    restarted.close_folder_now();
+    assert_eq!(restarted.panels.global.include.text(), "");
+    assert_eq!(restarted.panels.global.exclude.text(), "");
+    assert!(!restarted.panels.global.include_ignored);
+    assert!(!restarted.panels.global.details_open);
+
+    drop(app);
+    drop(restarted);
+    for path in [a, b, c] {
+        let _ = std::fs::remove_dir_all(path);
+    }
 }

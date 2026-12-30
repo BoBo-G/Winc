@@ -33,6 +33,7 @@ pub(in crate::view) fn draw_combined(app: &mut App, frame: &mut Frame<'_>, index
     let mut hits: Vec<(Rect, CombinedHit)> = Vec::new();
     let mut section_hits = Vec::new();
     let mut caret = None;
+    let mut active = None;
     let mut animated = false;
     let count = app.combined_tab().map_or(0, |t| t.sections.len());
     let y_of = |row: f64| parts.body.y + ((row - scroll) * f64::from(lh)) as f32;
@@ -49,7 +50,7 @@ pub(in crate::view) fn draw_combined(app: &mut App, frame: &mut Frame<'_>, index
         if app.combined_section_area(i).is_some() {
             app.update_combined_blame(i);
             let sliding = app.draw_combined_section(i, |app| {
-                draw_section_body(app, frame, (index, i), &mut diff_hits)
+                draw_section_body(app, frame, (index, i), &mut diff_hits, &mut active)
             });
             if let Some((section_caret, section_animated)) = sliding {
                 caret = section_caret.or(caret);
@@ -105,7 +106,7 @@ pub(in crate::view) fn draw_combined(app: &mut App, frame: &mut Frame<'_>, index
     }
 
     draw_toolbar(app, frame, parts.toolbar, &mut hits);
-    draw_combined_scrollbar(app, frame, index, parts.body, &starts);
+    ruler::draw_combined(app, frame, index, parts.body, &starts, active);
     if let Some(bars) = app.combined_hscroll() {
         let doc = &app.editor.documents[index];
         let (owner, scroll_x) = (doc.id.0, doc.scroll_x);
@@ -129,6 +130,7 @@ fn draw_section_body(
     frame: &mut Frame<'_>,
     (index, section): (usize, usize),
     hits: &mut Vec<(Rect, DiffTarget)>,
+    active: &mut Option<EditState>,
 ) -> (Option<super::caret::Sliding>, bool) {
     let Some(mut view) = app.editor.documents[index].diff.take() else {
         return (None, false);
@@ -160,20 +162,7 @@ fn draw_section_body(
         ],
         x: doc.scroll_x,
     };
-    let mut edit = edit_state(app, &view, scroll, parts.body.h);
-    if app.layout.search.h > 0.0 {
-        edit.searched = app.combined_search_start(section);
-        if let Some((side, base)) = edit.searched
-            && let Some(selection) = view.read_selection
-            && selection.side == side
-            && app.bars.search.current_match()
-                == Some((base + selection.range.0, base + selection.range.1))
-        {
-            edit.read = None;
-        }
-    } else {
-        edit.searched = None;
-    }
+    let mut edit = edit_state(app, &view, Some((scroll, parts.body.h)));
     edit.slide = super::caret::slide_key(app, &view, &edit);
     let id = app.editor.documents[index].id;
     let key = app
@@ -200,6 +189,9 @@ fn draw_section_body(
     let group = key.unwrap_or_default() as usize;
     let animated = edit.slide.is_some();
     let caret = super::caret::Sliding::new(&view, &parts, group, edit.slide, caret);
+    if app.combined_tab().and_then(|tab| tab.current) == Some(section) {
+        *active = Some(edit);
+    }
     app.editor.documents[index].diff = Some(view);
     (caret, animated)
 }
@@ -406,10 +398,9 @@ fn draw_toolbar(app: &App, frame: &mut Frame<'_>, bar: Rect, hits: &mut Vec<(Rec
             CombinedHit::View => icons::files(frame, c, 1.0, p.text, rect),
             CombinedHit::Layout if app.editor.diff_unified => icons::split(frame, c, color, rect),
             CombinedHit::Layout => icons::single_column(frame, c, color, rect),
-            CombinedHit::Collapse if app.combined_collapses() => {
-                icons::expand_all(frame, c, color, rect);
+            CombinedHit::Collapse => {
+                icons::fold_all(frame, c, app.combined_collapses(), color, rect);
             }
-            CombinedHit::Collapse => icons::collapse_all(frame, c, color, rect),
             CombinedHit::Next => icons::chevron(frame, c, 8.0, Direction::Down, color, rect),
             // 图标表示点击后的动作，同「折叠未更改的行」。
             CombinedHit::FoldFiles => {
@@ -442,46 +433,6 @@ fn draw_toolbar(app: &App, frame: &mut Frame<'_>, bar: Rect, hits: &mut Vec<(Rec
     for (_, text, color) in counts.iter().filter(|(n, ..)| *n > 0) {
         x = ui_text_small(frame, app, x, bar, text, *color, text_clip) + STAT_GAP;
     }
-}
-
-/// 绘制滚动条和概览标尺：每处更改在标尺上标出位置，颜色同差异中这一处的底色。
-fn draw_combined_scrollbar(
-    app: &mut App,
-    frame: &mut Frame<'_>,
-    index: usize,
-    track: Rect,
-    starts: &[f64],
-) {
-    let doc = &app.editor.documents[index];
-    let scroll = (doc.scroll_line * f64::from(app.fonts.line_height)) as f32;
-    let owner = doc.id.0;
-    let total = app.combined_rows().max(1);
-    let content = editor_content_height(total, track.h, app.fonts.line_height);
-    let ruler = Ruler::new(track, total);
-    let p = &*app.palette;
-    for (i, section) in app
-        .combined_tab()
-        .map_or(&[][..], |t| &t.sections[..])
-        .iter()
-        .enumerate()
-    {
-        let (false, Body::Ready(view)) = (section.folded, &section.body) else {
-            continue;
-        };
-        let base = starts[i] + app.combined_header_rows(i);
-        for h in 0..view.hunks.len() {
-            mark_hunk(frame, &ruler, p, view, h, base);
-        }
-    }
-    draw_scrollbar(
-        app,
-        frame,
-        ScrollArea::Editor,
-        owner,
-        track,
-        scroll,
-        content,
-    );
 }
 
 /// 在 `gap` 画两个文件之间的间隔：上下各一条分隔线，中间是 45° 的细斜线纹。

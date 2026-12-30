@@ -880,6 +880,13 @@ impl Views {
                         }
                     }
                 }
+                (Answer::Error(..), Kind::Layout)
+                    if m.live.as_ref().is_some_and(|l| l.delivered != job.revision) =>
+                {
+                    if let Some(live) = &mut m.live {
+                        live.retry();
+                    }
+                }
                 (Answer::Error(error, code), Kind::Layout) => {
                     if code == Some(f64::from(host::TOO_LARGE)) {
                         if m.released > job.token {
@@ -1086,8 +1093,7 @@ impl Views {
                     .plugins
                     .as_ref()
                     .and_then(|p| p.code.running.get(&*j.plugin))
-                && let Some(peer) = &p.peer
-                && p.read < *j.expiry_read.get_or_insert_with(|| peer.received())
+                && p.waiting_for_messages(&mut j.expiry_read)
             {
                 due(now + documents::RETRY);
                 continue;

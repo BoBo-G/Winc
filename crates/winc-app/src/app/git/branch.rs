@@ -42,6 +42,8 @@ pub enum BranchOp {
     Rename,
     /// 收藏或取消收藏分支（按仓库持久化保存，并在分组内置顶）。
     ToggleFavorite,
+    /// 在 Git 提交图中将此分支固定到最左侧（或取消固定），按仓库持久化保存。
+    ToggleLogTrunk,
     /// 把分支名复制到剪贴板；当前分支和远程分支同样可用。
     CopyName,
     /// 删除本地或远程跟踪分支（先确认；本地未合并的再确认一次才强制删除）。
@@ -72,6 +74,7 @@ impl BranchOp {
         &[BranchOp::Merge, BranchOp::Rebase],
         &[
             BranchOp::ToggleFavorite,
+            BranchOp::ToggleLogTrunk,
             BranchOp::Rename,
             BranchOp::CopyName,
             BranchOp::Delete,
@@ -87,6 +90,7 @@ impl BranchOp {
             BranchOp::Merge => t!("git-branch-merge-into-current"),
             BranchOp::Rebase => t!("git-branch-rebase-current-onto"),
             BranchOp::ToggleFavorite => t!("git-branch-favorite"),
+            BranchOp::ToggleLogTrunk => t!("git-branch-pin-trunk"),
             BranchOp::Rename => t!("git-branch-rename"),
             BranchOp::CopyName => t!("git-branch-copy-name"),
             BranchOp::Delete => t!("git-branch-delete"),
@@ -212,6 +216,8 @@ pub(super) enum Then {
     /// 同步需要强制推送：确认以后推送（[`App::confirm_force_push`]），不说做完了；内容是上游将被
     /// 替换的提交数。随结果交回的说明不为空时是没有推送成功的其他仓库。
     ConfirmForcePush(usize),
+    /// 推送被拒绝，选择拉取的方式（[`App::choose_pull_mode`]）。随结果交回的是推送失败的原因。
+    ChoosePull(Arc<winc_editor::git::RejectedPush>),
     /// 操作已完成，但有需要用户处理的情况：显示这条提示，不说做完了。
     Warn(String),
     /// 要删除的分支未完全合并：确认以后强制删除（[`App::confirm_force_delete_branch`]），不说
@@ -401,6 +407,7 @@ pub(crate) fn branch_ops(
                         | BranchOp::Pull
                         | BranchOp::Push
                         | BranchOp::ToggleFavorite
+                        | BranchOp::ToggleLogTrunk
                         | BranchOp::Rename
                         | BranchOp::CopyName
                 ),
@@ -426,6 +433,7 @@ pub(crate) fn branch_ops(
                     BranchOp::Delete => !busy && !elsewhere && !gone,
                     // 复制名字与收藏不改仓库，忙的时候也能点。
                     BranchOp::ToggleFavorite
+                    | BranchOp::ToggleLogTrunk
                     | BranchOp::CopyName
                     | BranchOp::OpenInBrowser
                     | BranchOp::CopyWebLink => true,
@@ -715,6 +723,9 @@ impl App {
             }
             BranchOp::ToggleFavorite => {
                 self.toggle_favorite_branch_key(branch.remote, branch.name);
+            }
+            BranchOp::ToggleLogTrunk => {
+                self.toggle_log_trunk_key(branch.remote, branch.name);
             }
             BranchOp::Rename => self.open_rename_prompt(name),
             BranchOp::CopyName => {
@@ -1254,7 +1265,11 @@ impl App {
             if stale || self.git.root != done.root {
                 let root = done.root.unwrap_or_default();
                 let name = winc_editor::display_name(&root);
-                match done.result {
+                let result = match done.result {
+                    Ok((error, Then::ChoosePull(_))) => Err(error),
+                    result => result,
+                };
+                match result {
                     Ok((warning, Then::ConfirmForcePush(_))) => self.warn_unpushed(warning),
                     Ok((
                         _,
@@ -1297,6 +1312,7 @@ impl App {
             match done.result {
                 Ok((_, Then::ConfirmRemove(check))) => self.confirm_remove_worktree(check),
                 Ok((warning, Then::ConfirmForcePush(n))) => self.confirm_force_push(n, warning),
+                Ok((error, Then::ChoosePull(push))) => self.choose_pull_mode(push, error),
                 Ok((_, Then::Warn(warning))) => self.notify(NoticeKind::Warning, warning),
                 Ok((_, Then::RebasePlan(plan))) => self.open_rebase_dialog(*plan),
                 Ok((_, Then::History(loaded))) => self.history_loaded(*loaded),
@@ -1316,6 +1332,7 @@ impl App {
                     }
                     if let Then::RenamedBranch(old, new) = &then {
                         self.rename_favorite_branch(old, new);
+                        self.rename_log_trunk_branch(old, new);
                     }
                     self.worktree_done(then);
                     // 只更新帧间隔：对勾是操作结果，动态效果关闭时也要显示。

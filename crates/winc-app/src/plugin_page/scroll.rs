@@ -7,7 +7,13 @@ fn expose(scroll: f32, top: f32, h: f32, room: f32) -> f32 {
 }
 
 impl PageRow {
-    fn expose(&self, view: &mut PageView, (top, h): (f32, f32)) -> Option<(f32, f32)> {
+    /// `start` 为真时把目标滚到顶端，由第一个可以滚动的容器完成。
+    fn expose(
+        &self,
+        view: &mut PageView,
+        (top, h): (f32, f32),
+        start: &mut bool,
+    ) -> Option<(f32, f32)> {
         let RowKind::Container {
             key,
             content,
@@ -23,7 +29,13 @@ impl PageRow {
         let mut offset = 0.0;
         if let Some(id) = key {
             let old = view.offset(id, max, *end);
-            offset = expose(old, top, h, room).clamp(0.0, max);
+            let start = max > 0.0 && std::mem::take(start);
+            offset = if start {
+                top
+            } else {
+                expose(old, top, h, room)
+            }
+            .clamp(0.0, max);
             view.set_offset(id, offset, max, *end);
         }
         Some((self.y + pad + (top - offset).max(0.0), h.min(room)))
@@ -36,7 +48,7 @@ impl Laid {
         for row in &self.rows {
             if let RowKind::Container { content, .. } = &row.kind {
                 if let Some(span) = content.local_focus(key, view) {
-                    return row.expose(view, span);
+                    return row.expose(view, span, &mut false);
                 }
             } else if let Some(span) = row.focus_box(key, None) {
                 return Some(span);
@@ -72,6 +84,7 @@ impl PageLayout {
         key: &str,
         caret: Option<(f32, f32)>,
         (height, pad_top, pad_bottom): (f32, f32, f32),
+        mut start: bool,
     ) {
         let PageState::Ready(tree) = &page.state else {
             return;
@@ -107,7 +120,7 @@ impl PageLayout {
                 })
                 .unwrap_or((pos.y, pos.h));
             for row in parents.into_iter().rev().flatten() {
-                let Some(next) = row.expose(&mut page.view, span) else {
+                let Some(next) = row.expose(&mut page.view, span, &mut start) else {
                     return;
                 };
                 span = next;
@@ -125,18 +138,25 @@ impl PageLayout {
             let cap = ((height - h) * 0.5).max(0.0);
             let top_margin = caret.map_or(pad_top, |(_, line)| line).min(cap);
             let bottom_margin = caret.map_or(pad_bottom, |(_, line)| line).min(cap);
-            page.scroll = expose(
-                page.scroll,
-                top + pad_top - top_margin,
-                h,
-                height - top_margin - bottom_margin,
-            )
-            .clamp(0.0, self.max_scroll);
+            let top = top + pad_top - top_margin;
+            let room = height - top_margin - bottom_margin;
+            let scroll = if start {
+                top
+            } else {
+                expose(page.scroll, top, h, room)
+            };
+            page.scroll = scroll.clamp(0.0, self.max_scroll);
         }
     }
 
-    /// 记录已排好的可见范围，分帧排版时保留上一次完整布局的坐标。
-    pub(crate) fn remember(&self, view: &mut PageView, scroll: f32, focus: Option<&str>) {
+    /// 在旧布局中选取新树仍保留的可见节点，分帧排版时沿用上一次完整布局的坐标。
+    pub(crate) fn remember(
+        &self,
+        tree: &PageTree,
+        view: &mut PageView,
+        scroll: f32,
+        focus: Option<&str>,
+    ) {
         if self.pending || !view.anchors.is_empty() || (scroll == 0.0 && view.offsets.is_empty()) {
             return;
         }
@@ -151,6 +171,7 @@ impl PageLayout {
                 break;
             }
             let mut scan = Visible {
+                tree,
                 view,
                 focus,
                 nodes: &block.laid.anchors,
@@ -192,8 +213,8 @@ impl PageLayout {
                 y += row.y + pad;
                 if let Some(key) = key {
                     let max = (content.h - (row.h - 2.0 * pad)).max(0.0);
-                    if owner.as_ref() == Some(key) && !end {
-                        limit = Some(max);
+                    if owner.as_ref() == Some(key) {
+                        limit = Some((max, *end));
                         y = pos.y;
                     } else {
                         y -= page.view.offset(key, max, *end);
@@ -213,11 +234,15 @@ impl PageLayout {
                 y += top;
             }
             if let Some(key) = owner {
-                if let Some(max) = limit
-                    && page.view.offset(&key, max, false) > 0.0
+                if let Some((max, end)) = limit
+                    && page
+                        .view
+                        .offsets
+                        .get(&key)
+                        .is_some_and(|&offset| end || offset > 0.0)
                 {
                     page.view
-                        .set_offset(&key, (y - old).clamp(0.0, max), max, false);
+                        .set_offset(&key, (y - old).clamp(0.0, max), max, end);
                 }
             } else if page.scroll > 0.0 {
                 page.scroll = (y - old).clamp(0.0, self.max_scroll);
@@ -236,6 +261,7 @@ struct Candidate {
 }
 
 struct Visible<'a> {
+    tree: &'a PageTree,
     view: &'a mut PageView,
     focus: Option<&'a str>,
     nodes: &'a [Position],
@@ -254,6 +280,7 @@ impl Visible<'_> {
             let mut candidate = row
                 .anchor
                 .and_then(|at| self.nodes.get(usize::from(at)))
+                .filter(|pos| self.tree.path(&pos.id).is_some())
                 .map(|pos| Candidate {
                     id: pos.id.clone(),
                     item: None,
@@ -288,9 +315,9 @@ impl Visible<'_> {
                     self.rows(content, start - offset, lo, hi, &mut child);
                 }
                 if let Some(inner) = child {
+                    // 仅在偏离默认位置时锚定。跟随末尾的容器滚到顶部也要保留阅读位置。
                     if let Some(key) = key
-                        && !end
-                        && offset > 0.0
+                        && offset != if *end { max } else { 0.0 }
                     {
                         self.view.anchors.push((
                             Some(key.clone()),

@@ -48,7 +48,9 @@ impl Setting {
             Setting::DropFolder => Some(t!("settings-drop-folder-desc")),
             Setting::FindInFiles => Some(t!("settings-find-in-files-desc")),
             Setting::StickyScroll => Some(t!("settings-sticky-scroll-desc")),
+            Setting::ScrollBeyondLastLine => Some(t!("settings-scroll-beyond-last-line-desc")),
             Setting::VimMode => Some(t!("settings-vim-mode-desc")),
+            Setting::VimHelix => Some(t!("settings-vim-helix-desc")),
             Setting::VimClipboard => Some(t!("settings-vim-clipboard-desc")),
             Setting::VimRelativeNumber => Some(t!("settings-vim-relative-number-desc")),
             Setting::VimFindBar => Some(t!("settings-vim-find-bar-desc")),
@@ -76,6 +78,7 @@ impl Setting {
             Setting::ConfirmDelete => Some(t!("settings-confirm-delete-desc")),
             Setting::PreviewOnClick => Some(t!("settings-preview-on-click-desc")),
             Setting::Minimap => Some(t!("settings-minimap-desc")),
+            Setting::ScrollbarWidth => Some(t!("settings-scrollbar-width-desc")),
             Setting::UnsavedChanges => Some(t!("settings-unsaved-changes-desc")),
             Setting::RenderLineEndings => Some(t!("settings-render-line-endings-desc")),
             Setting::RenderControlCharacters => Some(t!("settings-render-control-characters-desc")),
@@ -126,6 +129,7 @@ impl Setting {
             Setting::CursorStyle => Some(t!("settings-cursor-style-desc")),
             Setting::CursorBlinking => Some(t!("settings-cursor-blinking-desc")),
             Setting::SmoothCaret => Some(t!("settings-smooth-caret-desc")),
+            Setting::MarkdownDefaultView => Some(t!("settings-markdown-default-view-desc")),
             Setting::TextWidth => Some(t!("settings-text-width-desc")),
             Setting::MarkdownFitTables => Some(t!("settings-markdown-fit-tables-desc")),
             Setting::SplitPreviewPosition => Some(t!("settings-split-preview-position-desc")),
@@ -173,6 +177,27 @@ impl Setting {
             Setting::ExplorerMenu => Some(t!("settings-explorer-menu-desc")),
             Setting::FileAssociations => Some(t!("settings-file-associations-desc")),
             Setting::DefaultApps => Some(t!("settings-default-apps-desc")),
+            Setting::EditorFontFeatures => Some(t!("settings-editor-font-features-desc")),
+            Setting::VimIgnoreCase => Some(t!("settings-vim-ignore-case-desc")),
+            Setting::VimSmartCase => Some(t!("settings-vim-smart-case-desc")),
+            Setting::VimScrollOff => Some(t!("settings-vim-scroll-off-desc")),
+            Setting::VimTimeoutLen => Some(t!("settings-vim-timeout-len-desc")),
+            Setting::VimLeader => Some(t!("settings-vim-leader-desc")),
+            Setting::TerminalFontFeatures => Some(t!("settings-terminal-font-features-desc")),
+            Setting::TerminalScrollback => Some(t!("settings-terminal-scrollback-desc")),
+            Setting::TerminalMinimumContrast => Some(t!("settings-terminal-minimum-contrast-desc")),
+            Setting::TerminalBoldIsBright => Some(t!("settings-terminal-bold-is-bright-desc")),
+            Setting::ExternalTerminal => Some(t!("settings-external-terminal-desc")),
+            Setting::GitWorktreeRoot => Some(t!("settings-git-worktree-root-desc")),
+            Setting::LspEnabled => Some(t!("settings-lsp-enabled-desc")),
+            Setting::DebugEnabled => Some(t!("settings-debug-enabled-desc")),
+            Setting::ConfigKey(key) | Setting::ProjectConfigKey(key) => {
+                Some(if config_links::label(key).is_some() {
+                    key
+                } else {
+                    t!("settings-config-edit")
+                })
+            }
             Setting::OpenConfig => Some(t!("settings-open-config-desc")),
             Setting::OpenProjectConfig => Some(t!("settings-open-project-config-desc")),
             Setting::ExportSettings => Some(t!("settings-export-desc")),

@@ -201,6 +201,8 @@ pub(crate) enum Widget {
         options: Arc<[String]>,
         /// 选项可选分组名（与 `options` 等长），用于下拉菜单分组显示。
         groups: Option<Arc<[Option<String>]>>,
+        /// 选项可选的备注（与 `options` 等长），只在展开的下拉菜单中显示在选项文字下方。
+        notes: Option<Arc<[Option<String>]>>,
         /// 升序的不重复序号。
         selected: Vec<u16>,
         /// 下拉菜单是否按当前值定宽并省去边框，其他排列方式恒为假。

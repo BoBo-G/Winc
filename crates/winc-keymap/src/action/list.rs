@@ -362,6 +362,7 @@ pub const ACTIONS: &[Action] = {
         SendHttpRequest,
         NewTerminal,
         ClearTerminal,
+        TerminalRecentDirs,
         TerminalCopy,
         TerminalPaste,
         FindInTerminal,

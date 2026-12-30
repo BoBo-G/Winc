@@ -494,7 +494,7 @@ impl Contributions {
             let outputs = (plugin.commands.iter())
                 .chain(plugin.picker_commands())
                 .filter_map(|command| match &command.output {
-                    plugin::CommandOutput::NewDocument { language } => language.as_ref(),
+                    plugin::CommandOutput::NewDocument { language, .. } => language.as_ref(),
                     _ => None,
                 });
             for id in conditions.chain(outputs) {
@@ -595,6 +595,10 @@ impl Contributions {
                                 .filter(|(_, p)| p.preview.is_some())
                                 .take(room)
                                 .map(|(i, _)| (plugin.id.clone(), i)),
+                        );
+                        (out.interface.project_files).extend(
+                            (code.pages.iter())
+                                .flat_map(|page| page.project_files.iter().flatten().cloned()),
                         );
                         if code.formatting.is_some() {
                             out.code_formatters.push(plugin.id.clone());

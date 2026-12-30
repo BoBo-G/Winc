@@ -405,3 +405,5 @@ fn backup_cursors_during_provisional_edits_point_into_the_earlier_content() {
     assert_eq!(backups.read_all()[0].selection, Selection::point(7));
     let _ = fs::remove_dir_all(&dir);
 }
+
+mod incremental;

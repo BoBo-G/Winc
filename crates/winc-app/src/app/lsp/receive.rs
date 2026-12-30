@@ -146,6 +146,7 @@ impl App {
                         .map(|session| session.documents.keys().copied().collect())
                         .unwrap_or_default();
                     self.refresh_semantic(&docs);
+                    self.lsp.symbols.retry_empty(&docs);
                 }
                 Delivery::InlayRefresh(key) => {
                     let docs: Vec<_> = (self.lsp.sessions.get(&key))

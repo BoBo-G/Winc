@@ -7,12 +7,13 @@
 
 mod touch;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use objc2::runtime::Bool;
 use ropey::Rope;
 use winc_core::Selection;
+use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, KeyEvent};
 use winit::keyboard::{Key, ModifiersState};
 
@@ -46,10 +47,34 @@ pub struct InputContext {
     window: objc2::rc::Weak<AnyObject>,
     proxy: Option<WindowProxy>,
     editor: RefCell<Option<(Rope, Selection)>>,
+    /// 首次查询前只保存视图坐标，窗口跨屏移动后仍以查询时所在的屏幕为准。
+    initial_area: Cell<Option<CGRect>>,
+    use_native_area: Cell<bool>,
     touches: RefCell<Vec<Retained<AnyObject>>>,
 }
 
 impl InputContext {
+    /// `winit` 设置候选框位置会同步取得 `AppKit` 输入上下文并通知它重新查询位置。
+    /// 首次查询由 `first_rect` 直接应答，避免首次绘制正文时就创建输入上下文。
+    /// 已经查询过、正在组字或未能安装钩子时，仍由 `winit` 通知位置变化。
+    pub fn defer_initial_area(
+        &self,
+        position: LogicalPosition<f64>,
+        size: LogicalSize<f64>,
+        idle_editor: bool,
+    ) -> bool {
+        if !idle_editor || self.use_native_area.get() {
+            self.use_native_area.set(true);
+            self.initial_area.set(None);
+            return false;
+        }
+        self.initial_area.set(Some(CGRect::new(
+            CGPoint::new(position.x, position.y),
+            CGSize::new(size.width, size.height),
+        )));
+        true
+    }
+
     /// 按事件更新，连续按键之间可能还没有重绘。
     pub fn update(&self, editor: Option<(&Rope, Selection)>) {
         let mut current = self.editor.borrow_mut();
@@ -123,6 +148,8 @@ fn register(view: &AnyObject, window: &AnyObject, proxy: Option<WindowProxy>) ->
         window: objc2::rc::Weak::new(window),
         proxy,
         editor: RefCell::default(),
+        initial_area: Cell::default(),
+        use_native_area: Cell::new(!matches!(ORIGINALS.get(), Some(Some(_)))),
         touches: RefCell::default(),
     });
     WINDOWS.with_borrow_mut(|windows| {
@@ -288,7 +315,20 @@ extern "C-unwind" fn first_rect(
     range: NSRange,
     actual: *mut NSRange,
 ) -> CGRect {
-    if let Some(_window) = client(this).and_then(|context| context.window.load()) {
+    if let Some(context) = client(this)
+        && let Some(window) = context.window.load()
+    {
+        context.use_native_area.set(true);
+        // 同一帧可能连续查询。下次更改位置、交给 winit 之前始终用最新的视图坐标。
+        if let Some(area) = context.initial_area.get() {
+            // SAFETY: 主线程调用。this 是内容视图，window 在转换期间保持存活。
+            // 与 winit 相同，先转到所属窗口坐标，再由窗口转换为屏幕坐标。
+            unsafe {
+                let rect: CGRect =
+                    msg_send![this, convertRect: area, toView: std::ptr::null::<AnyObject>()];
+                return msg_send![&*window, convertRectToScreen: rect];
+            }
+        }
         return (originals().first_rect)(this, cmd, range, actual);
     }
     // SAFETY: AppKit 传入的 actual 为空或可写。窗口已关闭，没有对应的文字范围。

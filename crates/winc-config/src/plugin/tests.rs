@@ -187,6 +187,7 @@ fn command_options_validate_fields_and_combinations() {
         command.output,
         CommandOutput::NewDocument {
             language: Some("rust".to_owned()),
+            split: None,
         }
     );
     assert_eq!(command.save, CommandSave::All);

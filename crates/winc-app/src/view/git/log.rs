@@ -278,35 +278,11 @@ pub(super) fn repository_dot(
     );
 }
 
-/// 多仓库时保留分支树所属仓库的名称，输入搜索词时仍可识别来源。
+/// 分支面板的搜索框，搜索范围为日志当前列出的所有仓库。
 fn draw_branch_search(app: &mut App, frame: &mut Frame<'_>, parts: &LogParts) -> Rect {
-    let mut search = parts.branch_search();
+    let search = parts.branch_search();
     if search.w <= 0.0 {
         return search;
-    }
-    if app.log_view().is_some_and(|v| !v.repositories.is_empty())
-        && let Some(root) = app.git.root.as_deref()
-    {
-        let size = app.fonts.ui_small;
-        let name = app.git_current_repository_name();
-        let room = (search.w * 0.42 - 20.0).max(0.0);
-        let shown = ellipsize(frame, &name, size, room);
-        let width = frame.measure(Font::ui(size), &shown);
-        if width > 0.0 {
-            repository_dot(app, frame, root, search.x + 5.0, search, search);
-            ui_text_small(
-                frame,
-                app,
-                search.x + 14.0,
-                search,
-                &shown,
-                app.palette.text_muted,
-                search,
-            );
-            let taken = width + 22.0;
-            search.x += taken;
-            search.w = (search.w - taken).max(0.0);
-        }
     }
     let mut field = std::mem::take(&mut app.git.log.branch_filter);
     let base = app.palette.editor_bg;
@@ -621,7 +597,9 @@ fn pill_info(pill: LogPill, view: &LogView) -> (&'static str, bool) {
         LogPill::Repo => (t!("git-log-filter-repo"), !view.repositories.is_empty()),
         LogPill::Branch => (
             t!("git-log-filter-branch"),
-            !query.branches.is_empty() || query.branch_scope != BranchScope::All,
+            !query.branches.is_empty()
+                || !query.repository_branches.is_empty()
+                || query.branch_scope != BranchScope::All,
         ),
         LogPill::Author => (t!("git-log-filter-author"), !query.authors.is_empty()),
         LogPill::Date => (t!("git-log-filter-date"), query.since_days.is_some()),
@@ -635,6 +613,14 @@ pub(in crate::view) fn pill_value(app: &App, view: &LogView, pill: LogPill) -> S
     let all = t!("git-log-filter-all");
     match pill {
         LogPill::Repo => app.log_repository_label(),
+        LogPill::Branch if !query.repository_branches.is_empty() => {
+            match query.repository_branches.as_slice() {
+                [(root, reference)] => {
+                    LogPill::branch_label(&app.log_repository_title(root), reference)
+                }
+                many => t!("git-log-filter-branches", count = many.len()),
+            }
+        }
         LogPill::Branch => match (query.branches.as_slice(), query.branch_scope) {
             ([], _) if query.lines.is_some() => "HEAD".to_owned(),
             ([], BranchScope::All) => all.to_owned(),
@@ -663,7 +649,7 @@ pub(in crate::view) fn pill_value(app: &App, view: &LogView, pill: LogPill) -> S
 
 /// 本帧标题栏的各个筛选下拉：值（例如「全部」「张伟」「最近 7 天」）和按文字量出的宽度，交给
 /// 过渡（`LogState::pills`）。文件历史只看那一个文件，没有「路径」和「仓库」；多仓库时在最左
-/// 显示「仓库」下拉切换主仓与子仓。`compact` 时只写名字，是否在按它筛选由底色表示。
+/// 显示「仓库」下拉选择要查看的仓库。`compact` 时只写名字，是否在按它筛选由底色表示。
 fn log_pills(
     app: &App,
     frame: &mut Frame<'_>,

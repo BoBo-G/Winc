@@ -627,7 +627,12 @@ pub(super) fn draw_status(app: &mut App, frame: &mut Frame<'_>) {
             0 | 1 => t!("hex-status-offset", offset = offset),
             n => t!("hex-status-selected", offset = offset, count = n),
         };
-        let hex = t!("editor-encoding-hex").to_owned();
+        let hex = if view.paged() {
+            t!("hex-page-label")
+        } else {
+            t!("editor-encoding-hex")
+        }
+        .to_owned();
         doc_items = vec![
             (StatusKey::Position, position, Some(StatusItem::Position)),
             (StatusKey::Encoding, hex, Some(StatusItem::Encoding)),
@@ -994,7 +999,8 @@ pub(super) fn draw_status(app: &mut App, frame: &mut Frame<'_>) {
     }
 }
 
-/// 在状态栏所在的一行绘制 Vim 模式的命令行或查找：开头是 `:`、`/` 或 `?`，其后是输入框。
+/// 在状态栏所在的一行绘制 Vim 模式的命令行或查找：开头是 `:`、`/`、`?` 或命令的名称，
+/// 其后是输入框。
 fn draw_command_line(app: &mut App, frame: &mut Frame<'_>) {
     let Some(mut field) = app.bars.goto_input.take() else {
         return;
@@ -1004,6 +1010,12 @@ fn draw_command_line(app: &mut App, frame: &mut Frame<'_>) {
     let title = match app.bars.prompt_kind {
         crate::app::PromptKind::VimSearch { forward: true } => "/",
         crate::app::PromptKind::VimSearch { forward: false } => "?",
+        crate::app::PromptKind::VimFilter(filter) => match filter {
+            winc_vim::Filter::Select => t!("workspace-status-vim-filter-select"),
+            winc_vim::Filter::Split => t!("workspace-status-vim-filter-split"),
+            winc_vim::Filter::Keep => t!("workspace-status-vim-filter-keep"),
+            winc_vim::Filter::Remove => t!("workspace-status-vim-filter-remove"),
+        },
         _ => ":",
     };
     let start = super::ui_text(frame, app, bar.x + 14.0, bar, title, p.text, bar) + 2.0;

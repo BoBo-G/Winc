@@ -299,7 +299,7 @@ fn parse(text: &str) -> Parsed {
 ///
 /// - `*` 匹配不含 `/` 的任意字符串，`**` 可以跨目录，`?` 匹配单个非 `/` 字符；
 /// - `[abc]`、`[!abc]` 是字符集合及其取反；
-/// - `{a,b}` 是备选项，`{1.3}` 是整数范围。
+/// - `{a,b}` 是备选项，`{1..3}` 是整数范围。
 ///
 /// 不含 `/` 的模式匹配任意一层目录下的文件（如 `*.py`），含 `/` 的模式从 `.editorconfig` 所在
 /// 目录起匹配。
@@ -329,10 +329,13 @@ impl Glob {
         let Some(caps) = self.regex.captures(path) else {
             return false;
         };
+        // 未选中的备选项没有捕获值，只检查实际参与匹配的整数范围。
         self.ranges.iter().enumerate().all(|(i, &(low, high))| {
-            caps.get(i + 1)
-                .and_then(|m| m.as_str().parse::<i64>().ok())
-                .is_some_and(|n| (low..=high).contains(&n))
+            caps.get(i + 1).is_none_or(|m| {
+                m.as_str()
+                    .parse::<i64>()
+                    .is_ok_and(|n| (low..=high).contains(&n))
+            })
         })
     }
 }
@@ -351,7 +354,7 @@ fn has_separator(glob: &str) -> bool {
     false
 }
 
-/// 把通配模式转换为正则表达式的主体，`{m.n}` 的范围按顺序追加到 `ranges`。
+/// 把通配模式转换为正则表达式的主体，`{m..n}` 的范围按顺序追加到 `ranges`。
 fn translate(glob: &str, ranges: &mut Vec<(i64, i64)>) -> String {
     let chars: Vec<char> = glob.chars().collect();
     let mut out = String::new();

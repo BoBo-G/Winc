@@ -7,6 +7,7 @@ use winc_editor::Document;
 
 use super::workspace::Receipt;
 use super::*;
+use crate::app::workspace::files::OpenOrigin;
 
 /// 不限制目录时返回空根目录，未获授权时返回错误。
 ///
@@ -132,6 +133,14 @@ impl App {
             .is_some_and(|code| code.grants.contains(permission))
     }
 
+    /// 文件页面已获准访问指定文件。没有全部文件权限时，工作区内的文件还要受该根目录约束。
+    pub(super) fn code_page_root(&self, plugin: &str, path: &Path) -> Option<PathBuf> {
+        if self.code_has_permission(plugin, &Permission::AllFiles) {
+            return None;
+        }
+        self.workspace_root_for(path)
+    }
+
     /// 确认目录 `dir` 不含 `..` 且位于已打开的工作区内，返回命中的根目录。
     pub(super) fn code_workspace_dir(&self, dir: &Path) -> Result<PathBuf, super::host::Failure> {
         let Some(root) = self.editor.root() else {
@@ -170,7 +179,7 @@ impl Identity {
     pub(super) fn from_file((path, metadata): (PathBuf, fs::Metadata)) -> Self {
         Self {
             path,
-            inode: metadata.unix.map(|u| (u.dev, u.ino)),
+            inode: metadata.identity,
         }
     }
 
@@ -327,7 +336,7 @@ impl App {
         root: PathBuf,
         path: PathBuf,
         position: (Option<usize>, Option<usize>),
-        text: bool,
+        how: messages::Opens,
         receipt: Receipt,
     ) {
         let Some(process) = self
@@ -346,7 +355,7 @@ impl App {
             root: root.clone(),
             receipt: receipt.clone(),
             position,
-            text,
+            how,
             result,
         });
         let proxy = self.link.proxy.clone();
@@ -427,21 +436,83 @@ impl App {
                     continue;
                 }
             };
-            if !open.text
-                && self.open_in_file_page(
-                    &path,
-                    false,
-                    super::super::file_pages::OpenOrigin::Checked,
-                )
-            {
-                self.request_redraw();
-                continue;
-            }
-            self.open_checked_text(&path, opened);
-            if let (Some(line), column) = open.position {
-                self.when_loaded(move |app| app.jump_to(line - 1, column.unwrap_or(1) - 1, 0));
-            }
+            self.code_open_in(plugin, open.how, |app| {
+                let origin = super::super::file_pages::OpenOrigin::Checked;
+                if !open.how.text && app.open_in_file_page(&path, false, origin) {
+                    return app.request_redraw();
+                }
+                let before = app.code_text_opening(&path, open.how);
+                app.open_checked_text(&path, opened, before.origin());
+                app.code_text_opened(&before, open.position);
+            });
         }
+    }
+
+    /// 在前台窗格执行 `open`，`how.beside` 为真时在旁边的窗格。
+    pub(super) fn code_open_in(
+        &mut self,
+        plugin: &str,
+        how: messages::Opens,
+        open: impl FnOnce(&mut Self),
+    ) {
+        // 工作区文件异步读完时，切走焦点可能提交尚未输完的名称。
+        if self.code_prompt_open() {
+            return self.code_log(plugin, t!("plugin-log-code-open-input"));
+        }
+        if how.beside {
+            self.in_side_pane(open);
+        } else {
+            open(self);
+        }
+    }
+
+    /// 插件即将按方式 `how` 在文本编辑器中打开文件 `path`，记下此时的标签。
+    pub(super) fn code_text_opening(&self, path: &Path, how: messages::Opens) -> Before {
+        let file = self.editor.document_path(path);
+        let open = (self.editor.documents.iter()).any(|doc| doc.path.as_ref() == Some(&file));
+        Before {
+            active: self.editor.active().map(|doc| doc.id),
+            lock: how.read_only && !open,
+            outside: how.workspace && !self.file_in_workspace(&file),
+        }
+    }
+
+    /// 插件已在文本编辑器中打开文件，`before` 为打开之前的标签：新开的标签按要求设为只读，读好
+    /// 之后跳到 `position`（行号和列号从 1 起）。换了标签时直接到位，不做平滑滚动。
+    pub(super) fn code_text_opened(
+        &mut self,
+        before: &Before,
+        position: (Option<usize>, Option<usize>),
+    ) {
+        let active = self.editor.active().map(|doc| doc.id);
+        let switched = active != before.active;
+        if let Some(id) = active.filter(|_| before.lock && switched) {
+            self.set_read_only(id, true);
+        }
+        if let (Some(line), column) = position {
+            self.when_loaded(move |app| {
+                app.jump_to(line - 1, column.unwrap_or(1) - 1, 0);
+                if switched {
+                    app.scroll.glide = None;
+                }
+            });
+        }
+    }
+}
+
+/// 插件在文本编辑器中打开文件之前的状态。
+pub(super) struct Before {
+    active: Option<DocumentId>,
+    /// 文件尚未打开，且新开的标签要设为只读。
+    lock: bool,
+    /// 文件在项目之外，且要使用当前项目的语言服务器。
+    outside: bool,
+}
+
+impl Before {
+    /// 新开的标签的来源。
+    pub(super) fn origin(&self) -> Option<OpenOrigin> {
+        self.outside.then_some(OpenOrigin::Workspace)
     }
 }
 
@@ -452,7 +523,7 @@ pub(super) struct Opening {
     root: PathBuf,
     receipt: Receipt,
     position: (Option<usize>, Option<usize>),
-    text: bool,
+    how: messages::Opens,
     result: std::sync::mpsc::Receiver<std::io::Result<(PathBuf, winc_editor::Opened)>>,
 }
 

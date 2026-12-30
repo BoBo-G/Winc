@@ -303,7 +303,7 @@ fn format_of(path: &Path) -> Option<&'static str> {
 /// 格式不支持、文件无法读取、不是普通文件、超过 `FILE_MAX`（256 MiB）或解码失败时返回原因。
 pub fn load(path: &Path) -> Result<Picture, String> {
     let (format, bytes, file_size) = read(path)?;
-    file_picture(path, format, &bytes, file_size)
+    picture(Some(path), format, &bytes, file_size)
 }
 
 /// 读取图片标签的首帧，多帧 GIF 在开始播放时再从原路径读取。
@@ -313,7 +313,7 @@ pub fn load(path: &Path) -> Result<Picture, String> {
 /// 文件读取或首帧解码失败时返回与 [`load`] 相同的错误。
 pub fn load_tab(path: &Path) -> Result<(Picture, Option<Gif>), String> {
     let (format, bytes, file_size) = read(path)?;
-    let picture = file_picture(path, format, &bytes, file_size)?;
+    let picture = picture(Some(path), format, &bytes, file_size)?;
     let gif = if format == "GIF" && animation::animated(&bytes) {
         Some(Gif::new(path, &picture))
     } else {
@@ -322,13 +322,13 @@ pub fn load_tab(path: &Path) -> Result<(Picture, Option<Gif>), String> {
     Ok((picture, gif))
 }
 
-/// 解码磁盘图片并记录原图尺寸和像素密度。
+/// 解码图片并记录原图尺寸和像素密度。文件名可用时，优先采用其中标明的像素密度。
 ///
 /// # Errors
 ///
 /// 图片无法解码时返回错误说明。
-fn file_picture(
-    path: &Path,
+fn picture(
+    path: Option<&Path>,
     format: &'static str,
     bytes: &[u8],
     file_size: u64,
@@ -344,7 +344,7 @@ fn file_picture(
         file_size,
         source: Source::Raster(pixels),
         transparent,
-        density: density(Some(path), bytes),
+        density: density(path, bytes),
     })
 }
 
@@ -357,7 +357,27 @@ fn file_picture(
 /// 同 [`load`]。
 pub fn load_full(path: &Path) -> Result<Pixels, String> {
     let (format, bytes, _) = read(path)?;
-    decode(format, &bytes, FULL)
+    decode_full(format, &bytes)
+}
+
+/// 按原尺寸解码内存中的位图，用于复制文档和插件页面中的图片。
+///
+/// 像素数上限与 [`load_full`] 相同。插件页面另传 `max_pixels`，在解码前按
+/// [`load_bytes_within`] 的规则校验图片头。
+///
+/// # Errors
+///
+/// 图片过大、无法识别格式或解码失败时返回原因。
+pub fn load_full_bytes(bytes: &[u8], max_pixels: Option<u64>) -> Result<Pixels, String> {
+    if let Some(limit) = max_pixels {
+        check_header(bytes, limit)?;
+    }
+    decode_full(embedded_format(bytes)?, bytes)
+}
+
+/// 文件和内嵌位图共用的原尺寸解码。
+fn decode_full(format: &str, bytes: &[u8]) -> Result<Pixels, String> {
+    decode(format, bytes, FULL)
         .map(|(pixels, _)| pixels)
         .map_err(|e| winc_i18n::t!("preview-image-decode-failed", error = e.to_string()))
 }
@@ -450,19 +470,7 @@ pub(crate) fn check_header(bytes: &[u8], max_pixels: u64) -> Result<(), String> 
 ///
 /// 无法识别格式或解码失败时返回原因。
 pub fn load_bytes(bytes: &[u8]) -> Result<Picture, String> {
-    let format = sniff(bytes).ok_or(winc_i18n::t!("preview-image-format-unknown"))?;
-    let (pixels, (width, height)) = decode(format, bytes, KEEP_MAX)
-        .map_err(|e| winc_i18n::t!("preview-image-decode-failed", error = e.to_string()))?;
-    let transparent = format != "JPEG" && pixels.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
-    Ok(Picture {
-        width,
-        height,
-        format,
-        file_size: bytes.len() as u64,
-        source: Source::Raster(pixels),
-        transparent,
-        density: density(None, bytes),
-    })
+    picture(None, embedded_format(bytes)?, bytes, bytes.len() as u64)
 }
 
 /// 按内容识别格式并解码一张图片，供 SVG 中内嵌的位图使用。
@@ -471,8 +479,12 @@ pub fn load_bytes(bytes: &[u8]) -> Result<Picture, String> {
 ///
 /// 无法识别格式或解码失败时返回原因。
 pub fn decode_bytes(bytes: &[u8]) -> Result<Pixels, String> {
-    let format = sniff(bytes).ok_or(winc_i18n::t!("preview-image-format-unknown"))?;
-    decode(format, bytes, KEEP_MAX).map(|(pixels, _)| pixels)
+    decode(embedded_format(bytes)?, bytes, KEEP_MAX).map(|(pixels, _)| pixels)
+}
+
+/// 内嵌图片没有可用的文件扩展名，只按文件头判断格式。
+fn embedded_format(bytes: &[u8]) -> Result<&'static str, String> {
+    sniff(bytes).ok_or_else(|| winc_i18n::t!("preview-image-format-unknown").to_owned())
 }
 
 /// 解压 zlib 流，输出字节数不超过 `limit`。
@@ -495,7 +507,7 @@ fn decode(format: &str, bytes: &[u8], max: u32) -> Result<(Pixels, (u32, u32)), 
         "WebP" => return decode_webp(bytes, max),
         "TIFF" => return tiff::decode(bytes, max),
         "BMP" => decode_bmp(bytes),
-        _ => decode_ico(bytes),
+        _ => decode_ico(bytes, max),
     }?;
     let size = (pixels.width, pixels.height);
     Ok((shrink(pixels, max), size))
@@ -1205,7 +1217,7 @@ fn decode_dib(dib: &[u8], pixels_at: Option<usize>, icon: bool) -> Result<Pixels
 
 /// 解码 ICO、CUR：文件内含多种尺寸，取面积最大的一张（面积相同时取颜色位数多的）；
 /// 每张是 PNG 或 DIB 位图。
-fn decode_ico(bytes: &[u8]) -> Result<Pixels, String> {
+fn decode_ico(bytes: &[u8], max: u32) -> Result<Pixels, String> {
     let count = usize::from(u16_at(bytes, 4)?);
     if count == 0 {
         return Err(winc_i18n::t!("preview-image-icon-empty").to_owned());
@@ -1229,7 +1241,7 @@ fn decode_ico(bytes: &[u8]) -> Result<Pixels, String> {
         .get(offset..offset.saturating_add(size).min(bytes.len()))
         .ok_or(winc_i18n::t!("preview-image-truncated"))?;
     if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-        decode_png(data, KEEP_MAX).map(|(pixels, _)| pixels)
+        decode_png(data, max).map(|(pixels, _)| pixels)
     } else {
         decode_dib(data, None, true)
     }

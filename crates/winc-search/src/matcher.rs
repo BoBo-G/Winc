@@ -728,7 +728,27 @@ impl JoinedCursor {
 /// 不内联：调用方按体积优化时，内联后的循环不会向量化。
 #[inline(never)]
 pub fn count_chars(bytes: &[u8]) -> usize {
-    bytes.iter().filter(|&&b| (b as i8) >= -0x40).count()
+    // 搜索命中之间常常只有几个字节，短串直接计数。长串按固定宽度累加，
+    // 让编译器并行统计非后续字节，避免每个字节都扩展到 usize。
+    let direct = |part: &[u8]| part.iter().filter(|&&b| (b as i8) >= -0x40).count();
+    const WIDTH: usize = 64;
+    if bytes.len() < WIDTH * 4 {
+        return direct(bytes);
+    }
+
+    let (blocks, tail) = bytes.as_chunks::<WIDTH>();
+    let mut total = 0;
+    // 每列每块最多加一，累计 255 块后求和，保证 u8 不溢出。字符跨块时只数首字节。
+    for group in blocks.chunks(u8::MAX as usize) {
+        let mut counts = [0u8; WIDTH];
+        for block in group {
+            for i in 0..WIDTH {
+                counts[i] += u8::from((block[i] as i8) >= -0x40);
+            }
+        }
+        total += counts.iter().map(|&n| usize::from(n)).sum::<usize>();
+    }
+    total + direct(tail)
 }
 
 /// 按首字节判断位置 `i` 处 UTF-8 字符的字节数（字节）。

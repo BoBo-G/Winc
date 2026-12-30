@@ -78,6 +78,7 @@ impl PlaceState {
 }
 
 /// 离开一个仓库时记下的内容，见 `GitState::kept`。
+#[derive(Default)]
 pub(super) struct KeptRefs {
     pub(super) branches: Arc<Vec<Branch>>,
     pub(super) tags: Vec<String>,
@@ -102,7 +103,6 @@ impl App {
             self.git.stashes = kept.stashes;
             self.git.worktrees = kept.worktrees;
             self.git.commit.last = kept.last;
-            return;
         }
         if self.git.worktrees.is_empty() {
             let known = self.git.summary_worktrees.lock();

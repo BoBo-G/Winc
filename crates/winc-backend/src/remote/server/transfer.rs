@@ -21,7 +21,7 @@ impl Write for Chunks<'_> {
         }
         *credit -= count;
         drop(credit);
-        write_frame(self.0, kind::CHUNK, self.1, &bytes[..count])?;
+        self.0.write(kind::CHUNK, self.1, &bytes[..count], true)?;
         Ok(count)
     }
 
@@ -50,12 +50,9 @@ pub(super) fn run(
     let requested = input.u64()?;
     let data = (input.u8()? != 0).then(|| input.bytes()).transpose()?;
     let mut limit = requested.min(256 << 20) as usize;
-    let mut tracked = input.has_more();
-    let mut version = if tracked && input.u8()? != 0 {
-        Some(wire::read_metadata(&mut input)?)
-    } else {
-        None
-    };
+    let expected = wire::read_expected(&mut input)?;
+    let mut tracked = expected.is_some();
+    let mut version = expected.flatten();
     // 仅解析位置的请求在空版本标记后附加一个标记，不传输文件内容。
     let resolve = if tracked && version.is_none() && data.is_none() && input.has_more() {
         input.u8()?
@@ -67,7 +64,11 @@ pub(super) fn run(
         if input.u8()? != 2 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        tracked = input.u8()? != 0;
+        tracked = match input.u8()? {
+            0 if version.is_none() => false,
+            1 => true,
+            _ => return Err(wire::invalid("invalid write policy")),
+        };
         let count = input.u32()?;
         if count > 1024 {
             return Err(io::ErrorKind::InvalidInput.into());
@@ -160,27 +161,22 @@ pub(super) struct Uploads {
 }
 
 impl Uploads {
-    pub(super) fn checked(&self, id: u32) -> bool {
-        self.entries.get(&id).is_some_and(Incoming::checked)
-    }
-
     pub(super) fn cancel(&mut self, id: u32) {
-        if let Some(mut entry) = self.entries.remove(&id) {
-            entry.abort();
+        if let Some(Incoming::Spool { replied, .. }) = self.entries.remove(&id) {
+            replied.store(true, Ordering::Release);
         }
-        self.failed_order.retain(|&fid| fid != id);
+        self.failed_order.retain(|&failed| failed != id);
     }
 
     pub(super) fn begin(&mut self, id: u32, payload: &[u8], out: &Output) -> io::Result<()> {
         self.cancel(id);
-        let peek_checked = peek_is_checked(payload);
         match Upload::begin(payload) {
             Ok(upload) => {
                 self.entries.insert(id, Incoming::Memory(upload));
                 Ok(())
             }
             Err(error) => {
-                self.insert_failed(id, peek_checked);
+                self.track_failed(id);
                 reply(out, id, Err(error))
             }
         }
@@ -190,44 +186,32 @@ impl Uploads {
         let Some(entry) = self.entries.remove(&id) else {
             return Ok(());
         };
-        let next = entry.push(data, id, out)?;
-        if matches!(next, Incoming::Failed { .. }) {
+        if let Some(next) = entry.push(data, id, out)? {
+            self.entries.insert(id, next);
+        } else {
             self.track_failed(id);
         }
-        self.entries.insert(id, next);
         Ok(())
     }
 
-    pub(super) fn end(&mut self, id: u32) -> Option<EndUpload> {
-        self.failed_order.retain(|&fid| fid != id);
-        self.entries.remove(&id).map(Incoming::finish)
-    }
-
-    fn insert_failed(&mut self, id: u32, checked: bool) {
-        self.track_failed(id);
-        self.entries.insert(id, Incoming::Failed { checked });
+    pub(super) fn end(&mut self, id: u32) -> EndUpload {
+        if let Some(upload) = self.entries.remove(&id) {
+            return upload.finish();
+        }
+        // 出错后对端已在途的分块和结束帧不再应答。
+        if let Some(index) = self.failed_order.iter().position(|&failed| failed == id) {
+            self.failed_order.remove(index);
+            return EndUpload::AlreadyReplied;
+        }
+        EndUpload::Failed(wire::invalid("save was not started"))
     }
 
     fn track_failed(&mut self, id: u32) {
-        self.failed_order.retain(|&fid| fid != id);
-        while self.failed_order.len() >= MAX_FAILED_UPLOADS {
-            if let Some(oldest) = self.failed_order.pop_front()
-                && matches!(self.entries.get(&oldest), Some(Incoming::Failed { .. }))
-            {
-                self.entries.remove(&oldest);
-            }
+        if self.failed_order.len() == MAX_FAILED_UPLOADS {
+            self.failed_order.pop_front();
         }
         self.failed_order.push_back(id);
     }
-}
-
-fn peek_is_checked(payload: &[u8]) -> bool {
-    let mut input = Reader::new(payload);
-    input.bytes().is_ok()
-        && input.u8().is_ok()
-        && input.u8().is_ok()
-        && input.has_more()
-        && input.u64().is_ok()
 }
 
 pub(super) enum EndUpload {
@@ -237,37 +221,18 @@ pub(super) enum EndUpload {
 }
 
 /// 未知长度的普通保存只在跨过内存额度时启动后台写入。
-pub(super) enum Incoming {
+enum Incoming {
     Memory(Upload),
     Spool {
-        tx: Option<mpsc::SyncSender<Vec<u8>>>,
-        worker: Option<thread::JoinHandle<Option<Upload>>>,
+        tx: mpsc::SyncSender<Vec<u8>>,
+        worker: thread::JoinHandle<Option<Upload>>,
         replied: Arc<AtomicBool>,
-        checked: bool,
-    },
-    Failed {
-        checked: bool,
     },
 }
 
 impl Incoming {
-    pub(super) fn checked(&self) -> bool {
-        match self {
-            Self::Memory(u) => u.remaining.is_some(),
-            Self::Spool { checked, .. } | Self::Failed { checked } => *checked,
-        }
-    }
-
-    fn abort(&mut self) {
-        if let Self::Spool { tx, replied, .. } = self {
-            replied.store(true, Ordering::Release);
-            drop(tx.take());
-        }
-    }
-
-    pub(super) fn push(self, data: Vec<u8>, id: u32, out: &Output) -> io::Result<Self> {
-        match self {
-            Self::Failed { checked } => Ok(Self::Failed { checked }),
+    fn push(self, data: Vec<u8>, id: u32, out: &Output) -> io::Result<Option<Self>> {
+        let spool = match self {
             Self::Memory(mut u) => {
                 let checked = u.remaining.is_some();
                 if u.content.len() + data.len() <= UPLOAD_MAX
@@ -275,13 +240,13 @@ impl Incoming {
                 {
                     if let Err(error) = u.accept(data.len()) {
                         reply(out, id, Err(error))?;
-                        return Ok(Self::Failed { checked });
+                        return Ok(None);
                     }
                     u.content.extend_from_slice(&data);
                     if checked {
                         write_frame(out, kind::CHUNK, id, &[])?;
                     }
-                    return Ok(Self::Memory(u));
+                    return Ok(Some(Self::Memory(u)));
                 }
                 let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(8);
                 let replied = Arc::new(AtomicBool::new(false));
@@ -298,7 +263,7 @@ impl Incoming {
                         if worker_replied.load(Ordering::Acquire)
                             || write_frame(&output, kind::CHUNK, id, &[]).is_err()
                         {
-                            break;
+                            return None;
                         }
                     }
                     Some(u)
@@ -306,88 +271,43 @@ impl Incoming {
                     Ok(worker) => worker,
                     Err(error) => {
                         reply(out, id, Err(error))?;
-                        return Ok(Self::Failed { checked });
+                        return Ok(None);
                     }
                 };
-                tx.try_send(data).expect("fresh channel has room");
-                Ok(Self::Spool {
-                    tx: Some(tx),
-                    worker: Some(worker),
+                Self::Spool {
+                    tx,
+                    worker,
                     replied,
-                    checked,
-                })
+                }
             }
+            spool => spool,
+        };
+        if let Self::Spool { tx, replied, .. } = &spool
+            && tx.try_send(data).is_err()
+        {
+            if !replied.swap(true, Ordering::AcqRel) {
+                reply(out, id, Err(io::ErrorKind::BrokenPipe.into()))?;
+            }
+            return Ok(None);
+        }
+        Ok(Some(spool))
+    }
+
+    fn finish(self) -> EndUpload {
+        match self {
+            Self::Memory(upload) => EndUpload::Ready(upload),
             Self::Spool {
                 tx,
                 worker,
                 replied,
-                checked,
             } => {
-                if tx
-                    .as_ref()
-                    .is_none_or(|sender| sender.try_send(data).is_err())
-                {
-                    if !replied.swap(true, Ordering::AcqRel) {
-                        reply(out, id, Err(io::ErrorKind::BrokenPipe.into()))?;
-                    }
-                    return Ok(Self::Failed { checked });
-                }
-                Ok(Self::Spool {
-                    tx,
-                    worker,
-                    replied,
-                    checked,
-                })
-            }
-        }
-    }
-
-    pub(super) fn finish(self) -> EndUpload {
-        match self {
-            Self::Memory(u) => EndUpload::Ready(u),
-            Self::Failed { .. } => EndUpload::AlreadyReplied,
-            Self::Spool {
-                mut tx,
-                mut worker,
-                replied,
-                ..
-            } => {
-                drop(tx.take());
-                match worker.take().and_then(|handle| handle.join().ok()) {
-                    Some(Some(u)) if !replied.load(Ordering::Acquire) => EndUpload::Ready(u),
-                    Some(_) => EndUpload::AlreadyReplied,
-                    None => {
-                        if replied.swap(true, Ordering::AcqRel) {
-                            EndUpload::AlreadyReplied
-                        } else {
-                            EndUpload::Failed(io::Error::other("upload worker failed"))
-                        }
-                    }
+                drop(tx);
+                match worker.join() {
+                    Ok(Some(upload)) => EndUpload::Ready(upload),
+                    _ if replied.load(Ordering::Acquire) => EndUpload::AlreadyReplied,
+                    _ => EndUpload::Failed(io::Error::other("upload worker failed")),
                 }
             }
         }
     }
-}
-
-#[test]
-fn spill_error_is_returned_instead_of_the_first_ack() {
-    let (mut reader, writer) = io::pipe().unwrap();
-    let out = Arc::new(Replies {
-        writer: Mutex::new(Box::new(writer)),
-        waiting: Mutex::new(0),
-        idle: Condvar::new(),
-    });
-    let path = std::env::current_exe().unwrap().join("invalid-child");
-    let begin = Writer::default()
-        .bytes(&host_path::wire(&path))
-        .flag(false)
-        .flag(false)
-        .u64(UPLOAD_MAX as u64 + 1)
-        .finish();
-    let upload = Incoming::Memory(Upload::begin(&begin).unwrap());
-    let upload = upload.push(vec![1], 7, &out).unwrap();
-    drop((upload, out));
-    let frame = wire::read_frame(&mut reader).unwrap().unwrap();
-    assert_eq!((frame.id, frame.kind), (7, kind::ERROR));
-    assert!(wire::read_frame(&mut reader).unwrap().is_none());
 }

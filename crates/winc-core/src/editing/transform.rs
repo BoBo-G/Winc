@@ -11,7 +11,7 @@ use crate::text::Lines;
 mod json;
 mod remove_lines;
 
-pub use json::{JSON_MAX_DEPTH, JsonError, JsonLayout, reformat_json};
+pub use json::{JSON_MAX_DEPTH, JsonError, JsonLayout, json_output_bytes, reformat_json};
 pub use remove_lines::{remove_blank_lines, remove_duplicate_lines};
 
 /// 大小写转换的目标形式。

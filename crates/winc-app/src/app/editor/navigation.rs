@@ -346,7 +346,7 @@ impl App {
 
         match (index, &spot.path) {
             (Some(index), _) => self.activate_tab(index),
-            (None, Some(path)) if self.may_be_file(path) => self.open_path(path),
+            (None, Some(path)) if self.may_be_file(path) => self.open_from_navigation(path, false),
             _ => return false,
         }
         if self.editor.active().is_none() {

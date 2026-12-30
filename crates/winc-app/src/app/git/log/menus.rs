@@ -310,10 +310,9 @@ impl App {
         // 日志里新的提交在前：行号大的更旧，先应用。
         picked.sort_by_key(|a| std::cmp::Reverse(a.0));
         let oids: Vec<String> = picked.into_iter().map(|(_, oid)| oid).collect();
-        if oids.is_empty() {
+        if oids.is_empty() || !self.follow_log_root() {
             return;
         }
-        self.follow_log_root();
         let what = t!("git-op-cherry-pick-commits", count = oids.len());
         self.git_operate(what, move |git, root| {
             let mut args = vec!["cherry-pick", "--end-of-options"];
@@ -421,8 +420,8 @@ impl App {
                 | MenuCommand::LogCompareRevision
                 | MenuCommand::LogShowRefs
         );
-        if !reads && in_log {
-            self.follow_log_root();
+        if !reads && in_log && !self.follow_log_root() {
+            return;
         }
         let oid = oid.to_owned();
         let tag = short(&oid).to_owned();

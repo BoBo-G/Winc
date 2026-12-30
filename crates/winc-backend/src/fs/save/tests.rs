@@ -82,6 +82,38 @@ fn checked_save_preserves_a_later_write() {
 }
 
 #[test]
+fn two_saves_of_one_version_publish_only_once() {
+    let dir = scratch("concurrent");
+    let file = dir.join("note.txt");
+    std::fs::write(&file, b"original").unwrap();
+    let version = Some(super::super::metadata(&file).unwrap());
+    let ready = std::sync::Barrier::new(2);
+    let write = |text: &[u8]| {
+        let options = SaveOptions {
+            expected: Some(&version),
+            ..in_memory()
+        };
+        save(&file, &options, |out| {
+            ready.wait();
+            out.write_all(text)
+        })
+    };
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| write(b"a"));
+        let second = write(b"b");
+        (first.join().unwrap(), second)
+    });
+    let (winner, loser) = match (first, second) {
+        (Ok(_), Err(SaveError::Io(e))) => (b"a", e),
+        (Err(SaveError::Io(e)), Ok(_)) => (b"b", e),
+        other => panic!("expected exactly one publication: {other:?}"),
+    };
+    assert_eq!(loser.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(file).unwrap(), winner);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_failed_write_leaves_the_file_and_the_folder_untouched() {
     let dir = scratch("failed");
     let file = dir.join("note.txt");
@@ -170,13 +202,27 @@ fn a_refused_replacement_overwrites_the_content() {
         })
     };
     let write = |out: &mut dyn Write| out.write_all(b"new");
-    let written = save_local_with(&file, &in_memory(), write, refuse).unwrap();
+    let written = save_local_with(&file, &in_memory(), false, write, refuse).unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), b"new");
     assert_eq!(written, super::super::metadata(&file).unwrap());
     assert_eq!(names(&dir), ["note.txt"]);
     // 内容引用着目标文件时不能覆盖，目标保持不变。
-    assert!(save_local_with(&file, &SaveOptions::default(), write, refuse).is_err());
+    assert!(save_local_with(&file, &SaveOptions::default(), false, write, refuse).is_err());
     assert_eq!(std::fs::read(&file).unwrap(), b"new");
+    // 写临时文件期间目标被替换。保留 ACL 直接覆盖和改名被拒后的覆盖都不能截断后来者。
+    let result = save_local_with(
+        &file,
+        &in_memory(),
+        false,
+        |out| {
+            write(out)?;
+            std::fs::remove_file(&file)?;
+            std::fs::write(&file, b"external change")
+        },
+        refuse,
+    );
+    assert!(matches!(result, Err(SaveError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists));
+    assert_eq!(std::fs::read(&file).unwrap(), b"external change");
     assert_eq!(names(&dir), ["note.txt"]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -204,9 +250,10 @@ fn publish_mutation_updates_returned_metadata() {
     let written = save_local_with(
         &file,
         &in_memory(),
+        false,
         |out| out.write_all(b"int main(void) { return 0; }\n"),
         |tmp, dest| {
-            crate::local::replace_file_within(tmp, dest, 1)?;
+            crate::local::replace_file(tmp, dest)?;
             std::fs::File::options()
                 .write(true)
                 .open(dest)?
@@ -216,6 +263,37 @@ fn publish_mutation_updates_returned_metadata() {
     .unwrap();
     assert_eq!(written, super::super::metadata(&file).unwrap());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 已经发布，目标却失踪或被同长度的另一份文件替换，不能沿用临时文件的元数据报成功。
+#[test]
+fn publication_requires_the_final_target() {
+    let dir = scratch("publish-target");
+    let file = dir.join("note");
+    for replaced in [false, true] {
+        std::fs::write(&file, "old").unwrap();
+        let result = save_local_with(
+            &file,
+            &SaveOptions::default(),
+            false,
+            |out| out.write_all(b"new"),
+            |tmp, dest| {
+                crate::local::replace_file(tmp, dest)?;
+                std::fs::rename(dest, dir.join("published"))?;
+                if replaced {
+                    std::fs::write(dest, "alt")?;
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(result, Err(SaveError::Io(e)) if e.kind() == io::ErrorKind::InvalidData));
+        assert_eq!(std::fs::read(dir.join("published")).unwrap(), b"new");
+        std::fs::remove_file(dir.join("published")).unwrap();
+        if replaced {
+            assert_eq!(std::fs::read(&file).unwrap(), b"alt");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -285,8 +285,8 @@ impl App {
     }
 
     /// 把按键 `keys` 交给作用于当前文本编辑区的 Vim 层。仅在焦点位于编辑区或插件页面且无
-    /// 模态浮层时执行，用户正在逐处确认替换时不执行。用户和插件未完成的按键都被丢弃，两者不会
-    /// 拼成一条命令。
+    /// 模态浮层时执行，用户正在逐处确认替换时不执行。先写入用户等待中的文字，丢弃未完成的
+    /// 命令，避免用户和插件的按键拼成一条命令。
     fn code_send_keys(&mut self, keys: &str) -> Result<Json, (i32, String)> {
         let refused = || (NO_VIM, t!("plugin-log-code-no-vim").to_owned());
         if self.vim.is_none() || !self.editor.active().is_some_and(text_document) {
@@ -301,6 +301,7 @@ impl App {
             self.set_focus(focus);
             return Err(refused());
         }
+        self.vim_commit_insert_prefix();
         self.code_sending(true);
         self.vim_set_sandboxed(true);
         self.vim_drop_pending();

@@ -17,7 +17,7 @@ use write::Kind;
 pub(super) use write::Writing;
 
 use super::editor::text_document;
-use super::host::{self, HostRequest};
+use super::host::{self, FileOp, HostRequest};
 use super::messages::{self, Reason, Request};
 use super::place::{FileRef, file_fields, shown};
 use super::*;
@@ -220,7 +220,7 @@ impl App {
                 if !self.code_has_permission(plugin, &Permission::Edit)
                     || self.code_remote_file_write(plugin, &file) =>
             {
-                let write = HostRequest::Write(file, text.into_bytes(), None, None);
+                let write = HostRequest::File(file, FileOp::Write(text.into_bytes(), None, None));
                 self.code_host(plugin, id, method, write, received, receipt);
             }
             BufferRequest::Write { file, text } => {
@@ -258,7 +258,7 @@ impl App {
             .open_text_of(&file)
             .and_then(|id| self.editor.document(id))
         else {
-            let read = HostRequest::Read(file, None, None, false);
+            let read = HostRequest::File(file, FileOp::Read(None, None, false));
             return self.code_host(plugin, id, method, read, received, receipt);
         };
         let content = doc.text();

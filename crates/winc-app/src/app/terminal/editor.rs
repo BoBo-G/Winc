@@ -243,12 +243,12 @@ impl App {
         let unusable = self.terminal.tab().is_some_and(|tab| {
             // 已退出的运行标签重新启动的是它的程序，不是 shell。
             let finished = !crashed && tab.ended.is_some() && tab.run.is_some();
-            let busy = !crashed && tab.ended.is_none() && !tab_is_idle_shell(tab);
+            let busy = !crashed && tab.ended.is_none() && !tab.is_idle_shell();
             finished || need_idle_shell && (busy || !shown && tab.remote_target != host)
         });
         if unusable {
             let idle = (self.terminal.tabs.iter())
-                .position(|tab| tab.remote_target == host && tab_is_idle_shell(tab));
+                .position(|tab| tab.remote_target == host && tab.is_idle_shell());
             if let Some(idle) = idle {
                 self.activate_terminal_tab(idle);
             } else {
@@ -322,11 +322,6 @@ impl App {
         self.flush_held_terminal_input();
         None
     }
-}
-
-/// 终端标签是否处于空闲的交互式 shell（无前台程序且未进入 TUI 交互模式）。
-fn tab_is_idle_shell(tab: &TermTab) -> bool {
-    tab.is_plain_shell() && tab.busy().is_none()
 }
 
 mod statement;

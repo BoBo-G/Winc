@@ -314,6 +314,7 @@ impl App {
             view,
             self.metrics.cell,
             self.editor.active_tab_width(),
+            self.layout.scrollbar_hit(),
         );
         let track = bars.tracks[side].or(bars.tracks[RIGHT]).unwrap_or(pane);
         let rect = Rect::new(track.x, parts.body.y, track.w, parts.body.h);
@@ -367,6 +368,7 @@ impl App {
             view,
             self.metrics.cell,
             self.editor.active_tab_width(),
+            self.layout.scrollbar_hit(),
         );
         let track = bars.tracks[side].or(bars.tracks[RIGHT]);
         let (x, y) = self.pointer.mouse;

@@ -469,7 +469,8 @@ impl App {
             return false;
         };
         let platform = self.plugin_command_context_at(target).platform();
-        Conditions::of(when, plugin, &self.config).matches(&self.interface_input(target, platform))
+        Conditions::of(when, plugin, &self.project_plugin_config())
+            .matches(&self.interface_input(target, platform))
     }
 
     /// 重新求值打开的声明式对话框各行除 `values` 以外的条件，再更新隐藏状态。

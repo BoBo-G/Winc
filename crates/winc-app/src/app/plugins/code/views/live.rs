@@ -270,7 +270,7 @@ impl Mount {
         self.visible.clear();
     }
 
-    /// 按投递进度撤销过期排版和映射。
+    /// 按投递进度撤销过期的映射。正在进行的排版完成并显示之后，再排最新的版本。
     pub(super) fn sync_live(
         &mut self,
         app: &mut App,
@@ -302,7 +302,12 @@ impl Mount {
             l.retry();
             l.map.reset();
             for job in jobs.iter_mut().filter(|j| {
-                j.view == self.view && !j.cancelled && matches!(j.kind, Kind::Layout | Kind::Map(_))
+                j.view == self.view
+                    && !j.cancelled
+                    && match j.kind {
+                        Kind::Layout => delivered.is_none(),
+                        kind => matches!(kind, Kind::Map(_)),
+                    }
             }) {
                 job.cancel(app, now);
             }
@@ -429,7 +434,10 @@ impl App {
                     plugin,
                     file,
                     (Some(line + 1), Some(col + 1)),
-                    true,
+                    messages::Opens {
+                        text: true,
+                        ..messages::Opens::default()
+                    },
                     (Instant::now(), &receipt),
                 );
             }

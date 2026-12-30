@@ -80,6 +80,63 @@ fn nested_repositories_join_the_list_and_are_not_the_parent_s_changes() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// 同名分支的筛选与签出都必须落在点击的仓库；仅筛选时不能更改当前仓库。
+#[test]
+fn merged_log_checks_out_the_branch_in_its_own_repository() {
+    use crate::app::git::log::LogTarget;
+
+    let dir = search_folder("git-log-nested-branches");
+    let Some(outer) = repo_at(&dir) else {
+        return;
+    };
+    let Some(inner) = repo_at(&dir.join("inner")) else {
+        return;
+    };
+    for repo in [&outer, &inner] {
+        git_in(repo, &["branch", "topic"]);
+    }
+    let Some(mut app) = open_shallow(&outer) else {
+        return;
+    };
+    app.run_action(Action::GitShowLog);
+    app.set_log_repositories(vec![outer.clone(), inner.clone()]);
+    let topic = |app: &App, root: &Path| {
+        app.log_branch_rows().iter().position(|line| {
+            line.root() == Some(root)
+                && app
+                    .log_branch(line)
+                    .is_some_and(|branch| branch.name == "topic")
+        })
+    };
+    git_wait(&mut app, |app| {
+        topic(app, &outer).is_some() && topic(app, &inner).is_some()
+    });
+    let row = topic(&app, &inner).unwrap();
+    app.press_log(LogTarget::BranchRow(row));
+    assert_eq!(app.git.root.as_ref(), Some(&outer));
+    assert_eq!(
+        app.log_view().unwrap().query.repository_branches,
+        [(inner.clone(), "refs/heads/topic".to_owned())]
+    );
+
+    app.checkout_log_branch_row(row);
+    git_wait(&mut app, |app| {
+        app.git
+            .branches
+            .iter()
+            .any(|b| b.current && b.name == "topic")
+    });
+    assert_eq!(app.git.root.as_ref(), Some(&inner));
+    assert!(
+        app.log_view()
+            .is_some_and(|view| view.repositories.len() == 2)
+    );
+    let head = |repo: &Path| std::fs::read_to_string(repo.join(".git/HEAD")).unwrap();
+    assert_eq!(head(&inner).trim(), "ref: refs/heads/topic");
+    assert_ne!(head(&outer), head(&inner));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn nested_repo_supports_tree_git_submenu_pull_and_log_switching() {
     use crate::app::input::context_menu::{MenuCommand, MenuEntry, MenuTarget};

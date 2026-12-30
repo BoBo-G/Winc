@@ -283,6 +283,7 @@ impl Hover {
                 )
                 | Hover::SearchDock(
                     workspace::search_dialog::DialogPart::Option(_)
+                        | workspace::search_dialog::DialogPart::CallDirection(_)
                         | workspace::search_dialog::DialogPart::Stop
                         | workspace::search_dialog::DialogPart::CopyAll
                         | workspace::search_dialog::DialogPart::OpenInEditor

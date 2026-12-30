@@ -134,3 +134,65 @@ fn invalid_json_reports_where_it_goes_wrong() {
     let deeper = format!("[{deep}]");
     assert_eq!(compact(&deeper, all(&deeper)), Err(JsonError::TooDeep));
 }
+
+#[test]
+fn measured_bytes_match_the_transaction_without_materializing_expansion() {
+    for (source, selection) in [
+        ("  { \"中\" : [ 0, 1 ] }  ", Selection::point(3)),
+        ("\tother [ 0,1 ] ok", Selection::new(7, 14)),
+        ("  { \"x\":0 }", Selection::new(0, 11)),
+    ] {
+        let rope = Rope::from_str(source);
+        for layout in [JsonLayout::Pretty, JsonLayout::Compact] {
+            let bytes = json_output_bytes(&rope, selection, layout, "\t", "\r\n", true).unwrap();
+            let transaction = reformat_json(&rope, selection, layout, "\t", "\r\n", true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(bytes, transaction.changes[0].inserted.len() as u64);
+        }
+    }
+    // 约 100 KiB 的行首缩进与数万个成员足以把候选放大到 4 GiB 以上。
+    let prefix = " ".repeat(100_000);
+    let raw = format!("{prefix}[{}0]", "0,".repeat(50_000));
+    let size = json_output_bytes(
+        &Rope::from_str(&raw),
+        all(&raw),
+        JsonLayout::Pretty,
+        "  ",
+        "\n",
+        true,
+    )
+    .unwrap();
+    assert!(size > 4 << 30);
+}
+
+#[test]
+fn an_expanding_outer_value_is_only_materialized_when_valid() {
+    let base = " ".repeat(8192);
+    let prefix = format!("{base}[[0],{}", "0,".repeat(256));
+    let good = format!("{prefix}0]");
+    let rope = Rope::from_str(&good);
+    let found = find::<true>(&rope, all(&good), JsonLayout::Pretty, "  ", "\n", true).unwrap();
+    assert!(found.output.deferred);
+    let transaction = reformat_json(&rope, all(&good), JsonLayout::Pretty, "  ", "\n", true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        found.output.bytes,
+        transaction.changes[0].inserted.len() as u64
+    );
+    assert_eq!(transaction.changes[0].removed, &good[base.len()..]);
+
+    // 外层在末尾出错，光标所在的内层仍能独立转换。
+    let bad = format!("{prefix}]");
+    let rope = Rope::from_str(&bad);
+    let caret = Selection::point(base.len() + 1);
+    let transaction = reformat_json(&rope, caret, JsonLayout::Pretty, "  ", "\n", true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(transaction.changes[0].removed, "[0]");
+    assert_eq!(
+        transaction.changes[0].inserted,
+        format!("[\n{base}  0\n{base}]")
+    );
+}

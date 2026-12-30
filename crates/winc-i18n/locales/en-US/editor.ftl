@@ -5,6 +5,10 @@ editor-show-source = Show Source
 editor-no-comment = { $language } has no comment syntax
 editor-reading = Reading “{ $name }”…
 editor-reading-progress = Reading “{ $name }”… { $percent }%
+editor-reading-prefix = Start of file · Read-only preview · Loading { $percent }%
+editor-reading-prefix-editable = Edit the start of the file now · Save after loading · { $percent }%
+editor-reading-draft-recovered = Couldn’t apply your edits to the full file. Your draft is in an untitled tab.
+editor-reading-draft-limit = Wait for indexing to finish before using this action.
 editor-reading-failed = Couldn’t load “{ $name }”
 editor-open-in-browser = View in Browser
 editor-open-anyway = Open as Text
@@ -47,6 +51,12 @@ editor-find-large-multiline = Multiline regex search isn’t supported in large 
 editor-replace-all-pending = Search isn’t finished yet; try Replace All again shortly
 editor-replace-all-too-many = More than 1,000,000 matches; can’t replace all
 editor-replace-all-gave-up = The regular expression backtracked too much on some lines, so the results are incomplete; can’t replace all
+editor-replace-all-incomplete = Couldn’t verify all matches. Search again before replacing.
+editor-replace-all-changed = The document or search settings changed. Nothing was replaced.
+editor-replace-all-running = Preparing replacements. Close the Find bar to cancel.
+editor-replace-all-cancelled = Replace All cancelled
+editor-replace-all-confirm-size = This replacement will insert about { $size } of text in total. Continue?
+editor-replace-all-confirm-required = Large replacements require confirmation. The original text and undo history use additional memory. If memory is limited, cancel and narrow the search.
 editor-replace-too-long = The matched text is too long to replace
 editor-large-no-multi-cursor = The file is too large for multi-cursor search
 
@@ -89,6 +99,17 @@ editor-symbol-heading = Heading
 editor-symbol-section = Section
 editor-definition-no-name = No name to look up at the cursor
 editor-no-link = No link at the cursor
+editor-call-hierarchy = Call Hierarchy
+editor-call-incoming = Callers
+editor-call-outgoing = Callees
+editor-call-loading = Loading…
+editor-call-none = No callable symbol at the cursor
+editor-call-failed = Could not load the call hierarchy
+editor-call-expired = Out of date, run again
+editor-call-retry = Expand to retry
+editor-call-recursive = Recursive
+editor-call-no-callers = No callers
+editor-call-no-callees = No callees
 editor-references-waiting = Finding references… · Esc Cancel
 editor-references-timeout = Finding references timed out
 editor-references-disconnected = Language server disconnected
@@ -135,7 +156,7 @@ editor-places-bookmarks-count = { $count ->
         [one] { $count } bookmark
        *[other] { $count } bookmarks
     }
-editor-places-jump-history-count = { $count ->
+editor-places-location-count = { $count ->
         [one] { $count } location
        *[other] { $count } locations
     }
@@ -199,6 +220,8 @@ editor-encoding-unencodable = “{ $char }” can’t be saved in { $encoding };
 
 editor-file-no-path = The file has no path yet
 editor-original-changed = The file on disk was changed by another program after it was opened
+editor-remote-save-unconfirmed = Couldn’t confirm whether “{ $name }” was saved remotely. Your local edits are intact. Auto save is paused until you check the remote file. { $error }
+editor-remote-save-mirror = “{ $name }” was saved remotely, but the local copy couldn’t be refreshed. Your local edits are intact. Auto save is paused until you check the remote file. { $error }
 editor-large-identity = The file has multiple hard links or belongs to another user, and saving a large file replaces it, which would break the links or change the owner
 editor-large-handed-save = Large files can’t be saved as administrator
 editor-remote-path-unavailable = Could not expand $PATH on the remote host
@@ -247,7 +270,7 @@ editor-unsupported-pptx = PowerPoint presentation
 editor-unsupported-epub = EPUB book
 editor-unsupported-pdf = PDF document
 editor-unsupported-binary = Binary file or unsupported text encoding ({ $size }); can’t show a preview
-editor-unsupported-too-large = The file is too large ({ $size } GB, limit { $limit } GB) to show a preview
+editor-unsupported-too-large = This file ({ $size } GiB) exceeds the { $limit } GiB text limit. You can browse its bytes on demand.
 editor-unsupported-unreadable = { $reason }; can’t show a preview
 editor-size-bytes = { $count ->
         [one] { $count } byte
@@ -280,6 +303,7 @@ editor-vim-register-empty = Register { $name } is empty
 editor-vim-register-read-only = Register { $name } can’t be written
 editor-vim-not-found = Pattern not found
 editor-vim-bad-pattern = Unsupported item at character { $column } of the pattern
+editor-vim-no-symbols = The language server hasn’t provided functions or types for this file yet
 editor-vim-no-search = No previous search
 editor-vim-no-mark = Mark { $name } is not set
 editor-vim-bad-command = Not an editor command
@@ -372,9 +396,20 @@ editor-paste-copy-name = { $stem } copy{ $ext }
 editor-paste-copy-name-numbered = { $stem } copy { $number }{ $ext }
 
 editor-show-hex = Open as Hex
+editor-browse-hex = Browse Hex (Read-Only)
+hex-session-changed = The remote connection was lost or replaced. Reopen the file to continue.
+hex-version-unknown = Reading paused because the remote file’s modification time is unavailable
 editor-search-marketplace = Search for Plugins
 editor-encoding-hex = Hexadecimal
 hex-offset = Offset
+hex-page-open = Browse UTF-8 Pages
+hex-page-label = Paged UTF-8
+hex-page-previous = Previous
+hex-page-next = Next
+hex-page-range = Read-only UTF-8 · Bytes { $start }–{ $end } / { $size }
+hex-page-loading = Loading page…
+hex-page-selected = Current page selected. Copy includes only this page.
+hex-page-invalid = This page contains invalid UTF-8 or null bytes. Switch to hex to view it.
 hex-status-offset = Offset { $offset }
 hex-status-selected = Offset { $offset } · { $count } bytes selected
 hex-copy-too-large = The selection is larger than { $limit }, so it wasn't copied
@@ -382,7 +417,7 @@ hex-copy-failed = Couldn’t read the selected bytes: { $error }
 hex-goto-title = Go to Offset
 hex-goto-placeholder = 0x4E, 78, or 0x10+8
 hex-goto-total = { $size } in total
-editor-readonly-hex = The hex view is read-only
+editor-readonly-hex = This view is read-only
 editor-definition-in-dependencies = “{ $name }” isn’t defined in the project; searching dependencies…
 
 ## HTTP request files.
@@ -409,6 +444,10 @@ editor-http-too-large = The response is too large
 ## Pretty-printing and minifying JSON.
 
 editor-json-not-found = No JSON found
+editor-json-confirm-size = This will produce about { $size } of JSON text. Continue?
+editor-json-output-too-large = The formatted JSON exceeds the maximum text length on this platform. Select a smaller range and try again.
+editor-json-confirm-detail = The formatted text and undo history may use substantial memory. If memory is limited, cancel and select a smaller range.
+editor-json-confirm-changed = The document, selection, or formatting settings changed. JSON formatting was cancelled.
 editor-json-invalid = Couldn’t { $action ->
         [compact] minify
        *[pretty] pretty-print

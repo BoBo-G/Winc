@@ -12,13 +12,7 @@ fn running() -> App {
 }
 
 fn process(app: &mut App) -> &mut Process {
-    app.plugins
-        .as_mut()
-        .unwrap()
-        .code
-        .running
-        .get_mut(ID)
-        .unwrap()
+    app.code_process_mut(ID).unwrap()
 }
 
 fn file_page(app: &mut App, plugin: &str, name: &str) -> DocumentId {
@@ -522,6 +516,58 @@ fn queued(app: &mut App, reply: &str, dirty: &str) -> std::io::PipeWriter {
     writer
 }
 
+/// 换版前须处理已入队的修改，其他标签的修改不能阻止本页刷新。
+#[test]
+fn range_reply_respects_queued_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = winc_config::files::canonicalize(dir.path())
+        .unwrap()
+        .join("book.py");
+    for dirty in [true, false] {
+        let mut app = running();
+        app.code_fake_file_page(ID, "list", &["*.py"]);
+        std::fs::write(&file, b"old").unwrap();
+        let (tab, _) = app.open_page_tab(ID, "list", Some(&file), "book").unwrap();
+        let other = file.with_file_name("other.py");
+        let (other, _) = app
+            .open_page_tab(ID, "list", Some(&other), "other")
+            .unwrap();
+        let disk = app.plugin_page(tab).unwrap().disk.clone().unwrap();
+        let old = fs::metadata(&file).unwrap();
+        assert!(disk.lock().unwrap().record_read(Some(old), false));
+
+        std::fs::write(&file, b"new version").unwrap();
+        let read = format!(
+            r#"{{"id":"read","method":"winc/readFile","params":{{"path":{},"tab":{},"range":true,"offset":0,"length":2}}}}"#,
+            Json::String(file.to_str().unwrap().to_owned()).compact(),
+            tab.0
+        );
+        app.code_message(ID, &read);
+        let until = Instant::now() + Duration::from_secs(3);
+        while process(&mut app).replies.bytes() == 0 {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let edited = if dirty { tab } else { other };
+        let change = format!(
+            r#"{{"method":"winc/setDirty","params":{{"page":"list","tab":{},"dirty":true,"version":1}}}}"#,
+            edited.0
+        );
+        let _writer = queued(&mut app, "{}", &change);
+        for _ in 0..3 {
+            app.code_wake(ID);
+            app.code_tick(Instant::now());
+        }
+        assert!(app.editor.document(edited).unwrap().is_dirty());
+        let expected = if dirty {
+            old
+        } else {
+            fs::metadata(&file).unwrap()
+        };
+        assert_eq!(disk.lock().unwrap().metadata(), Some(&expected));
+    }
+}
+
 #[test]
 fn deleting_a_file_waits_for_queued_page_edits() {
     for changed in [false, true] {
@@ -627,14 +673,12 @@ fn finish_page_save(app: &mut App, tab: DocumentId, file: &Path) -> String {
         .unwrap();
     let (_, written, _) = app
         .plugins
-        .as_ref()
+        .as_mut()
         .unwrap()
         .code
         .saving
-        .iter()
-        .find(|p| p.tab == tab)
-        .unwrap()
-        .writer(ID, token, file, Instant::now())
+        .iter_mut()
+        .find_map(|p| p.writer(ID, token, file, Instant::now(), false))
         .unwrap();
     std::fs::write(file, b"saved\n").unwrap();
     written
@@ -908,6 +952,45 @@ fn page_retained_fields_keep_local_edits_at_the_window_limit() {
         app.plugins.as_ref().unwrap().pages.field_chars,
         WINDOW_FIELD_CHARS - 1
     );
+}
+
+/// 插件插入可单独撤销。放不下时保留原文，替换为相同文字时不重复通知插件。
+#[test]
+fn inserted_input_text_keeps_the_draft() {
+    use crate::app::plugins::pages::MAX_FIELD_TEXT;
+    use crate::field::TextField;
+    let (mut app, _) = text_paste_page("insert.py");
+    let insert = |app: &mut App, value: &str| {
+        app.code_message(
+            ID,
+            &format!(
+                r#"{{"method":"winc/setInput","params":{{
+                "page":"list","id":"msg","insert":true,"value":"{value}"}}}}"#
+            ),
+        );
+    };
+    app.insert_field_text("看字这");
+    app.insert_field_text("里");
+    insert(&mut app, "@");
+    app.edit_field(TextField::undo);
+    let field = &mut app.focused_page_field().unwrap().field;
+    assert_eq!(field.text(), "看字这里");
+    field.set_caret("看".len(), false);
+    field.set_caret("看字".len(), true);
+    insert(&mut app, "[a.rs:1]");
+    app.flush_page_inputs();
+    let sent = app.code_fake_sent(ID);
+    assert!(sent.last().unwrap().contains("看[a.rs:1]这里"));
+    insert(&mut app, &"字".repeat(MAX_FIELD_TEXT));
+    let input = app.focused_page_field().unwrap();
+    assert_eq!(input.field.text(), "看[a.rs:1]这里");
+    assert_eq!(input.field.caret(), "看[a.rs:1]".len());
+    app.edit_field(TextField::undo);
+    app.flush_page_inputs();
+    assert!(app.code_fake_sent(ID).last().unwrap().contains("看字这里"));
+    insert(&mut app, "字");
+    app.flush_page_inputs();
+    assert!(app.code_fake_sent(ID).is_empty());
 }
 
 /// 退出后跳过限速中的请求，保留其后的未保存内容。

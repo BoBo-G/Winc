@@ -28,6 +28,30 @@ impl Shared {
 }
 
 impl Winc {
+    /// 第一个本机目录（含项目文件）和所有文件留在同一窗口，其余目录各开一个窗口。
+    /// 返回第一个目录的下标和分出的目录，保留文件顺序和跳转位置。
+    pub(crate) fn split_folders(targets: &mut Vec<Target>) -> (Option<usize>, Vec<PathBuf>) {
+        let Some(first) = targets.iter().position(Target::opens_folder) else {
+            return (None, Vec::new());
+        };
+        let others = targets
+            .extract_if(first + 1.., |target| target.opens_folder())
+            .map(|target| target.path)
+            .collect();
+        (Some(first), others)
+    }
+
+    /// 事件循环中为其余目录各选一个窗口，最后切回接收文件和比较、合并请求的窗口。
+    pub(crate) fn open_other_folders(&self, first: WindowKey, folders: Vec<PathBuf>) {
+        if folders.is_empty() {
+            return;
+        }
+        for folder in folders {
+            self.shared.request(Request::OpenOutside(folder));
+        }
+        self.shared.request(Request::Focus(first, None));
+    }
+
     /// 新启动的 `winc` 把 `targets` 交给了整个应用，按 [`Self::open_targets`] 打开。
     ///
     /// 正在退出时不收，新进程自己打开。
@@ -65,7 +89,7 @@ impl Winc {
         } = launch;
         self.open_targets(
             event_loop,
-            &targets,
+            targets,
             (&diffs, &merges),
             token,
             wait.then_some(answer),
@@ -127,21 +151,14 @@ impl Winc {
     /// 链接），和之后启动的 `winc` 交来的一样按 [`Self::open_targets`] 打开。
     ///
     /// 正在退出时不理会。
-    pub(super) fn opened(&mut self, event_loop: &ActiveEventLoop, targets: &[Target]) {
+    pub(super) fn opened(&mut self, event_loop: &ActiveEventLoop, mut targets: Vec<Target>) {
         if self.quitting.is_some() {
             return;
         }
-        let targets = targets.iter().map(|target| Target {
-            path: crate::instance::absolute(&target.path),
-            ..target.clone()
-        });
-        self.open_targets(
-            event_loop,
-            &targets.collect::<Vec<_>>(),
-            (&[], &[]),
-            None,
-            None,
-        );
+        for target in &mut targets {
+            target.path = crate::instance::absolute(&target.path);
+        }
+        self.open_targets(event_loop, targets, (&[], &[]), None, None);
     }
 
     /// 把 `targets` 和要比较的文件 `diffs` 开在合适的窗口里（窗口见 [`Self::window_for`]，要比较
@@ -155,12 +172,12 @@ impl Winc {
     pub(super) fn open_targets(
         &mut self,
         event_loop: &ActiveEventLoop,
-        targets: &[Target],
+        targets: Vec<Target>,
         (diffs, merges): (&[crate::cli::Diff], &[crate::cli::Merge]),
         mut token: Option<String>,
         answer: Option<std::sync::mpsc::Sender<bool>>,
     ) {
-        if let Some(open) = crate::cli::remote_open(targets) {
+        if let Some(open) = crate::cli::remote_open(&targets) {
             self.open_remote(event_loop, open, token);
             return;
         }
@@ -176,23 +193,25 @@ impl Winc {
                 targets.iter().map(file).collect()
             })
             .flatten();
-        let targets = mapped.as_deref().unwrap_or(targets);
-        let rights = diffs.iter().map(|diff| Target::path(diff.right.clone()));
-        let chosen: Vec<Target> = targets.iter().cloned().chain(rights).collect();
-        let key = match self.window_for(&chosen) {
-            Ok(key) => key,
-            Err(folder) => {
-                self.new_window_for_content(event_loop, folder, token.take(), true);
-                let Some(key) = self.active_key() else { return };
-                key
-            }
+        let mut targets = mapped.unwrap_or(targets);
+        let (first, others) = Self::split_folders(&mut targets);
+        let folder = first.map(|i| targets.remove(i).path);
+        let file = targets
+            .first()
+            .map(|target| target.path.as_path())
+            .or_else(|| diffs.first().map(|diff| diff.right.as_path()));
+        let key = match self.window_for(folder, file) {
+            Ok(key) => Some(key),
+            Err(folder) => self.new_window_for_content(event_loop, folder, token.take(), true),
         };
+        let Some(key) = key else { return };
         self.activate(key);
         if let Some(app) = self.by_key(key) {
             app.set_activation(token);
-            app.open_files_for_caller(targets, answer);
+            app.open_files_for_caller(&targets, answer);
             app.open_diffs(diffs);
             app.start_merges(merges);
         }
+        self.open_other_folders(key, others);
     }
 }

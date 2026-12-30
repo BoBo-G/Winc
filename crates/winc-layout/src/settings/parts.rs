@@ -11,9 +11,11 @@ pub enum SettingsPart {
     SearchField,
     /// 分类栏中的一项。
     Page(SettingsPage),
-    /// 名称后面的「恢复默认」，改过的项才有：点击后恢复默认。
+    /// 名称后的恢复按钮，只出现在改过的设置项上。
     Reset(Setting),
-    /// 字体名、格式化命令的输入框。
+    /// 输入有误或工具不可用时的提示图标。
+    Issue(Setting),
+    /// 字体名、数值、格式化命令等设置的输入框。
     Field(Setting),
     /// 字体输入框右端的下拉按钮。
     FontMenu(Setting),
@@ -90,6 +92,20 @@ pub enum SettingsPart {
 }
 
 impl SettingsLayout {
+    /// 名称旁的提示图标与恢复按钮随文字宽度定位。滚动、折叠或切换分栏后忽略移出原行的区域。
+    pub fn title_row(&self, setting: Setting, area: Rect) -> Option<Rect> {
+        let row = self.row(setting)?;
+        let clip = match &self.plugin_split {
+            Some(split) if split.detail.w > 0.0 => split.detail_body(),
+            Some(split) => split.content,
+            None => self.body,
+        };
+        (!self.revealing(row.row.y)
+            && area.intersect(clip.intersect(row.row)) == area
+            && (row.setting.heading_action() || area.right() <= row.control.x))
+            .then_some(row.row)
+    }
+
     /// 返回 `(x, y)` 处可点击的部件。落在控件之外时返回 `None`。
     pub fn part_at(&self, x: f32, y: f32, themes: &Themes) -> Option<SettingsPart> {
         if self.close.contains(x, y) {
@@ -113,14 +129,20 @@ impl SettingsLayout {
         if self.nav_body.contains(x, y)
             && let Some(&(page, _)) = self.pages.iter().find(|(_, r)| r.contains(x, y))
         {
-            return Some(SettingsPart::Page(page));
+            return self
+                .modules
+                .for_page(page, true)
+                .then_some(SettingsPart::Page(page));
         }
 
         if !self.body.contains(x, y) {
             return None;
         }
 
-        let row = self.rows.iter().find(|r| r.control.contains(x, y))?;
+        let row = self
+            .rows
+            .iter()
+            .find(|r| r.control.contains(x, y) && !self.revealing(r.row.y))?;
 
         match row.setting.control() {
             SettingControl::Font if font_menu_button(row.control).contains(x, y) => {
@@ -153,7 +175,7 @@ impl SettingsLayout {
                 } else if parts.plus.contains(x, y) {
                     Some(SettingsPart::Increase(row.setting))
                 } else {
-                    (row.setting.is_font_weight()).then_some(SettingsPart::Field(row.setting))
+                    Some(SettingsPart::Field(row.setting))
                 }
             }
             SettingControl::Themes => (0..THEME_CHOICES.len())

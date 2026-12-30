@@ -41,6 +41,15 @@ pub(crate) enum PageEvent {
     },
     /// 点击了 Markdown 中地址为该值的链接，该地址不是网页或邮件地址。
     ClickUrl(String),
+    /// 用户在选中文字的右键菜单中选择了页面附加的菜单项。
+    SelectionMenu {
+        /// 菜单项标识。
+        id: String,
+        /// 选中的文字。
+        text: String,
+        /// 文字所在节点的标识，没有时为空。
+        node: Option<String>,
+    },
     /// 用户改动了输入框 `id` 的文字，`value` 为改动后的文字。
     Input {
         /// 输入框标识。
@@ -48,12 +57,14 @@ pub(crate) enum PageEvent {
         /// 输入框的文字。
         value: crate::field::FieldValue,
     },
-    /// 用户把文件 `paths` 放到了输入框或容器 `id` 上。
+    /// 用户把文件 `paths` 和文件夹 `folders` 放到了输入框或容器 `id` 上。
     Drop {
         /// 节点标识。
         id: String,
         /// 本机的普通文件。
         paths: Vec<PathBuf>,
+        /// 本机的文件夹。
+        folders: Vec<PathBuf>,
     },
     /// 用户向输入框 `id` 粘贴了图片。
     Paste {

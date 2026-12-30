@@ -1,7 +1,14 @@
 //! 按语言给出命令的设置：格式化与修复命令（每种语言一条），语言服务器命令（每种语言一条或多条），
-//! 以及调试适配器命令（每个适配器一条）。
+//! 以及调试适配器的命令和按语言选择的类型。
 
 use super::*;
+
+impl Config {
+    /// 调试适配器的类型名能否用于 `debug.languages`。插件提供的名字可以含空格和标点。
+    pub fn valid_debug_adapter(name: &str) -> bool {
+        !name.is_empty() && name.trim() == name && !name.contains(char::is_control)
+    }
+}
 
 /// 「调试」一节的设置。
 pub(super) const DEBUG: &[Field] = &[
@@ -23,18 +30,55 @@ pub(super) const DEBUG: &[Field] = &[
         },
         write: |config| commands_json(&config.debug_adapters),
     },
+    Field {
+        key: "languages",
+        hint: Hint::Object,
+        read: |config, value, name, problems| {
+            read_language_tools(
+                value,
+                name,
+                &mut config.debug_languages,
+                problems,
+                |text, key, problems| {
+                    let Some(adapter) = text.filter(|s| Config::valid_debug_adapter(s)) else {
+                        problems.push(t!("config-debug-language-type", name = key));
+                        return None;
+                    };
+                    Some(adapter.to_owned())
+                },
+            )
+        },
+        write: |config| commands_json(&config.debug_languages),
+    },
 ];
 
 /// 把「语言 → 命令」的对象（`format.commands`、`format.fixCommands`）读入 `out`，无法理解的地方
 /// 记入 `problems`，文案中用 `name` 指代这一项。
 ///
 /// 命令去掉首尾空白，空字符串视为没写，自动选择工具。`false` 表示不用工具，读作 [`NO_TOOL`]。
-/// 两个键指向同一种语言时（如 `JSON` 和 `json`），按键名排序后靠后的一条生效。
 pub(super) fn read_commands(
     value: &Json,
     name: &str,
     out: &mut BTreeMap<String, String>,
     problems: &mut Problems,
+) {
+    read_language_tools(value, name, out, problems, |text, key, problems| {
+        let Some(command) = text else {
+            problems.push(t!("config-format-command-type", name = key));
+            return None;
+        };
+        (!command.is_empty()).then(|| command.to_owned())
+    });
+}
+
+/// 按语言选择命令或适配器。`false` 表示停用。两个键指向同一种语言时（如 `JSON` 和 `json`），
+/// 按键名排序后靠后的一条生效。
+fn read_language_tools(
+    value: &Json,
+    name: &str,
+    out: &mut BTreeMap<String, String>,
+    problems: &mut Problems,
+    read: fn(Option<&str>, &str, &mut Problems) -> Option<String>,
 ) {
     let Some(commands) = value.as_object() else {
         problems.push(t!("config-not-object", name = name));
@@ -45,17 +89,14 @@ pub(super) fn read_commands(
         let Some(id) = language_id(language, name, true, problems) else {
             continue;
         };
-        let command = match command.as_str().map(str::trim) {
-            Some("") => continue,
-            Some(command) => command.to_owned(),
-            None if command.as_bool() == Some(false) => NO_TOOL.to_owned(),
-            None => {
-                problems.push(t!(
-                    "config-format-command-type",
-                    name = format!("{name}.{language}")
-                ));
+        let command = if command.as_bool() == Some(false) {
+            NO_TOOL.to_owned()
+        } else {
+            let text = command.as_str().map(str::trim);
+            let Some(command) = read(text, &format!("{name}.{language}"), problems) else {
                 continue;
-            }
+            };
+            command
         };
         if out.insert(id, command).is_some() {
             let language = language.as_str();

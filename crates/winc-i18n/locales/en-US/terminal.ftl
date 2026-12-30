@@ -39,6 +39,14 @@ terminal-quoted-command = “{ $command }”
 terminal-command-failed = { $name } failed with exit code { $code } ({ $duration })
 terminal-command-finished = { $name } finished ({ $duration })
 terminal-command-copied = Command copied
+terminal-recent-dirs-placeholder = Filter recent directories…
+terminal-recent-dirs-count = { $count ->
+    [one] 1 directory
+   *[other] { $count } directories
+}
+terminal-recent-dirs-empty = No other recent directories in this terminal
+terminal-recent-dirs-busy = A program is running in the terminal
+terminal-recent-dirs-unavailable = No active terminal session
 terminal-output-restored = Output from the previous session
 terminal-no-failed-commands = No failed commands
 terminal-run-failed-diagnostic = Command failed: { $command }
@@ -123,6 +131,13 @@ terminal-run-confirm-detected = Winc generated this command from the project’s
 terminal-run-confirm-command = Command: { $command }
 terminal-run-confirm-cwd = Working directory: { $cwd }
 terminal-run-confirm-env = Environment variable: { $variable }
+terminal-run-confirm-env-file = Environment file: { $path }
+terminal-run-env-file-remote = This remote connection cannot securely pass variables from “{ $path }”
+terminal-run-env-file-outside = The environment file “{ $path }” must be inside the project folder
+terminal-run-env-file-read = Cannot read environment file “{ $path }”: { $error }
+terminal-run-env-file-encoding = Save the environment file “{ $path }” as UTF-8
+terminal-run-env-file-invalid = Invalid line { $line } in “{ $path }”. Use KEY=VALUE
+terminal-run-config-gone = Run configuration “{ $name }” was not found
 terminal-run-confirm-action = Run
 terminal-python-confirm = Load this project’s Python environment in terminals?
 terminal-python-confirm-detail = The environment is at { $path }. Once loaded, its programs run ahead of system commands with the same name. Load it only if you trust this project.

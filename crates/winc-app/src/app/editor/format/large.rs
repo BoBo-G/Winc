@@ -124,7 +124,7 @@ impl App {
                 transform,
             },
             save,
-            partial: false,
+            sections: None,
             started: Instant::now(),
             shown: false,
             cancel: cancel.clone(),
@@ -156,9 +156,10 @@ impl App {
         use_indent: Option<bool>,
     ) -> bool {
         let tab_width = self.editor.tab_width;
-        let Some(doc) = self.editor.document_mut(id) else {
+        let Some(index) = self.editor.index_of(id) else {
             return false;
         };
+        let doc = &mut self.editor.documents[index];
         if !doc.apply_formatted_large(expected_revision, formatted, line_ending) {
             return false;
         }
@@ -166,7 +167,9 @@ impl App {
             doc.use_indent(to_tabs, tab_width);
         }
         set_scroll_line(doc, 0.0);
-        if self.editor.active().map(|d| d.id) == Some(id) {
+        // 流式转换不留撤销记录，保存后也要保留修改过的预览标签。
+        self.keep_tab(index);
+        if self.editor.active == Some(index) {
             self.relayout();
             self.clamp_scroll();
             self.reset_blink();

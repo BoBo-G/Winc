@@ -249,17 +249,7 @@ impl App {
         if !self.table_at(x, y) {
             return false;
         }
-        let Some(scroll) = self
-            .editor
-            .active()
-            .and_then(|d| d.table.as_deref())
-            .map(|v| v.scroll)
-        else {
-            return false;
-        };
-        if let Some(super::TableHit::Column(col)) =
-            self.preview.table_layout.hit(x, y, scroll, false)
-        {
+        if let Some(super::TableHit::Column(col)) = self.preview.table_layout.hit(x, y, false) {
             self.toggle_table_filter(col);
             return true;
         }

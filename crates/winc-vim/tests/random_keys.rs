@@ -55,11 +55,20 @@ const NAMED: [Named; 16] = [
     Named::F(35),
 ];
 
-/// 返回常用的按键：命令表中出现的全部按键、数字、寄存器名、功能键与若干非 ASCII 字符。
-fn common_keys() -> Vec<Key> {
-    let mut keys: Vec<Key> = (ENTRIES.iter())
-        .flat_map(|entry| notation::parse(entry.keys))
-        .collect();
+/// 返回常用的按键：命令表中出现的全部按键、数字、寄存器名、功能键与若干非 ASCII 字符。`helix` 为
+/// 真时命令表是 Helix 键位的。
+fn common_keys(helix: bool) -> Vec<Key> {
+    let mut keys: Vec<Key> = if helix {
+        [Mods::NONE, Mods::CTRL, Mods::ALT]
+            .into_iter()
+            .flat_map(|mods| (' '..='~').map(move |c| Key::new(Code::Char(c), mods)))
+            .filter(|key| winc_vim::helix_defines(*key))
+            .collect()
+    } else {
+        (ENTRIES.iter())
+            .flat_map(|entry| notation::parse(entry.keys))
+            .collect()
+    };
     keys.extend(
         "0123456789\"-_+*/:.%=#azAZ!@ \u{301}中é😀"
             .chars()
@@ -138,7 +147,9 @@ fn check_state(vim: &Vim, host: &TestHost, context: &str) {
         _ if confirming => assert_eq!(host.groups, 1, "{context}：确认期间有一个撤销分组"),
         mode => {
             assert_eq!(host.groups, 0, "{context}：撤销分组已结束");
-            if mode == Mode::Normal {
+            if vim.is_helix() {
+                assert!(!host.selections().is_empty(), "{context}");
+            } else if mode == Mode::Normal {
                 // 普通模式：选区为空，光标在字符上（空行除外），不在末尾的空行上。
                 assert_eq!(selection, Selection::point(caret), "{context}");
                 let line = text.line_of(caret);
@@ -237,10 +248,11 @@ const SCRIPTS: &[&str] = &[
 
 /// 以种子 `seed` 生成 `steps` 个按键驱动状态机，核对不变量与撤销；返回单个按键的最长耗时与
 /// 核对过撤销、重做的命令数。
-fn drive(seed: u64, steps: usize, common: &[Key]) -> (Duration, usize) {
+fn drive(seed: u64, steps: usize, common: &[Key], helix: bool) -> (Duration, usize) {
     let mut rng = Rng(seed ^ 0xA5A5_5A5A);
     let mut host = TestHost::new(rng.pick(TEXTS));
     let mut vim = Vim::default();
+    vim.set_helix(helix);
     let mut shared = Shared::default();
     // 进入插入模式之前的文本：离开时撤销一次应回到这里。
     let mut insert_start: Option<String> = None;
@@ -250,7 +262,12 @@ fn drive(seed: u64, steps: usize, common: &[Key]) -> (Duration, usize) {
     let mut script: std::collections::VecDeque<Key> = std::collections::VecDeque::new();
     let mut slowest = Duration::ZERO;
     let mut verified = 0;
-    let undo_key = |key: Key| key == Key::char('u') || key == Key::ctrl('r');
+    let redo = if helix {
+        Key::char('U')
+    } else {
+        Key::ctrl('r')
+    };
+    let undo_key = |key: Key| key == Key::char('u') || key == redo;
 
     for step in 0..steps {
         // 偶尔由宿主改动选区，模拟鼠标与应用的命令；其中一部分是多个光标。
@@ -366,16 +383,18 @@ fn drive(seed: u64, steps: usize, common: &[Key]) -> (Duration, usize) {
 
 #[test]
 fn random_keys_keep_the_state_machine_consistent() {
-    let common = common_keys();
+    let (common, helix) = (common_keys(false), common_keys(true));
     let seeds = std::env::var("WINC_VIM_SEEDS")
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(20);
     let (mut slowest, mut verified) = (Duration::ZERO, 0);
     for seed in 0..seeds {
-        let (time, count) = drive(seed, 1_500, &common);
-        slowest = slowest.max(time);
-        verified += count;
+        for (keys, on) in [(&common, false), (&helix, true)] {
+            let (time, count) = drive(seed, 1_500, keys, on);
+            slowest = slowest.max(time);
+            verified += count;
+        }
     }
     // 次数与生成的文本都有上限：任何一个按键都在有限的时间内处理完。
     // 回放的时间上限是两秒，达到上限的按键略多于此。

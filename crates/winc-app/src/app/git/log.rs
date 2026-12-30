@@ -19,6 +19,7 @@ mod load;
 pub(crate) mod menus;
 mod parts;
 mod picked;
+mod references;
 mod repository;
 mod select;
 pub(crate) use select::{LogChoice, LogChoices};
@@ -34,7 +35,7 @@ pub(in crate::app) use file_diff::{
 pub(crate) use frame::LogFrame;
 pub(crate) use tree::FILES_TITLE;
 
-pub(crate) use branches::{BRANCH_ROW, BranchRow, PanelFold, name_matches};
+pub(crate) use branches::{BRANCH_ROW, BranchRow, LogBranchRow, PanelFold, name_matches};
 pub(crate) use columns::{
     AUTHOR_PAD, AVATAR_W, LogColumn, SUBJECT_MIN, author_fit, log_author_width,
 };
@@ -296,6 +297,12 @@ pub(crate) fn history_title(path: &Path) -> String {
 
 /// 后台返回的结果。
 enum Loaded {
+    /// 多仓库日志中未激活的仓库所提供的分支和标签。
+    RepositoryRefs {
+        root: PathBuf,
+        cancel: Cancel,
+        result: Result<references::RepositoryRefs, String>,
+    },
     /// 远端单文件按需查找所属 Git 仓库的结果。
     HistoryRoot {
         path: PathBuf,
@@ -304,7 +311,8 @@ enum Loaded {
     },
     Choices {
         cancel: Cancel,
-        result: Result<Vec<String>, String>,
+        items: Vec<LogChoice>,
+        error: Option<String>,
     },
     /// 「转到提交号、分支或标签」的解析结果：完整的提交号，以及它是否在不筛选的日志中。
     GoTo {
@@ -596,9 +604,11 @@ pub(crate) struct LogState {
     /// 标题栏各个筛选下拉的宽度过渡：换了筛选条件、文字变长变短时宽度缓动，旧文字淡出、新文字
     /// 淡入，与状态栏右侧各项相同。
     pub(crate) pills: crate::app::StatusMotion<LogPill>,
+    /// 多仓库分支面板的加载和折叠状态。
+    ref_trees: references::RefTrees,
     /// 分支面板各行的缓存（见 [`App::log_branch_rows`]）：引用版本号、搜索（`needle` 处理过）
     /// 与共享的排好各行，每帧零拷贝命中。
-    pub(super) branch_rows: std::cell::RefCell<branches::BranchRowsCache>,
+    branch_rows: std::cell::RefCell<Option<branches::BranchRowsCache>>,
     /// 分支面板打开、关闭的过渡：开始时露出的比例与时钟。
     pub(in crate::app) branches_motion: Option<(f32, crate::app::Clock)>,
     /// 提交详情栏打开、关闭的过渡：开始时露出的比例与时钟。
@@ -753,6 +763,7 @@ impl Default for LogState {
             branch_fold: None,
             branches_motion: None,
             details_motion: None,
+            ref_trees: Default::default(),
             branch_rows: Default::default(),
             pills: Default::default(),
             waiting: None,
@@ -972,16 +983,13 @@ impl App {
                 }
             }
             LogTarget::BranchRow(i) => self.press_log_branch_row(i),
-            LogTarget::StarBranch(i) => {
-                if let Some(index) = self.log_branch_index(i) {
-                    self.toggle_favorite_branch(index);
-                }
-            }
+            LogTarget::StarBranch(i) => self.toggle_log_favorite(i),
             LogTarget::ClearFilters => {
                 self.git.log.filter.set_text("");
                 self.change_log_query(|q| {
                     q.text.clear();
                     q.branches.clear();
+                    q.repository_branches.clear();
                     q.branch_scope = BranchScope::All;
                     q.authors.clear();
                     q.pin = None;
@@ -1232,23 +1240,21 @@ impl App {
 
     /// 签出提交引用：本地或远程分支复用分支签出逻辑，当前分支不操作，标签先确认进入分离 `HEAD`。
     pub(in crate::app) fn checkout_ref(&mut self, reference: &Ref) {
-        let same = self.active_log_root() == self.git.root.as_deref();
         match reference {
             Ref::Head(_) | Ref::Detached => {}
+            _ if !self.follow_log_root() => {}
             Ref::Branch(name) | Ref::Remote(name) => {
                 let is_remote = matches!(reference, Ref::Remote(_));
-                if same
-                    && let Some(branch) = self
-                        .git
-                        .branches
-                        .iter()
-                        .find(|b| b.remote == is_remote && b.name == *name)
-                        .cloned()
+                if let Some(branch) = self
+                    .git
+                    .branches
+                    .iter()
+                    .find(|b| b.remote == is_remote && b.name == *name)
+                    .cloned()
                 {
                     self.run_branch_op(crate::app::git::branch::BranchOp::Checkout, branch);
                     return;
                 }
-                self.follow_log_root();
                 let target = name.clone();
                 self.git_operate(
                     t!("git-op-checkout", name = target.as_str()),
@@ -1256,7 +1262,6 @@ impl App {
                 );
             }
             Ref::Tag(name) => {
-                self.follow_log_root();
                 self.confirm_log(LogConfirmed::CheckoutTag(name.clone()));
             }
         }

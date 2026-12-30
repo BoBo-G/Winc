@@ -427,6 +427,7 @@ impl Action {
             ShowDebugPanel => "xianshitiaoshimianban xstsmb",
             SendHttpRequest => "fasongqingqiu fsqq",
             ClearTerminal => "zhongduanqingchu zdqc qingchu qc",
+            TerminalRecentDirs => "zhongduanzhuandaozuijinshiyongdemulu zdzdzjsydml mulu ml",
             TerminalCopy => "zhongduanfuzhi zdfz fuzhi fz",
             TerminalPaste => "zhongduanzhantie zdzt zhantie zt",
             NewTerminal => "xinjianzhongduan xjzd",

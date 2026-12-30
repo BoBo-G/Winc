@@ -23,6 +23,44 @@ fn drag_row(app: &mut App, from: usize, to: usize) {
     app.on_mouse_move(x + 10.0, to_y);
 }
 
+/// 拖到后台窗格的 Markdown 正文时，只修改落点文档。只读时打开文件，保留原选区。
+#[test]
+fn dropping_on_background_markdown_only_edits_a_writable_target() {
+    let dir = drag_folder("drag-markdown-pane");
+    let mut app = app_with(&dir.join("a.txt"), false);
+    let left = app.editor.panes.focused;
+    let original = app.editor.active().unwrap().id;
+    app.open_path_beside(&dir.join("notes.md"));
+    app.set_preview_mode(winc_editor::PreviewMode::Source);
+    let notes = app.editor.active().unwrap().id;
+    let drop_on_notes = |app: &mut App, name: &str| {
+        app.focus_pane(left);
+        paint(app);
+        let right = app.panes.rects[1].editor;
+        let (x, y) = tree_row_center(app, row_of(app, name));
+        app.on_mouse_move(x, y);
+        app.on_mouse_down(MouseButton::Left);
+        app.on_mouse_move(right.x + right.w / 2.0, right.y + right.h / 2.0);
+        app.on_mouse_up(MouseButton::Left);
+    };
+    drop_on_notes(&mut app, "short.rs");
+    let doc = app.editor.active().unwrap();
+    assert_eq!(doc.id, notes);
+    assert!(doc.text().substring(0, 64).contains("](short.rs)"));
+    assert!(!app.editor.document(original).unwrap().is_dirty());
+
+    app.editor.set_all_locked(true);
+    let selection = winc_core::Selection::new(0, 2);
+    app.editor.active_mut().unwrap().selection = selection;
+    drop_on_notes(&mut app, "Cargo.toml");
+    assert_eq!(app.editor.document(notes).unwrap().selection, selection);
+    assert_eq!(
+        app.editor.active().unwrap().path,
+        Some(app.editor.root().unwrap().join("Cargo.toml"))
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn dragging_a_file_onto_a_folder_moves_it_and_its_tab_follows() {
     let dir = drag_folder("drag-move");

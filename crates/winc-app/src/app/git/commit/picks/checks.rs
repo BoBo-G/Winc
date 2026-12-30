@@ -65,11 +65,13 @@ impl Checks {
         }
     }
 
-    /// `entries` 中只勾上文件 `path`。原来的勾选保留到提交成功，其间单独改动的勾选一并记入。
-    pub(in crate::app::git) fn narrow(&mut self, entries: &[Entry], path: &Path) {
+    /// `entries` 中只勾上 `paths` 里的文件（为空时全部取消勾选）。原来的勾选保留到提交成功，
+    /// 其间单独改动的勾选一并记入。
+    pub(in crate::app::git) fn narrow(&mut self, entries: &[Entry], paths: &[PathBuf]) {
         let kept = (self.kept.take()).unwrap_or_else(|| Box::new(self.clone()));
+        let wanted: HashSet<&PathBuf> = paths.iter().collect();
         for entry in entries {
-            self.set(&entry.path, entry.path == path);
+            self.set(&entry.path, wanted.contains(&entry.path));
         }
         self.kept = Some(kept);
     }

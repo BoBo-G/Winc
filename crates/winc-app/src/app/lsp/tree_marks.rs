@@ -127,6 +127,9 @@ impl App {
             );
         }
 
+        // 代码框拼成的文档没有对应的文件，不计入。
+        open_docs.extend(self.editor.hidden.iter().map(|doc| doc.id));
+
         // 2. 后台 LSP 诊断（仅补充未打开文档，已打开文档已在步骤 1 汇总）。
         let hub = self.lsp_hub();
         let hub = hub.borrow();

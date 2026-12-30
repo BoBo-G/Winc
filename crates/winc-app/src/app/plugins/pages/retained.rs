@@ -41,6 +41,14 @@ impl Slot {
         self.state.get().map(Box::as_ref)
     }
 
+    /// 当前的文字及其版本号，尚未编辑的初值没有版本号。
+    pub(in crate::app) fn text(&self) -> (&str, Option<u64>) {
+        match (self.active(), &self.value) {
+            (Some(input), _) => (input.field.text(), Some(input.revision)),
+            (None, value) => (value.as_ref().map_or("", |value| value.as_str()), None),
+        }
+    }
+
     /// 仅借用已经分配的编辑状态。
     pub(super) fn active_mut(&mut self) -> Option<&mut PageField> {
         self.state.get_mut().map(Box::as_mut)

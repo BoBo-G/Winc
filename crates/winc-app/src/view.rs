@@ -34,6 +34,7 @@ mod dialog;
 mod diff;
 mod drag;
 mod editor;
+pub(crate) use editor::glyphs::resolved_token_style;
 mod fields;
 mod find_bar;
 mod git;
@@ -931,8 +932,7 @@ fn action_colours(p: &Palette, role: ButtonRole, enabled: bool, hovered: bool) -
         (_, false, _) => (p.hover, p.text_dim),
         (ButtonRole::Primary, true, false) => (p.accent_fill, p.text_on_accent),
         (ButtonRole::Primary, true, true) => (p.accent_fill.alpha(0.85), p.text_on_accent),
-        (ButtonRole::PrimaryDestructive, true, false) => (p.error, p.text_on_accent),
-        (ButtonRole::PrimaryDestructive, true, true) => (p.error.alpha(0.85), p.text_on_accent),
+        (ButtonRole::PrimaryDestructive, true, _) => (p.danger_fill(hovered), p.text_on_accent),
         (ButtonRole::Normal, true, false) => (p.hover, p.text),
         (ButtonRole::Normal, true, true) => (p.selected_inactive, p.text),
         (ButtonRole::Destructive, true, false) => (p.hover, p.error),
@@ -1115,7 +1115,12 @@ fn draw_scrollbar(
     scroll: f32,
     content: f32,
 ) -> ThumbLook {
-    let thumb = scrollbar_thumb(track, scroll, content);
+    let extra = match area {
+        ScrollArea::Editor => app.layout.scrollbar_extra,
+        _ => 0.0,
+    };
+    let thumb = scrollbar_thumb(track, scroll, content)
+        .map(|thumb| Rect::new(thumb.x - extra, thumb.y, thumb.w + extra, thumb.h));
     let look = app.scrollbar_look(area, owner, scroll, thumb.map(|_| track));
 
     if let Some(thumb) = thumb {
@@ -1124,8 +1129,8 @@ fn draw_scrollbar(
     look
 }
 
-/// 绘制滚动条的滑块：平时宽 6 逻辑像素（`SCROLLBAR_THUMB`），悬停或拖动时随 `look.heat`
-/// 向内侧平滑加宽至 `SCROLLBAR_THUMB_ACTIVE`（9 逻辑像素），仍在 `SCROLLBAR_HIT` 热区内。
+/// 绘制滚动条的滑块：悬停或拖动时随 `look.heat` 向内侧平滑加宽，加宽的量为
+/// `SCROLLBAR_THUMB_ACTIVE` 与 `SCROLLBAR_THUMB` 之差，仍在滚动条的热区内。
 fn draw_thumb(frame: &mut Frame<'_>, p: &Palette, thumb: Rect, look: ThumbLook) {
     if look.opacity <= 0.0 {
         return;
@@ -1136,7 +1141,7 @@ fn draw_thumb(frame: &mut Frame<'_>, p: &Palette, thumb: Rect, look: ThumbLook) 
     } else {
         Rect::new(thumb.x, thumb.y - grow, thumb.w, thumb.h + grow)
     };
-    let radius = (winc_theme::SCROLLBAR_THUMB + grow) / 2.0;
+    let radius = thumb.w.min(thumb.h) / 2.0;
     frame.rounded(thumb, radius, look.color(p.scrollbar, p.scrollbar_active));
 }
 

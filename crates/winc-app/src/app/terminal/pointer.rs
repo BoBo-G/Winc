@@ -1,8 +1,8 @@
 //! 终端里的鼠标：选字、滚轮翻回滚缓冲，以及程序要了鼠标时上报给它。
 //!
 //! 程序开了鼠标上报（全屏程序）时，按键、拖动、滚轮都编码后发给程序；按住 ⇧ 时仍然由
-//! 终端自己选字。没开时：单击拖动按字选、双击选词、三击选行，⇧ 单击扩展选区，⌥ 单击移动 shell
-//! 的光标；滚轮在主屏上滚动回滚缓冲，在备用屏上（分页器）换成 ↑ ↓。
+//! 终端自己选字。没开时：单击拖动按字选、双击选词、三击选行，⇧ 单击扩展选区，⌥ 拖动选矩形
+//! 区域，⌥ 单击移动 shell 的光标；滚轮在主屏上滚动回滚缓冲，在备用屏上（分页器）换成 ↑ ↓。
 
 use winit::event::MouseButton;
 
@@ -111,6 +111,7 @@ impl App {
         let tab = self.terminal.tab()?;
         let picked = tab
             .selection_range()
+            .map(|range| (range.from, range.to))
             .filter(|(from, to)| from.line == to.line && (*from..*to).contains(&point));
         let (mut from, mut to) = picked.or_else(|| tab.word_at(point))?;
         if picked.is_none() && from.line == to.line {
@@ -129,7 +130,7 @@ impl App {
             .filter_map(|l| {
                 let start = if l == from.line { from.col } else { 0 };
                 let end = if l == to.line { to.col } else { usize::MAX };
-                Some(cells_text(tab.line(l)?, start, end).trim_end().to_owned())
+                Some(cells_text(tab.line(l)?, start, end).trim_end())
             })
             .collect();
         // 终端的词包含 `.`、`:` 等，句末的标点不参与查询。
@@ -288,9 +289,6 @@ impl App {
         if button != MouseButton::Left || self.terminal_block_click(x, y) {
             return;
         }
-        if self.pointer.modifiers.alt_key() && self.move_shell_cursor(x, y) {
-            return;
-        }
         // ⇧ 单击：保留选区起点，把终点移到点击处，之后可以继续拖动。
         // 程序开启了鼠标上报时，按住 ⇧ 是绕过上报来新建选区，不沿用上一次的起点。
         if self.pointer.modifiers.shift_key()
@@ -303,11 +301,13 @@ impl App {
             return;
         }
         let unit = match self.click_count(x, y) {
+            _ if self.pointer.modifiers.alt_key() => Unit::Block,
             1 => Unit::Char,
             2 => Unit::Word,
             _ => Unit::Line,
         };
-        let Some(anchor) = self.terminal_point(x, y, unit == Unit::Char) else {
+        let between = matches!(unit, Unit::Char | Unit::Block);
+        let Some(anchor) = self.terminal_point(x, y, between) else {
             return;
         };
         if let Some(tab) = self.terminal.tab_mut() {
@@ -334,7 +334,7 @@ impl App {
                     .terminal
                     .tab()
                     .and_then(|t| t.selection)
-                    .is_some_and(|s| s.unit == Unit::Char);
+                    .is_some_and(|s| matches!(s.unit, Unit::Char | Unit::Block));
                 if let Some(head) = self.terminal_point(x, y, between)
                     && let Some(selection) =
                         self.terminal.tab_mut().and_then(|t| t.selection.as_mut())
@@ -371,16 +371,16 @@ impl App {
         self.fetch_terminal_history();
     }
 
-    /// ⌥ 单击：发送相应次数的方向键，把 shell 的光标移到点击处；已处理时返回真。
+    /// ⌥ 单击：发送相应次数的方向键，把 shell 的光标移到点击处。
     ///
     /// 仅在光标确定位于输入行时生效：有 shell 集成、最后一个块尚未运行、点击处与光标同行。软换行的
     /// 输入和提示符不做特殊处理，方向键越界时由 shell 忽略。
-    fn move_shell_cursor(&mut self, x: f32, y: f32) -> bool {
+    fn move_shell_cursor(&mut self, x: f32, y: f32) {
         let Some(point) = self.terminal_point(x, y, true) else {
-            return false;
+            return;
         };
         let Some(tab) = self.terminal.tab() else {
-            return false;
+            return;
         };
         let at_prompt = tab
             .blocks
@@ -392,10 +392,10 @@ impl App {
             || tab.ended.is_some()
             || point.line != line
         {
-            return false;
+            return;
         }
         let Some(row) = tab.rows.get(usize::from(tab.cursor.row)) else {
-            return false;
+            return;
         };
         let (key, count) = input::cursor_steps(&row.text, usize::from(tab.cursor.col), point.col);
         let (modes, keyboard) = (tab.modes, tab.keyboard);
@@ -404,7 +404,6 @@ impl App {
             input::encode(key, input::Mods::default(), modes, keyboard, &mut bytes);
         }
         self.terminal_input(bytes);
-        true
     }
 
     /// 没按键时在网格上移动：程序要了所有移动（1003）时上报，同一格里不重复报。
@@ -421,7 +420,7 @@ impl App {
         }
     }
 
-    /// 松开鼠标键：上报松开；选字时什么也没选上（单击）就清掉选区。
+    /// 松开鼠标键：上报松开；选字时什么也没选上（单击）就清掉选区，⌥ 单击时移动 shell 的光标。
     pub(in crate::app) fn terminal_mouse_up(&mut self) {
         match self.pointer.drag {
             Drag::TerminalMouse(button) => {
@@ -431,7 +430,11 @@ impl App {
                 if let Some(tab) = self.terminal.tab_mut()
                     && tab.selection_range().is_none()
                 {
-                    tab.selection = None;
+                    let picked = tab.selection.take();
+                    if picked.is_some_and(|s| s.unit == Unit::Block && s.anchor == s.head) {
+                        let (x, y) = self.pointer.mouse;
+                        self.move_shell_cursor(x, y);
+                    }
                 } else if self.config.terminal_copy_on_select == Some(true) {
                     self.terminal_copy(false);
                 }

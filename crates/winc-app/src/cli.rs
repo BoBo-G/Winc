@@ -32,6 +32,13 @@ impl Target {
     pub fn path(path: PathBuf) -> Self {
         Self { path, pos: None }
     }
+
+    /// 本机目录和项目文件都按目录分配窗口。
+    pub(crate) fn opens_folder(&self) -> bool {
+        !winc_backend::is_remote(&self.path)
+            && (winc_config::project_kind(&self.path).is_some()
+                || winc_backend::fs::is_dir(&self.path))
+    }
 }
 
 /// 命令行上要比较的两个文件（`-d`、`--diff`）。
@@ -86,11 +93,16 @@ pub struct Args {
 }
 
 impl Args {
-    /// 是否为一次性的临时打开（`--wait` 或读取标准输入）。
+    /// 是否可转交给正在运行的 winc。`--wait` 只能交给发起请求的内置终端所属的进程。
+    pub fn can_forward(&self, has_owner: bool) -> bool {
+        !self.new_instance && !self.stdin && (!self.wait || has_owner)
+    }
+
+    /// 由本进程打开时是否为临时窗口，不恢复或写回上次的现场。
     ///
-    /// 临时打开不恢复上次的现场，也不修改已保存的现场。
+    /// 只比较文件时使用临时窗口；同时打开目录或文件时，差异标签随它们一起打开。
     pub fn one_off(&self) -> bool {
-        self.wait || self.stdin
+        self.wait || self.stdin || (self.targets.is_empty() && !self.diffs.is_empty())
     }
 }
 
@@ -217,12 +229,19 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
         }
         parsed.targets.push(target);
     }
-    if let Some(distro) = &distro {
+    if cfg!(windows) || distro.is_some() {
+        let single = !parsed.add
+            && !parsed.one_off()
+            && parsed.diffs.is_empty()
+            && parsed.merges.is_empty()
+            && parsed.targets.len() == 1;
         let local = parsed.targets.iter_mut();
         for target in local.filter(|t| !winc_backend::is_remote(&t.path)) {
             let path = std::mem::take(&mut target.path);
-            target.path = winc_editor::wsl::from_distro(distro, path);
+            target.path = wsl_target(path, distro.as_deref(), single && target.pos.is_none());
         }
+    }
+    if let Some(distro) = &distro {
         let diffs = (parsed.diffs.iter_mut()).flat_map(|d| [&mut d.left, &mut d.right]);
         let merges = (parsed.merges.iter_mut())
             .flat_map(|m| [&mut m.ours, &mut m.theirs, &mut m.base, &mut m.result]);
@@ -244,6 +263,39 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Args, String> {
         return Err(format!("{}\n\n{}", t!("cmd-cli-wait-needs-file"), usage()));
     }
     Ok(parsed)
+}
+
+/// 单独打开 WSL 目录时，在转交其他窗口或查找本机现场之前确定连接目标。
+/// 单个文件仍保留共享路径，由已有的项目窗口决定是否通过连接打开。
+fn wsl_target(path: PathBuf, distro: Option<&str>, folder: bool) -> PathBuf {
+    let path = if let Some(distro) = distro {
+        // 启动脚本用末尾的斜杠标记已在发行版中确认的目录，无需经 Windows 共享访问。
+        if folder
+            && let Some(dir) = path.to_str()
+            && dir.starts_with('/')
+            && dir.ends_with('/')
+            && let Some(target) = winc_backend::Target::wsl(distro)
+        {
+            let root = winc_backend::virtual_path(&target, b"/");
+            if let Some(folder) = winc_backend::resolve(&root, dir) {
+                return folder;
+            }
+        }
+        winc_editor::wsl::from_distro(distro, path)
+    } else {
+        path
+    };
+    // 直接调用 winc.exe 时没有脚本标记。先解析相对路径，避免将 WSL 中的 `.` 当作本机目录。
+    if folder && cfg!(windows) {
+        let absolute = crate::instance::absolute(&path);
+        if let Some(place) = winc_editor::wsl::locate(&absolute)
+            && let Some((_, _, root)) = place.remote_folder()
+            && winc_backend::fs::is_dir(&absolute)
+        {
+            return root;
+        }
+    }
+    path
 }
 
 /// 命令行启动脚本传给程序的标记，见 [`Args::launcher`]。
@@ -393,7 +445,7 @@ fn ssh(url: &str) -> Option<Target> {
     })
 }
 
-/// 命令行上 `ssh://` 参数要打开的远端项目。
+/// 命令行指定的远端项目，包括 WSL 目录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteOpen {
     /// 连接目标。
@@ -404,7 +456,7 @@ pub struct RemoteOpen {
     pub files: Vec<Target>,
 }
 
-/// 返回命令行目标中的远端项目；没有 `ssh://` 参数时返回 `None`。
+/// 返回命令行目标中的远端项目，没有远端目标时返回 `None`。
 ///
 /// 远端路径在连接之前分不出目录和文件，按写法区分：带行号的、位于另一个参数之下的是文件，
 /// 其余的是目录（只有一个）。只给出文件时，第一个文件所在的目录作为项目。

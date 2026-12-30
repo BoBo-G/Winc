@@ -337,8 +337,11 @@ fn first_edit_goes_to_the_requested_file_in_its_saved_encoding() {
     crate::open_targets(&mut editor, &args);
     assert!(crate::open_session_folder(&mut editor, &session));
     restore_at_launch(&mut editor, Some(&session), None);
-    assert!(editor.documents[1].is_pending());
-    let doc = editor.active_mut().unwrap();
+    let mut app = App::for_test(editor, winc_config::Config::default());
+    app.load_at_launch(Vec::new(), None);
+    app.poll_loads();
+    assert!(app.editor.documents[1].is_pending());
+    let doc = app.editor.active_mut().unwrap();
     doc.execute(winc_editor::Command::Insert("中".into()), 20, 4);
     doc.save().unwrap();
     let gbk = winc_editor::Encoding::from_key("GBK").unwrap();

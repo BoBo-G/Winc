@@ -4,7 +4,7 @@ use super::file_pages::{FilePage, names_ignore_case};
 use super::*;
 use cpui_render::Rect;
 use winc_config::plugin::glob_matches;
-use winc_editor::{Document, DocumentId, PreviewMode};
+use winc_editor::{Document, DocumentId, PreviewKind, PreviewMode};
 
 /// 页面打开时的源文档身份。
 #[derive(Clone, Debug)]
@@ -104,11 +104,7 @@ impl Entry {
                 .map_or(doc.can_preview(), |id| providers.contains(id))
             {
                 selected = choice;
-                mode = match saved {
-                    "split" => PreviewMode::Split,
-                    "preview" => PreviewMode::Preview,
-                    _ => PreviewMode::Source,
-                };
+                mode = crate::app::preview::images::saved_preview_mode(saved);
             }
         }
         Self {
@@ -221,6 +217,23 @@ impl App {
         }
     }
 
+    fn release_preview_entry(&mut self, id: u64) {
+        self.close_preview(id);
+        // 插件显示时源文档始终处于代码视图。隐藏前把此标签的实际视图交还给文档。
+        if let Some(entry) = self
+            .plugins
+            .as_mut()
+            .and_then(|p| p.previews.entries.remove(&id))
+            && entry.selected.is_some()
+            && entry.source.language == "markdown"
+            && let Some(doc) = self.editor.document_mut(DocumentId(id))
+            && doc.preview_kind() == Some(PreviewKind::Markdown)
+            && doc.preview_mode() != entry.mode
+        {
+            doc.set_preview_mode(entry.mode);
+        }
+    }
+
     /// 声明更新后按新条件重新匹配。
     pub(super) fn reset_preview_pages(&mut self) {
         while let Some(id) = self
@@ -228,10 +241,7 @@ impl App {
             .as_ref()
             .and_then(|p| p.previews.entries.keys().next().copied())
         {
-            self.close_preview(id);
-            if let Some(p) = &mut self.plugins {
-                p.previews.entries.remove(&id);
-            }
+            self.release_preview_entry(id);
         }
     }
 
@@ -270,17 +280,20 @@ impl App {
                 .then_some(id)
         });
         if let Some(id) = obsolete {
-            self.close_preview(id);
-            if let Some(p) = &mut self.plugins {
-                p.previews.entries.remove(&id);
-            }
+            self.release_preview_entry(id);
             return self.prepare_preview();
         }
         let Some(d) = current.filter(|d| !p.previews.entries.contains_key(&d.id.0) && eligible(d))
         else {
             return;
         };
-        let entry = Entry::resolve(d, &p.active, &self.state);
+        let mut entry = Entry::resolve(d, &p.active, &self.state);
+        // 未命名的 Markdown 也跟随与磁盘文件相同的上次选择。
+        if self.has_fixed_markdown_view(d)
+            || (d.path.is_none() && d.preview_kind() == Some(PreviewKind::Markdown))
+        {
+            entry.mode = d.preview_mode();
+        }
         let mode = if entry.selected.is_some() {
             PreviewMode::Source
         } else {
@@ -342,30 +355,24 @@ impl App {
         self.activate_page(&plugin, tab, true);
     }
 
-    /// 记录选择并将插件预览的源文档保持在文本模式。
-    pub(in crate::app) fn set_plugin_preview_mode(&mut self, mode: PreviewMode) -> bool {
-        let Some(e) = self.placement().filter(|e| !e.providers.is_empty()) else {
-            return false;
-        };
-        let pattern = e.pattern.clone();
-        let provider = e.selected.clone();
-        let plugin = provider.is_some();
-        let id = e.source.doc;
-        let saved = match mode {
-            PreviewMode::Source => "source",
-            PreviewMode::Split => "split",
-            PreviewMode::Preview => "preview",
-        };
-        self.update_state(move |s| s.set_preview_default(pattern, provider, saved));
-        if let Some(e) = self
+    /// 插件预览的源文档保持在文本模式，返回要记住的匹配条件和提供者。
+    pub(in crate::app) fn set_plugin_preview_mode(
+        &mut self,
+        mode: PreviewMode,
+    ) -> Option<(String, Option<FilePage>)> {
+        let id = self.editor.active()?.id.0;
+        let entry = self
             .plugins
-            .as_mut()
-            .and_then(|p| p.previews.entries.get_mut(&id.0))
-        {
-            e.mode = mode;
-            e.focused = false;
-        }
-        if plugin {
+            .as_mut()?
+            .previews
+            .entries
+            .get_mut(&id)
+            .filter(|e| !e.providers.is_empty())?;
+        entry.mode = mode;
+        entry.focused = false;
+        let pattern = entry.pattern.clone();
+        let provider = entry.selected.clone();
+        if provider.is_some() {
             self.preview.markdown.focused = false;
             self.preview.table_layout.focused = false;
             if let Some(doc) = self.editor.active_mut()
@@ -379,7 +386,7 @@ impl App {
         } else {
             self.set_preview_mode(mode);
         }
-        true
+        Some((pattern, provider))
     }
 
     /// 切换到菜单打开时指定的提供者，匹配条件变化后不再执行。
@@ -392,6 +399,25 @@ impl App {
         }
         let Some(e) = self.placement() else { return };
         let id = e.source.doc.0;
+        let selected = choice.map(|(p, id)| (p.to_owned(), id.to_owned()));
+        if self
+            .editor
+            .active()
+            .is_some_and(|d| self.has_fixed_markdown_view(d))
+        {
+            // 固定视图时只持久化用户选择的提供者，保留之前记住的视图。
+            let pattern = e.pattern.clone();
+            let provider = selected.clone();
+            self.update_state(move |s| {
+                let saved = s
+                    .preview_default(&pattern)
+                    .map(|(_, mode)| mode)
+                    .or_else(|| s.preview_modes.get("markdown").map(String::as_str))
+                    .unwrap_or("source")
+                    .to_owned();
+                s.set_preview_default(pattern, provider, &saved);
+            });
+        }
         let mode = match self.display_mode() {
             Some(PreviewMode::Preview) => PreviewMode::Preview,
             _ => PreviewMode::Split,
@@ -402,7 +428,7 @@ impl App {
             .as_mut()
             .and_then(|p| p.previews.entries.get_mut(&id))
         {
-            e.selected = choice.map(|(p, id)| (p.to_owned(), id.to_owned()));
+            e.selected = selected;
         }
         self.choose_preview_mode(mode);
         if let Some((plugin, _)) = choice {

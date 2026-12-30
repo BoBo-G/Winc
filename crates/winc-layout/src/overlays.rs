@@ -196,19 +196,12 @@ impl PickerParts {
     }
 }
 
-/// 查找条的宽度（逻辑像素）。
-///
-/// 按 `SearchParts::new` 的排布，三个选项开关和四个按钮占用后，查找文字区域（含右端的匹配计数）
-/// 宽 243 像素。
-pub const SEARCH_WIDTH: f32 = 512.0;
+/// 查找条的最大宽度（逻辑像素）。
+pub const SEARCH_WIDTH: f32 = 408.0;
+/// 浮层内边距，包含输入框的聚焦描边。
+pub const SEARCH_PAD: f32 = 6.0;
 
-/// 查找条中各部件的位置，绘制和点击判断共用。
-///
-/// 第一行依次是：展开按钮、查找文字（右端是匹配计数）、三个选项开关、竖线、上一个、下一个、
-/// 「只显示匹配的行」、关闭。
-///
-/// 展开时有第二行：替换文字、「替换」「全部替换」两个按钮。收起时第二行的部件尺寸为 0。
-///
+/// 查找、替换框与侧栏搜索共用框内按钮的布局。窄窗格中工具栏换行。
 /// 查找或替换文字有多行时，所在的一行随之增高，按钮留在这一行的顶部。
 #[derive(Debug, Clone, Copy)]
 pub struct SearchParts {
@@ -216,16 +209,16 @@ pub struct SearchParts {
     pub expand: Rect,
     /// 搜索历史下拉按钮。
     pub history: Rect,
-    /// 查找文字和匹配计数所在的区域。
+    /// 查找输入框，含匹配计数、历史和选项。
     pub field: Rect,
+    /// 框内可用于查询和匹配计数的部分。
+    pub query: Rect,
     /// 「区分大小写」开关。
     pub case_toggle: Rect,
     /// 「全字匹配」开关。
     pub word_toggle: Rect,
     /// 「使用正则表达式」开关。
     pub regex_toggle: Rect,
-    /// 选项开关和翻页按钮之间的竖线。
-    pub divider: Rect,
     /// 「上一个匹配」按钮。
     pub prev: Rect,
     /// 「下一个匹配」按钮。
@@ -236,7 +229,7 @@ pub struct SearchParts {
     pub dock: Rect,
     /// 关闭按钮。
     pub close: Rect,
-    /// 替换文字所在的区域（第二行）。
+    /// 替换输入框（第二行）。
     pub replace_field: Rect,
     /// 「替换」按钮（第二行）。
     pub replace_one: Rect,
@@ -245,41 +238,63 @@ pub struct SearchParts {
 }
 
 impl SearchParts {
-    /// 根据查找条的矩形 `bar` 和第一行的高度 `find_h` 计算各部件的位置。`bar` 比第一行高时
-    /// 才有第二行的部件。
+    /// 紧凑分栏中优先保证输入空间，连两组工具都放不下时再分两行。
+    pub fn toolbar_height(width: f32) -> f32 {
+        if width < 2.0 * (SEARCH_PAD + search_buttons_width(4)) + SIDEBAR_GAP {
+            2.0 * PANEL_FIELD
+        } else if width < 344.0 {
+            PANEL_FIELD
+        } else {
+            0.0
+        }
+    }
+
+    /// `find_h` 含浮层上下内边距，替换行占用其余高度。
     pub fn new(bar: Rect, find_h: f32) -> SearchParts {
-        const B: f32 = BUTTON_SMALL;
+        let mut field = bar.inset(SEARCH_PAD, SEARCH_PAD);
+        field.h = (find_h - 2.0 * SEARCH_PAD).max(0.0);
+        let (expand, history) = search_prefix(field);
+        let extra = Self::toolbar_height(bar.w);
+        let navigation = Rect {
+            y: if extra > 0.0 {
+                field.bottom() + SIDEBAR_GAP / 2.0 + extra - PANEL_FIELD
+            } else {
+                field.y
+            },
+            ..field
+        };
+        let [prev, next, dock, close] = search_buttons(navigation);
+        let options = if extra > 0.0 {
+            Rect::new(
+                field.x,
+                field.bottom() + SIDEBAR_GAP / 2.0,
+                search_buttons_width(4),
+                PANEL_FIELD,
+            )
+        } else {
+            Rect {
+                w: prev.x - field.x - 6.0,
+                ..field
+            }
+        };
+        let [case_toggle, word_toggle, regex_toggle, filter] = search_buttons(options);
+        let right = if extra > 0.0 {
+            field.right() - 4.0
+        } else {
+            case_toggle.x
+        };
+        let query = search_text_area(field, history, right);
 
-        let y = bar.y + (BAR_HEIGHT - B) / 2.0;
-        let expand = Rect::new(bar.x + 6.0, y, B, B);
-        let history = Rect::new(expand.right() + 2.0, y, B, B);
-        let close = Rect::new(bar.right() - 6.0 - B, y, B, B);
-        let dock = Rect::new(close.x - BUTTON_GAP - B, y, B, B);
-        let filter = Rect::new(dock.x - BUTTON_GAP - B, y, B, B);
-        let next = Rect::new(filter.x - BUTTON_GAP - B, y, B, B);
-        let prev = Rect::new(next.x - BUTTON_GAP - B, y, B, B);
-        let divider = Rect::new(prev.x - 6.0, bar.y + 10.0, 1.0, BAR_HEIGHT - 20.0);
-        let regex_toggle = Rect::new(divider.x - 5.0 - TOGGLE_W, y, TOGGLE_W, B);
-        let word_toggle = Rect::new(regex_toggle.x - BUTTON_GAP - TOGGLE_W, y, TOGGLE_W, B);
-        let case_toggle = Rect::new(word_toggle.x - BUTTON_GAP - TOGGLE_W, y, TOGGLE_W, B);
-        let field_x = history.right() + 4.0;
-        let find_h = find_h.max(BAR_HEIGHT);
-        let field = Rect::new(
-            field_x,
-            bar.y,
-            (case_toggle.x - 8.0 - field_x).max(0.0),
-            find_h,
-        );
-
-        // 第二行的两个图标按钮在「只显示匹配的行」「关闭」正下方。
-        let (replace_field, replace_one, replace_all) = if bar.h > find_h + 1.0 {
-            let y = bar.y + find_h + (BAR_HEIGHT - B) / 2.0;
-            let all = Rect::new(close.x, y, B, B);
-            let one = Rect::new(filter.x, y, B, B);
-            let y = bar.y + find_h;
-            let w = (one.x - 8.0 - field_x).max(0.0);
-            let field = Rect::new(field_x, y, w, bar.bottom() - y);
-            (field, one, all)
+        let height = bar.h - find_h - extra - SIDEBAR_GAP;
+        let (replace_field, replace_one, replace_all) = if height > 0.0 {
+            let input = Rect::new(
+                field.x,
+                field.bottom() + extra + SIDEBAR_GAP,
+                field.w,
+                height,
+            );
+            let [one, all] = search_buttons(input);
+            (input, one, all)
         } else {
             Default::default()
         };
@@ -288,10 +303,10 @@ impl SearchParts {
             expand,
             history,
             field,
+            query,
             case_toggle,
             word_toggle,
             regex_toggle,
-            divider,
             prev,
             next,
             filter,
@@ -301,6 +316,11 @@ impl SearchParts {
             replace_one,
             replace_all,
         }
+    }
+
+    /// 替换文字的测量、折行和绘制都要给框内的两个按钮让出空间。
+    pub fn replace_text_area(&self) -> Rect {
+        PanelParts::text_area(self.replace_field, self.replace_one.x)
     }
 
     /// 返回 `button` 的位置；收起替换时第二行按钮的尺寸为 0。

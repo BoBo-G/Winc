@@ -6,7 +6,7 @@
 use std::io::{self, BufReader};
 use std::sync::mpsc::Sender;
 
-use winc_backend::remote::{self, Exec};
+use winc_backend::remote::Exec;
 use winc_backend::{Location, Target};
 use winc_search::host::{self, Exclusion, Mode, Record, Request};
 
@@ -14,8 +14,6 @@ use super::*;
 
 /// 交给一台远端主机的一次搜索。
 pub(super) struct Remote {
-    /// 在远端运行搜索的目录，也用来找到连接。
-    at: PathBuf,
     target: Target,
     request: Request,
     /// `request.skip` 中各文件在本机的路径（有未保存修改的文档）。
@@ -44,7 +42,7 @@ impl Walk {
                     _ => at.path.clone(),
                 };
                 let paths = vec![at.path.clone()];
-                Some(self.remote(dir.clone(), &at, Mode::Tree { ignored }, base, paths))
+                Some(self.remote(dir, &at, Mode::Tree { ignored }, base, paths))
             })
             .collect()
     }
@@ -64,7 +62,7 @@ impl Walk {
         (hosts.into_iter())
             .map(|(at, paths)| {
                 let dir = winc_backend::virtual_path(&at.target, b"/");
-                self.remote(dir, &at, Mode::Files, b"/".to_vec(), paths)
+                self.remote(&dir, &at, Mode::Files, b"/".to_vec(), paths)
             })
             .collect()
     }
@@ -72,7 +70,7 @@ impl Walk {
     /// 构造在 `at` 所在的主机上搜索 `paths` 的请求；匹配数的上限在发出时再定。
     fn remote(
         &self,
-        dir: PathBuf,
+        dir: &Path,
         at: &Location,
         mode: Mode,
         root: Vec<u8>,
@@ -84,9 +82,8 @@ impl Walk {
                 (place.target == at.target).then(|| (place.path, path.clone()))
             })
             .unzip();
-        let exclude = Exclusion::of(&dir);
+        let exclude = Exclusion::of(dir);
         Remote {
-            at: dir,
             target: at.target.clone(),
             request: Request {
                 query: self.query.clone(),
@@ -104,7 +101,7 @@ impl Walk {
 
     /// 在远端搜索并把结果送给界面线程；远端没能搜完时记下结果不全。
     pub(super) fn search_remote(&self, remote: &Remote, sender: &Sender<Message>) {
-        let Some(limit) = self.run.budget.remaining() else {
+        let Some(limit) = self.run.budget.scan_limit() else {
             return;
         };
         if self.run.budget.stopped() {
@@ -129,16 +126,22 @@ impl Walk {
         let exec = Exec::this_server()
             .arg(host::SEARCH)
             .stdin(request.encode());
-        let running = remote::spawn(&remote.at, &exec)?;
-        self.run.watch(running.stopper());
-        let mut input = BufReader::new(running);
+        let session = self
+            .sessions
+            .0
+            .get(&remote.target)
+            .ok_or(io::ErrorKind::NotConnected)?;
+        let running = session.spawn_at_root(exec, &|| self.run.budget.stopped())?;
+        let mut input = BufReader::new(running.cancellable(self.run.budget.stop_flag()));
         loop {
             let found = match host::read_record(&mut input)? {
                 // 没有送回结束的一条就断了：远端出错或被结束。
                 None => return Err(io::ErrorKind::UnexpectedEof.into()),
                 Some(Record::End { truncated, gave_up }) => {
                     if truncated {
-                        self.run.budget.mark_truncated();
+                        // 请求比剩余名额多一处。实际超限时 emit 已停止接收，能读到结束记录
+                        // 且结果不全，说明远端有文件未能搜索。
+                        self.run.budget.mark_skipped();
                     }
                     if gave_up {
                         self.matcher.mark_gave_up();
@@ -160,14 +163,19 @@ impl Walk {
                         .get(index)
                         .ok_or(io::ErrorKind::InvalidData)?;
                     (self.dirty.get(path))
-                        .and_then(|rope| Searcher::new(&self.matcher, &self.run.budget).text(rope))
+                        .and_then(|text| {
+                            text.search(
+                                &Searcher::new(&self.matcher, &self.run.budget),
+                                &self.run.budget,
+                            )
+                        })
                         .map(|matches| (path.clone(), matches, false))
                 }
             };
             if let Some((path, matches, lossy)) = found
                 && self.emit(path, matches, lossy, sender).is_break()
             {
-                self.run.stop();
+                self.run.budget.stop();
                 return Ok(());
             }
         }

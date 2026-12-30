@@ -151,7 +151,8 @@ impl Bubble {
         let (name_x, top) = app
             .anchor_point(anchor)
             .filter(|&(_, y)| y >= editor.y && y + line_h <= editor.bottom())?;
-        let max_w = TOOLTIP_MAX_WIDTH.min((editor.w - SCROLLBAR_HIT - 16.0).max(min_w));
+        let max_w =
+            TOOLTIP_MAX_WIDTH.min((editor.w - app.layout.scrollbar_hit() - 16.0).max(min_w));
         Some(Self {
             name_x,
             top,

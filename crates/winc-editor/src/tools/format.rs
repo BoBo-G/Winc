@@ -4,6 +4,7 @@
 //! 项目里的迹象自动选择），[`Formatter`] 在后台线程里运行该命令，[`Job`] 携带一次运行所需的
 //! 全部输入。工具不支持时返回 [`FormatError`]，不会修改文档。
 
+pub(crate) mod budget;
 pub(super) mod command;
 mod discover;
 mod fragment;
@@ -39,7 +40,6 @@ pub fn tool_list(names: &[&str]) -> String {
 
 use std::borrow::Cow;
 use std::ffi::OsString;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -49,7 +49,7 @@ use ropey::Rope;
 use winc_config::Json;
 use winc_core::diff;
 use winc_core::text::keeps_words;
-use winc_core::{Change, EditKind, LineEnding, Lines, Selection, Transaction, indent};
+use winc_core::{Change, EditKind, Indent, LineEnding, Lines, Selection, Transaction, indent};
 use winc_i18n::t;
 use winc_syntax::Language;
 
@@ -212,12 +212,16 @@ pub struct Plan {
     /// 运行前（[`Formatter::resolve`]）确定为第一个
     /// 已安装的；在那之前命令取自第一个预设。
     guesses: Vec<&'static Preset>,
-    /// 语言显示名，用于提示信息。
-    language: &'static str,
+    /// 文档当前使用的语言，可能与按文件名识别的语言不同。
+    language: &'static Language,
     /// 这次要做的是格式化还是修复。
     task: Task,
     /// 只格式化一部分时，是否只把所选内容交给命令（见 [`Fragment`]）。
     fragment: bool,
+    /// 内置预设如何识别文档的语言。
+    hint: command::Hint,
+    /// 文档的一级缩进及其宽度（显示列），见 [`Plan::set_indent`]。
+    indent: Option<(Indent, usize)>,
 }
 
 impl Plan {
@@ -230,7 +234,7 @@ impl Plan {
     ///
     /// 无法识别语言、项目里看不出该用哪个工具、命令为空或解析失败时返回 [`FormatError`]。
     pub fn new(
-        language: &Language,
+        language: &'static Language,
         file: &Path,
         root: Option<&Path>,
         configured: Option<&str>,
@@ -245,7 +249,7 @@ impl Plan {
     /// 与 [`Plan::new`] 相同。
     pub fn for_task(
         task: Task,
-        language: &Language,
+        language: &'static Language,
         file: &Path,
         root: Option<&Path>,
         configured: Option<&str>,
@@ -262,7 +266,7 @@ impl Plan {
     /// 命令无法解析或不适用于文档时返回错误。
     pub fn for_plugin(
         task: Task,
-        language: &Language,
+        language: &'static Language,
         file: &Path,
         root: Option<&Path>,
         command: &str,
@@ -282,6 +286,7 @@ impl Plan {
     fn with_command(
         command: &str,
         auto: Option<(&'static str, Option<String>)>,
+        language: &'static Language,
         file: &Path,
         root: Option<&Path>,
         survey: Option<&mut Survey>,
@@ -325,15 +330,17 @@ impl Plan {
 
         Ok(Plan {
             exact_program,
+            hint: command::Hint::Original,
             args,
             range: None,
             program,
             auto,
             file: file.to_path_buf(),
             guesses: Vec::new(),
-            language: "",
+            language,
             task: Task::Format,
             fragment: false,
+            indent: None,
         })
     }
 
@@ -377,14 +384,16 @@ impl Plan {
                 let mut plan = Plan::with_command(
                     preset.command,
                     auto,
+                    self.language,
                     &self.file,
                     None,
                     None,
                     Origin::Settings,
                 )
                 .ok()?;
-                plan.language = self.language;
                 plan.task = self.task;
+                plan.hint = plan.preset_hint(preset, None);
+                plan.indent = self.indent;
                 if let Some(range) = &self.range
                     && let Err(e) = plan.restrict(range)
                 {
@@ -394,7 +403,7 @@ impl Plan {
             }
         }
         let names: Vec<&str> = self.guesses.iter().map(|p| p.name).collect();
-        let (language, names) = (self.language, tool_list(&names));
+        let (language, names) = (self.language.name, tool_list(&names));
         Some(Err(FormatError::NoTool {
             message: t!(
                 "format-no-formatter-installed",
@@ -436,7 +445,7 @@ impl Plan {
         if !self.is_guess()
             && let Err(unsupported) = self.range_args()
         {
-            if (self.auto.is_some() && self.language != "Markdown")
+            if (self.auto.is_some() && self.language.id != "markdown")
                 || self.args.iter().any(|a| a == ESLINT_DRY_RUN)
             {
                 return Err(unsupported);
@@ -462,7 +471,7 @@ impl Plan {
         let tool = self.tool();
         // Prettier 的 `--range-start`/`--range-end` 不支持 Markdown（返回原文不变），
         // 交由调用方按片段切出所选内容格式化。
-        if tool == "prettier" && self.language == "Markdown" {
+        if tool == "prettier" && self.language.id == "markdown" {
             return Err(FormatError::Unavailable(t!(
                 "format-no-range",
                 tool = tool.as_ref()
@@ -503,7 +512,7 @@ impl Survey {
     pub fn plan(
         &mut self,
         task: Task,
-        language: &Language,
+        language: &'static Language,
         file: &Path,
         root: Option<&Path>,
         configured: Option<&str>,
@@ -521,7 +530,7 @@ impl Survey {
     pub fn plan_plugin(
         &mut self,
         task: Task,
-        language: &Language,
+        language: &'static Language,
         file: &Path,
         root: Option<&Path>,
         command: &str,
@@ -534,7 +543,7 @@ impl Survey {
     fn plan_mode(
         &mut self,
         task: Task,
-        language: &Language,
+        language: &'static Language,
         file: &Path,
         root: Option<&Path>,
         configured: Option<&str>,
@@ -546,6 +555,7 @@ impl Survey {
             ));
         }
         let dir = file.parent().unwrap_or(Path::new("/"));
+        let mut selected = None;
         let (command, auto, guesses) = match configured {
             // 设置中停用了这种语言的工具：与无法执行一样，保存时不提示。
             Some(winc_config::NO_TOOL) => {
@@ -553,9 +563,16 @@ impl Survey {
                 let message = t!("format-tool-turned-off", language = language, task = task);
                 return Err(FormatError::Unavailable(message));
             }
-            Some(command) => (command, None, Vec::new()),
+            Some(command) => {
+                // 手选预设保存的是原始命令。自定义路径和插件命令即使程序名相同也按原样运行。
+                if matches!(origin, Origin::Settings) {
+                    selected = presets(task, language.id).find(|p| p.command == command);
+                }
+                (command, None, Vec::new())
+            }
             None => match tools::detect(self, task, language.id, dir) {
                 Detected::Preset(preset, reason) => {
+                    selected = Some(preset);
                     (preset.command, Some((preset.name, reason)), Vec::new())
                 }
                 Detected::Installed(presets) => {
@@ -581,9 +598,11 @@ impl Survey {
             },
         };
         // 运行前才确定工具时，使用系统中安装的程序，不在项目中查找（见 `Plan::settle`）。
-        let survey = guesses.is_empty().then_some(self);
-        let mut plan = Plan::with_command(command, auto, file, root, survey, origin)?;
-        plan.language = language.name;
+        let survey = guesses.is_empty().then_some(&mut *self);
+        let mut plan = Plan::with_command(command, auto, language, file, root, survey, origin)?;
+        if let Some(preset) = selected {
+            plan.hint = plan.preset_hint(preset, Some(self));
+        }
         plan.task = task;
         plan.guesses = guesses;
         Ok(plan)
@@ -638,8 +657,6 @@ pub struct FormatRange {
     start_offset: usize,
     /// 区段终点的偏移（UTF-16 码元，从 0 起，不含该位置）。
     end_offset: usize,
-    /// 区段在文本中的字符偏移。
-    chars: Range<usize>,
 }
 
 impl FormatRange {
@@ -676,13 +693,16 @@ impl FormatRange {
             end_column: text.line_len(end) + 1,
             start_offset,
             end_offset,
-            chars: from..to,
         }
     }
 
-    /// 返回区段在创建时的文本中的字符偏移。
-    pub fn chars(&self) -> Range<usize> {
-        self.chars.clone()
+    /// 选区以外的文本未变时，只比较选中的行。相邻行相同时，全文差分可能把插入点推到选区之外。
+    fn changes(&self, text: &Rope, old: &str, new: &str) -> Option<Vec<Change>> {
+        let start = text.line_to_char(self.start_line - 1);
+        let from = text.char_to_byte(start);
+        let to = text.char_to_byte(text.line_end(self.end_line - 1));
+        let output = new.strip_prefix(&old[..from])?.strip_suffix(&old[to..])?;
+        Some(diff::line_changes_at(start, &old[from..to], output))
     }
 
     fn expand(&self, arg: &str) -> String {
@@ -741,11 +761,15 @@ pub struct Formatted {
 }
 
 impl Formatted {
-    /// 工具 `tool` 没有改动任何内容时的结果。
-    fn unchanged(tool: String) -> Formatted {
-        Formatted {
-            changes: Vec::new(),
-            lines: 0,
+    /// 汇总 `tool` 给出的逐行修改，按替换前后较多的行数统计。
+    pub fn new(changes: Vec<Change>, tool: String) -> Self {
+        let lines = changes
+            .iter()
+            .map(|c| c.removed.lines().count().max(c.inserted.lines().count()))
+            .sum();
+        Self {
+            changes,
+            lines,
             tool,
         }
     }
@@ -951,47 +975,53 @@ impl Formatter {
         &self,
         plan: &Plan,
         program: &Path,
-        file: &Path,
         temp: Option<&Path>,
         snapshot: Option<&Path>,
         range_args: &[String],
-    ) -> (std::process::Command, Vec<OsString>) {
+    ) -> Result<(std::process::Command, Vec<OsString>), FormatError> {
         let remote = winc_backend::is_remote(&plan.file);
         let dir = plan.file.parent().unwrap_or(Path::new("/"));
+        // 进程按工作目录选择执行主机。即使定位程序后连接中断，也不能越过远端根目录。
+        let cwd = tools::same_host_ancestors(&plan.file)
+            .skip(1)
+            .find(|d| winc_backend::fs::is_dir(d))
+            .or_else(|| (!remote).then_some(Path::new("/")))
+            .ok_or_else(|| FormatError::Failed(t!("format-remote-cwd-unavailable").to_owned()))?;
         let edition = plan
             .args
             .iter()
             .any(|arg| arg.contains(command::RUST_EDITION))
             .then(|| tools::rust_edition(dir))
             .flatten();
-        let args: Vec<_> = (plan.args.iter().enumerate().skip(1))
+        // 路径提示只传给读取标准输入的预设，工作目录和 WINC_FILE 始终取自真实文件。
+        let host = remote.then(|| PathBuf::from(winc_backend::host_text(&plan.file)));
+        let file = host.as_deref().unwrap_or(&plan.file);
+        let hint = match plan.hint {
+            command::Hint::Extension(ext) if temp.is_none() => Some(file.with_added_extension(ext)),
+            _ => None,
+        };
+        let mut args: Vec<_> = (plan.args.iter().enumerate().skip(1))
             .map(|(at, arg)| match snapshot {
                 Some(snapshot) if is_passed_file(&plan.args, at) => (snapshot, arg),
-                _ => (file, arg),
+                _ => (hint.as_deref().unwrap_or(file), arg),
             })
             .chain(range_args.iter().map(|arg| (file, arg)))
             .map(|(file, arg)| command::expand(arg, file, temp, edition.as_deref()))
             .collect();
-        let cwd = dir
-            .ancestors()
-            .find(|d| winc_backend::fs::is_dir(d))
-            .unwrap_or(Path::new("/"));
-
+        plan.append_preset_args(&mut args);
         let mut command = if remote {
             let mut command = std::process::Command::new(program);
-            command.current_dir(cwd);
             command.envs(crate::remote_env::tool_env(cwd));
             command
         } else {
-            let mut command = self.0.shell.command(program);
-            command.current_dir(cwd);
-            command
+            self.0.shell.command(program)
         };
         command
+            .current_dir(cwd)
             .args(&args)
             .env("WINC_FILE", file)
             .stderr(Stdio::piped());
-        (command, args)
+        Ok((command, args))
     }
 
     /// 运行格式化工具，检查并整理输出，算出逐行的修改。
@@ -1012,33 +1042,27 @@ impl Formatter {
         };
         let program = self.locate_program(plan, &tool)?;
 
-        // 远端主机上的工具只接受那台主机上的路径。
-        let remote = winc_backend::is_remote(&plan.file);
-        let file = if remote {
-            PathBuf::from(winc_backend::host_text(&plan.file))
-        } else {
-            plan.file.clone()
-        };
         // 工具收到的内容统一为 LF，使只用 CR 换行的旧文件不会被当作一整行；输出再转换回文件
         // 原有的换行符。`old` 留着和输出比较；送去格式化的输入直接移交给写标准输入的线程。
         let old = job.text.to_string();
         let unified = crate::normalize_newlines(&old, "\n");
         let range = plan.range.as_ref().filter(|_| plan.fragment);
-        let fragment = range.map(|range| Fragment::cut(&unified, range));
+        let mut fragment = range.map(|range| Fragment::cut(&unified, range));
         // 只交出所选内容时留着全文，输出放回原处时要用。
-        let (input, whole) = match &fragment {
-            Some(fragment) => (fragment.sent.clone(), Some(unified)),
+        let (input, whole) = match &mut fragment {
+            Some(fragment) => (std::mem::take(&mut fragment.sent), Some(unified)),
             None => (unified.into_owned(), None),
         };
 
         // 用临时文件的命令把内容交给文件而不是标准输入，结果也从文件读回；只有本机的文件能这样
         // 处理。
+        let remote = winc_backend::is_remote(&plan.file);
         let temp = if uses_temp_file(&plan.args) {
             if remote {
                 let message = t!("format-temp-file-local-only", tool = tool.as_str());
                 return Err(FormatError::Failed(message));
             }
-            let created = temp::TempFile::create(&plan.file, &input);
+            let created = temp::TempFile::create(plan, &input);
             Some(created.map_err(|e| temp_file_failed(&e))?)
         } else {
             None
@@ -1050,21 +1074,24 @@ impl Formatter {
         let (mut command, args) = self.build_command(
             plan,
             &program,
-            &file,
             temp.as_ref().map(temp::TempFile::path),
             snapshot.as_ref().map(Snapshot::path),
             &range_args,
-        );
+        )?;
 
         let input = if temp.is_some() {
             Vec::new()
         } else {
             input.into_bytes()
         };
-        let output = process::run(&mut command, input, job.timeout, cancel)
-            .map_err(|e| map_run_error(e, &tool, job.timeout))?;
+        let (output, written) = if remote || temp.is_some() || snapshot.is_some() {
+            process::run(&mut command, input, job.timeout, cancel).map(|out| (out, Ok(())))
+        } else {
+            process::run_checked(&mut command, input, job.timeout, cancel)
+        }
+        .map_err(|e| map_run_error(e, &tool, job.timeout))?;
 
-        let stderr = if !winc_backend::is_remote(&plan.file) {
+        let stderr = if !remote {
             winc_backend::local::decode_console_output(&output.stderr)
         } else {
             String::from_utf8_lossy(&output.stderr)
@@ -1090,16 +1117,20 @@ impl Formatter {
             ));
         }
         // 用临时文件或改写了副本的命令在标准输出里只打印处理情况，结果在文件里。
-        let rewritten = (snapshot.as_ref().map(Snapshot::rewritten).transpose()?).flatten();
+        let rewritten = snapshot
+            .as_ref()
+            .map(|s| s.rewritten(&tool))
+            .transpose()?
+            .flatten();
         let printed = temp.is_none() && rewritten.is_none() && passes_file(&plan.args);
         let stdout = match &temp {
-            Some(temp) => temp.read().map_err(|e| temp_file_failed(&e))?,
+            Some(temp) => temp.read(&tool)?,
             None => rewritten.unwrap_or(output.stdout),
         };
         let empty = stdout.is_empty() || stdout == winc_search::text::UTF8_BOM;
-        // 副本没有被改写、也没有输出：原地改写的工具没有需要改动的地方。
-        if empty && printed && snapshot.is_some() {
-            return Ok(Formatted::unchanged(tool));
+        // 原地工具未改写副本时，即使有输出也不要用报告替换正文。
+        if printed && snapshot.is_some() && (empty || passed::writes_in_place(&plan.args)) {
+            return Ok(Formatted::new(Vec::new(), tool));
         }
         if empty && !old.is_empty() {
             let message = t!("format-no-output", tool = tool.as_str());
@@ -1117,6 +1148,7 @@ impl Formatter {
             return Err(FormatError::Failed(message));
         };
 
+        written.map_err(|e| input_failed(&tool, &e))?;
         let formatted = if eslint {
             eslint_output(&formatted, &crate::normalize_newlines(&old, "\n"), &tool)?
         } else {
@@ -1126,28 +1158,46 @@ impl Formatter {
         if printed && !keeps_words(&old, formatted) {
             // 有副本时原文件没有变化；远端的命令直接处理原文件，是否改写过无从得知。
             return match snapshot {
-                Some(_) => Ok(Formatted::unchanged(tool)),
+                Some(_) => Ok(Formatted::new(Vec::new(), tool)),
                 None => Err(FormatError::Failed(t!(
                     "format-output-unrelated",
                     tool = tool.as_str()
                 ))),
             };
         }
-        let joined =
-            (fragment.zip(whole)).map(|(fragment, whole)| fragment.join(&whole, formatted));
+        if fragment.is_none() && !fragment::fits_output(formatted, 0, job.line_ending, MAX_OUTPUT) {
+            return Err(output_too_large(&tool, MAX_OUTPUT as u64));
+        }
+        let joined = fragment
+            .zip(whole)
+            .map(|(fragment, whole)| {
+                fragment
+                    .join(&whole, formatted, job.line_ending)
+                    .ok_or_else(|| output_too_large(&tool, MAX_OUTPUT as u64))
+            })
+            .transpose()?;
         let formatted = joined.as_deref().unwrap_or(formatted);
         let new = crate::normalize_newlines(formatted, job.line_ending.as_str());
-        let changes = diff::line_changes(&old, &new);
-        let lines = changes
-            .iter()
-            .map(|c| line_count(&c.removed).max(line_count(&c.inserted)))
-            .sum();
-        Ok(Formatted {
-            changes,
-            lines,
-            tool,
-        })
+        let changes = plan
+            .range
+            .as_ref()
+            .and_then(|range| range.changes(&job.text, &old, &new))
+            .unwrap_or_else(|| diff::line_changes(&old, &new));
+        Ok(Formatted::new(changes, tool))
     }
+}
+
+fn output_too_large(tool: &str, limit: u64) -> FormatError {
+    FormatError::Failed(t!(
+        "format-output-too-large",
+        tool = tool,
+        size = limit >> 20
+    ))
+}
+
+fn input_failed(tool: &str, error: &std::io::Error) -> FormatError {
+    let error = error.to_string();
+    FormatError::Failed(t!("format-input-failed", tool = tool, error = error))
 }
 
 /// 把底层进程运行错误转换为面向用户的 [`FormatError`]。
@@ -1168,10 +1218,7 @@ fn map_run_error(err: RunError, tool: &str, timeout: Duration) -> FormatError {
             let count = timeout.as_secs_f32().round() as u64;
             FormatError::Failed(t!("format-timeout", tool = tool, count = count))
         }
-        RunError::TooLarge => {
-            let size = MAX_OUTPUT >> 20;
-            FormatError::Failed(t!("format-output-too-large", tool = tool, size = size))
-        }
+        RunError::TooLarge => output_too_large(tool, MAX_OUTPUT as u64),
         RunError::Cancelled => FormatError::Cancelled,
     }
 }
@@ -1270,10 +1317,6 @@ fn eslint_output(json: &str, input: &str, tool: &str) -> Result<String, FormatEr
         return Err(FormatError::Failed(message));
     }
     Ok(input.to_owned())
-}
-
-fn line_count(text: &str) -> usize {
-    text.lines().count()
 }
 
 /// 返回工具出错时提示给用户的一句话，取自标准错误中第一行有内容的。
@@ -1406,31 +1449,6 @@ impl Document {
         }
     }
 
-    /// 用流式格式化产生的新 [`LargeText`] 替换当前大文件内容，并标记为未保存。
-    ///
-    /// 文档版本号与发起格式化时的 `expected_revision` 不一致、或期间被锁定为只读时不做改动，
-    /// 返回 `false`。替换后按新内容重算只读状态（超长行拆开后自动恢复可编辑）。
-    pub fn apply_formatted_large(
-        &mut self,
-        expected_revision: u64,
-        formatted: LargeText,
-        line_ending: LineEnding,
-    ) -> bool {
-        if self.revision != expected_revision || self.is_user_locked() {
-            return false;
-        }
-        let readonly = formatted.has_overlong_lines() || !formatted.is_utf8();
-        self.replace_text(Content::Large(Box::new(formatted)), line_ending);
-        self.readonly = readonly;
-        self.history.clear();
-        self.forget_replaced();
-        self.history.mark_unsaved();
-        self.selection = Selection::point(0);
-        self.goal_cell = None;
-        self.after_change(0);
-        true
-    }
-
     /// 用格式化的结果替换内容：算一次修改，⌘Z 一次还原；选区跟随原来的文字移动，并重新检测缩进。
     ///
     /// `top` 是窗口第一行的行首位置（字符偏移），与选区一起换算，返回换算后的位置。
@@ -1450,10 +1468,21 @@ impl Document {
         }
 
         let before = self.selection;
-        // `map_positions` 按输入的数量返回位置，因此这里正好取到三个。
-        let mapped = diff::map_positions(&changes, &[before.anchor, before.head, top]);
+        // 同一段改动中的各选区共用行对齐结果，撤销与重做都保留主、副选区。
+        let extra = self.extra_selections();
+        let mut positions = vec![before.anchor, before.head, top];
+        positions.extend(extra.iter().flat_map(|s| [s.anchor, s.head]));
+        let mapped = diff::map_positions(&changes, &positions);
         let after = Selection::new(mapped[0], mapped[1]);
-        self.apply(Transaction::new(changes, before, after, EditKind::Other));
+        let mut transaction = Transaction::new(changes, before, after, EditKind::Other);
+        transaction.extra_before = extra.to_vec();
+        transaction.extra_after = mapped[3..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[anchor, head]| Selection::new(anchor, head))
+            .collect();
+        self.apply(transaction);
         self.goal_cell = None;
         self.detected_indent = indent::detect(&self.text);
         Some(mapped[2])

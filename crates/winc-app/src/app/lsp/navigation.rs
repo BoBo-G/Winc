@@ -64,6 +64,8 @@ pub(super) enum Goal {
     Symbol(NavigationKind),
     /// 直接查找引用，或在定义处查询其他用法。
     References,
+    /// 准备光标处的调用层级。
+    Calls,
 }
 
 /// 显示引用查询进度前的等待时间，避免快速返回的查询在状态栏闪现。
@@ -76,6 +78,13 @@ pub(super) enum ReferenceProgress {
     Idle,
     Waiting(Instant),
     Shown,
+}
+
+/// 同一文档可以重新查找服务器。只有发起导航时等待的那次查找能继续这条命令。
+pub(super) struct DeferredNavigation {
+    ticket: Arc<()>,
+    pub(super) origin: NavigationPoint,
+    resume: fn(&mut App),
 }
 
 /// 等待后台读取预览行的协议导航结果，读完后列出。
@@ -121,10 +130,11 @@ impl App {
             .then(|| t!("editor-references-waiting"))
     }
 
-    /// 导航通道也用于转到定义。取消引用时不能中止后来发出的其他导航请求。
-    pub(in crate::app) fn cancel_references(&mut self) -> bool {
+    /// 取消尚未发出的导航或进行中的引用查询。文档本身仍需完成服务器查找。
+    pub(in crate::app) fn cancel_pending_navigation(&mut self) -> bool {
+        let deferred = self.lsp.navigation.take().is_some();
         if matches!(self.lsp.references, ReferenceProgress::Idle) {
-            return false;
+            return deferred;
         }
         let pending = self.pending_reference_origin().is_some();
         if pending {
@@ -133,7 +143,7 @@ impl App {
         let preview = self.lsp.previews.take_if(|p| p.kind == PlacesKind::Usages);
         self.lsp.references = ReferenceProgress::Idle;
         self.request_redraw();
-        pending || preview.is_some()
+        deferred || pending || preview.is_some()
     }
 
     fn pending_reference_origin(&self) -> Option<NavigationPoint> {
@@ -145,23 +155,60 @@ impl App {
         })
     }
 
-    /// 重试和后台读取预览行共用一次等待提示。查询结束或目标改变后不再显示。
-    pub(super) fn reference_tick(&mut self, now: Instant) -> Option<Instant> {
-        // 定义和引用共用预览读取。离开发起位置后即使又返回，也不应再弹出旧列表。
-        if let Some(preview) = &self.lsp.previews
-            && self.navigation_here() != Some(preview.origin)
+    /// 文档可能先等待读取项目配置，再查找服务器。插件安装没有确定的完成时间，不等待。
+    fn navigation_ticket(&self, id: DocumentId) -> Option<&Arc<()>> {
+        if let Some(lookup) = self.lsp.pending.get(&id) {
+            return (!lookup.waiting).then_some(&lookup.ticket);
+        }
+        let path = self.editor.document(id)?.path.as_deref()?;
+        self.lsp.projects.pending_read(path, id)
+    }
+
+    /// 回到原导航入口，让差异视图恢复源文档，并沿用普通标签的文本查找规则。
+    pub(super) fn resume_navigation(&mut self, ticket: &Arc<()>) {
+        if let Some(mut nav) = self
+            .lsp
+            .navigation
+            .take_if(|nav| Arc::ptr_eq(&nav.ticket, ticket))
+            && self.navigation_here() == Some(nav.origin)
         {
-            self.lsp.previews = None;
+            // 读取配置后已开始查找服务器，直接改等这次查找，不重复执行导航命令。
+            if let Some(next) = self.navigation_ticket(nav.origin.document) {
+                nav.ticket = Arc::clone(next);
+                self.lsp.navigation = Some(nav);
+                return;
+            }
+            // 同一次引用查询进入下一阶段时，沿用已经开始的等待提示。
+            let progress = std::mem::take(&mut self.lsp.references);
+            (nav.resume)(self);
+            if matches!(self.lsp.references, ReferenceProgress::Waiting(_)) {
+                self.lsp.references = progress;
+            }
         }
-        if matches!(self.lsp.references, ReferenceProgress::Idle) {
+    }
+
+    /// 离开发起位置后丢弃旧导航。查询引用时，等待提示也覆盖查找服务器和读取预览。
+    pub(super) fn navigation_tick(&mut self, now: Instant) -> Option<Instant> {
+        let waiting = if let Some(nav) = &self.lsp.navigation {
+            self.navigation_here() == Some(nav.origin)
+                && self
+                    .navigation_ticket(nav.origin.document)
+                    .is_some_and(|t| Arc::ptr_eq(t, &nav.ticket))
+        } else if let Some(preview) = &self.lsp.previews {
+            if self.navigation_here() == Some(preview.origin) {
+                preview.kind == PlacesKind::Usages
+            } else {
+                self.lsp.previews = None;
+                false
+            }
+        } else if matches!(self.lsp.references, ReferenceProgress::Idle) {
             return None;
-        }
-        let origin = self.pending_reference_origin().or_else(|| {
-            let preview = self.lsp.previews.as_ref()?;
-            (preview.kind == PlacesKind::Usages).then_some(preview.origin)
-        });
-        if origin.is_none() || origin != self.navigation_here() {
-            self.cancel_references();
+        } else {
+            self.pending_reference_origin()
+                .is_some_and(|origin| self.navigation_here() == Some(origin))
+        };
+        if !waiting {
+            self.cancel_pending_navigation();
         } else if let ReferenceProgress::Waiting(at) = self.lsp.references {
             if now < at {
                 return Some(at);
@@ -191,26 +238,59 @@ impl App {
         self.lsp_any(|caps| kind.supported(caps))
     }
 
-    /// 向服务器查询光标处符号的位置，返回是否已发出请求。
+    /// 查看光标处方法的调用链。
+    pub(in crate::app) fn show_call_hierarchy(&mut self) {
+        if !self.lsp_request_places(Goal::Calls) {
+            self.hint_at_name(t!("editor-call-failed"));
+        }
+    }
+
+    pub(in crate::app) fn call_hierarchy_available(&self) -> bool {
+        self.lsp_any(|caps| caps.interactive.call_hierarchy)
+    }
+
+    /// 向服务器查询光标处符号的位置，返回是否已发出请求或正在等待服务器查找。
     fn lsp_request_places(&mut self, goal: Goal) -> bool {
         use features::Feature;
 
-        self.cancel_references();
+        self.cancel_pending_navigation();
         self.lsp.previews = None;
-        let Some(doc) = self.editor.active().filter(|doc| doc.lsp_attached()) else {
+        let Some(doc) = self.editor.active() else {
             return false;
         };
+        let attached = doc.lsp_attached();
+        if !attached && (!doc.supports_lsp() || !self.lsp_language(doc)) {
+            return false;
+        }
         let span = self.name_span();
         let name = span.and_then(|(start, end)| doc.text_range(start, end));
         let name = match (goal, name) {
             (_, Some(name)) => name,
-            // 类型层次结构允许光标停在声明空白或符号上，由服务器在 `prepareTypeHierarchy` 中解析类型名。
-            (Goal::Symbol(NavigationKind::Supertypes), None) => String::new(),
+            // 查询层级时允许光标停在声明空白或符号上，由服务器解析名称。
+            (Goal::Symbol(NavigationKind::Supertypes) | Goal::Calls, None) => String::new(),
             (_, None) => return false,
         };
         let Some(origin) = self.navigation_here() else {
             return false;
         };
+        if !attached {
+            // 只在差异中显示的本机文件没有独立标签，首次导航时才需要查找服务器。
+            let resume: fn(&mut App) = match goal {
+                Goal::Definition => Self::go_to_definition,
+                Goal::DefinitionBeside => Self::go_to_definition_beside,
+                Goal::References => Self::find_references,
+                Goal::Symbol(_) | Goal::Calls => return false,
+            };
+            self.lsp_opened(origin.document);
+            if let Some(ticket) = self.navigation_ticket(origin.document) {
+                self.lsp.navigation = Some(DeferredNavigation {
+                    ticket: ticket.clone(),
+                    origin,
+                    resume,
+                });
+                return true;
+            }
+        }
         let feature = Feature::Navigate { goal, name, origin };
         self.request_lsp_in(origin.document, feature, move |doc, caps| {
             // 光标紧贴名字末尾（如点击方法名末字符右半边落在 `(` 前）时，向服务器查询名字最后
@@ -227,6 +307,11 @@ impl App {
                 }),
                 Goal::Definition | Goal::DefinitionBeside if caps.definition => {
                     Some(winc_lsp::Request::Definition(position))
+                }
+                Goal::Calls if caps.interactive.call_hierarchy => {
+                    Some(winc_lsp::Request::Interactive(
+                        winc_lsp::InteractiveRequest::PrepareCallHierarchy(position),
+                    ))
                 }
                 Goal::Symbol(NavigationKind::Supertypes) if caps.interactive.type_hierarchy => {
                     Some(winc_lsp::Request::Interactive(
@@ -256,6 +341,9 @@ impl App {
     ) {
         use winc_lsp::{InteractiveRequest, InteractiveResponse, Request, Response};
 
+        if goal == Goal::Calls {
+            return self.start_calls(wake, encoding, result);
+        }
         let mut locations = match result {
             Err(error) if goal == Goal::References => {
                 return self.hint_at_name(match error {
@@ -374,6 +462,7 @@ impl App {
             Goal::Symbol(NavigationKind::Declaration) => PlacesKind::Declarations,
             Goal::Symbol(NavigationKind::TypeDefinition) => PlacesKind::TypeDefinitions,
             Goal::References => PlacesKind::Usages,
+            Goal::Calls => unreachable!(),
         };
         if items.iter().all(|place| place.col.is_some()) {
             return self.list_lsp_places(kind, name, items, beside);

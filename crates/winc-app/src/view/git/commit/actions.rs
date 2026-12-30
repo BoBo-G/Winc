@@ -75,10 +75,17 @@ pub(super) fn file_row_actions(app: &App, group: Option<CommitGroup>, index: usi
         CommitTarget::OpenFile(index),
         CommitTarget::RevertFile(index),
     );
+    let untracked = app
+        .git
+        .status
+        .as_ref()
+        .and_then(|s| s.entries.get(index))
+        .is_some_and(Entry::untracked);
     let targets: &[CommitTarget] = match (app.git.commit.staging(), group) {
         (_, Some(CommitGroup::Conflicts)) => &[open],
         (true, Some(CommitGroup::Staged)) => &[open, CommitTarget::StageFile(index, false)],
         (true, _) => &[revert, open, CommitTarget::StageFile(index, true)],
+        (false, _) if untracked => &[revert, open, CommitTarget::StageFile(index, true)],
         (false, _) => &[revert, open],
     };
     RowActions::of(targets).unwrap_or(RowActions {
@@ -93,7 +100,9 @@ pub(super) fn dir_row_actions(app: &App, group: CommitGroup, row: usize) -> Opti
     match (app.git.commit.staging(), group) {
         (_, CommitGroup::Conflicts) => None,
         (true, CommitGroup::Staged) => RowActions::of(&[CommitTarget::DirStage(row, false)]),
-        (true, _) => RowActions::of(&[revert, CommitTarget::DirStage(row, true)]),
+        (true, _) | (false, CommitGroup::Untracked) => {
+            RowActions::of(&[revert, CommitTarget::DirStage(row, true)])
+        }
         (false, _) => RowActions::of(&[revert]),
     }
 }
@@ -107,7 +116,7 @@ pub(super) fn group_row_actions(group: CommitGroup, staging: bool) -> Option<Row
     match (staging, group) {
         (_, CommitGroup::Conflicts) => None,
         (true, CommitGroup::Staged) => RowActions::of(&[stage]),
-        (true, _) => RowActions::of(&[revert, stage]),
+        (true, _) | (false, CommitGroup::Untracked) => RowActions::of(&[revert, stage]),
         (false, _) => RowActions::of(&[revert]),
     }
 }
@@ -118,6 +127,7 @@ pub(super) fn other_file_actions(
     (repo, entry): (usize, usize),
     side: Option<bool>,
     conflicted: bool,
+    untracked: bool,
 ) -> RowActions {
     let open = CommitTarget::OtherOpen(repo, entry);
     let revert = CommitTarget::OtherRevert(repo, entry);
@@ -125,6 +135,7 @@ pub(super) fn other_file_actions(
         _ if conflicted => &[open],
         Some(true) => &[open, CommitTarget::OtherStage(repo, entry, false)],
         Some(false) => &[revert, open, CommitTarget::OtherStage(repo, entry, true)],
+        None if untracked => &[revert, open, CommitTarget::OtherStage(repo, entry, true)],
         None => &[revert, open],
     };
     RowActions::of(targets).unwrap_or(RowActions {
@@ -138,7 +149,9 @@ pub(super) fn other_group_actions(repo: usize, group: OtherGroup, staging: bool)
     let revert = CommitTarget::OtherGroupRevert(repo, group);
     let targets: &[CommitTarget] = match (staging, group) {
         (true, OtherGroup::Staged) => &[CommitTarget::OtherGroupStage(repo, false)],
-        (true, _) => &[revert, CommitTarget::OtherGroupStage(repo, true)],
+        (true, _) | (false, OtherGroup::Untracked) => {
+            &[revert, CommitTarget::OtherGroupStage(repo, true)]
+        }
         (false, _) => &[revert],
     };
     RowActions::of(targets).unwrap_or(RowActions {
@@ -148,13 +161,15 @@ pub(super) fn other_group_actions(repo: usize, group: OtherGroup, staging: bool)
 }
 
 /// 另一个仓库树形显示时目录行的按钮，规则同 [`dir_row_actions`]：`row` 是目录行在
-/// `App::commit_other_rows` 中的下标，`staged` 为暂存区视图中目录是否在「暂存的更改」一组。
-pub(super) fn other_dir_actions(row: usize, staged: Option<bool>) -> RowActions {
+/// `App::commit_other_rows` 中的下标。
+pub(super) fn other_dir_actions(row: usize, group: OtherGroup, staging: bool) -> RowActions {
     let revert = CommitTarget::OtherDirRevert(row);
-    let targets: &[CommitTarget] = match staged {
-        Some(true) => &[CommitTarget::OtherDirStage(row, false)],
-        Some(false) => &[revert, CommitTarget::OtherDirStage(row, true)],
-        None => &[revert],
+    let targets: &[CommitTarget] = match (staging, group) {
+        (true, OtherGroup::Staged) => &[CommitTarget::OtherDirStage(row, false)],
+        (true, _) | (false, OtherGroup::Untracked) => {
+            &[revert, CommitTarget::OtherDirStage(row, true)]
+        }
+        (false, _) => &[revert],
     };
     RowActions::of(targets).unwrap_or(RowActions {
         targets: [revert; 3],

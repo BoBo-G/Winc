@@ -402,13 +402,27 @@ fn press_alert(app: &mut App, button: usize) {
 
 /// 在测试仓库 `dir` 中运行 `git` 命令，失败时 panic。
 pub(super) fn git_in(dir: &Path, args: &[&str]) {
-    let ok = Command::new(git_program())
+    git_bytes(dir, args);
+}
+
+/// 保留开头的空格（如 git status 的暂存标记）。
+fn git_output(dir: &Path, args: &[&str]) -> String {
+    String::from_utf8(git_bytes(dir, args))
+        .unwrap()
+        .trim_end()
+        .to_owned()
+}
+
+/// 读取文件内容时须保留行尾。
+fn git_bytes(dir: &Path, args: &[&str]) -> Vec<u8> {
+    let out = Command::new(git_program())
         .arg("-C")
         .arg(dir)
         .args(args)
         .output()
-        .is_ok_and(|o| o.status.success());
-    assert!(ok, "git {args:?}");
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}");
+    out.stdout
 }
 
 /// 创建测试仓库、打开工作区并开启 Git 模块；git 不可用时返回 `None`（测试跳过）。

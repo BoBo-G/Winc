@@ -133,7 +133,7 @@ impl Shell {
             match m {
                 FromHelper::Blocks { blocks: b, .. } => blocks.clone_from(b),
                 FromHelper::Event {
-                    event: event @ (Event::Open { .. } | Event::OpenUrl(_)),
+                    event: event @ (Event::Open { .. } | Event::OpenUrl(_) | Event::OpenStdin(_)),
                     ..
                 } => {
                     self.opens.push(event.clone());
@@ -292,6 +292,76 @@ fn bash_as_a_login_shell_reads_the_profile() {
     let hidden = sh.run(" echo hidden");
     assert_eq!(sh.output(&hidden), "hidden");
     sh.empty_enter_adds_no_command();
+}
+
+/// 直接从辅助进程收到路径，按实际的先后顺序让接收方打开管道。
+fn check_remote_stdin(ssh: &mut Shell, shell: &str, t: &Temp) {
+    use std::io::Read;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    let tmp = t.0.join("work/中文 ;%");
+    std::fs::create_dir(&tmp).unwrap();
+    // 生产者等到接收方看见第一行才退出。管道中只发几字节时也不能攒到 EOF。
+    let command =
+        r#"sh -c 'printf "甲🙂\000a\n"; read -r gate' | TMPDIR="./中文 ;%/" winc - - b.rs > log"#;
+    ssh.input(&format!("{command}\r"));
+    let event = ssh.client.until(|_, m| {
+        matches!(
+            m,
+            FromHelper::Event {
+                event: Event::OpenStdin(_),
+                ..
+            }
+        )
+    });
+    let FromHelper::Event {
+        event: Event::OpenStdin(path),
+        ..
+    } = event
+    else {
+        unreachable!();
+    };
+    let path = Path::new(std::ffi::OsStr::from_bytes(&path)).to_owned();
+    let dir = path.parent().unwrap();
+    assert_eq!(dir.parent(), Some(tmp.as_path()));
+    assert_eq!(
+        std::fs::metadata(dir).unwrap().permissions().mode() & 0o077,
+        0
+    );
+    assert!(
+        std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_fifo()
+    );
+    let (send, receive) = std::sync::mpsc::channel();
+    let expected = "甲🙂\0a\n".as_bytes();
+    std::thread::spawn(move || {
+        let mut buf = vec![0; expected.len()];
+        std::fs::File::open(path)
+            .unwrap()
+            .read_exact(&mut buf)
+            .unwrap();
+        send.send(buf).unwrap();
+    });
+    assert_eq!(
+        receive.recv_timeout(Duration::from_secs(5)).unwrap(),
+        expected
+    );
+    ssh.input("\r");
+    ssh.until_blocks(|bs| bs.iter().any(|b| b.text == command && b.end.is_some()));
+    let block = ssh.blocks.iter().find(|b| b.text == command).unwrap();
+    assert_eq!(block.exit, Some(0), "{shell}");
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+    assert!(std::fs::read(t.0.join("work/log")).unwrap().is_empty());
+    assert_eq!(
+        std::mem::take(&mut ssh.opens),
+        [Event::Open {
+            path: t.0.join("work/b.rs").as_os_str().as_bytes().to_vec(),
+            directory: false,
+            line: 0,
+            col: 0,
+        }]
+    );
 }
 
 #[test]
@@ -477,5 +547,6 @@ fn only_ssh_shells_offer_winc_and_send_ordered_open_requests() {
         };
         assert_eq!(ssh.run(bad).exit, Some(1), "{shell}");
         assert!(ssh.opens.is_empty(), "{shell}");
+        check_remote_stdin(&mut ssh, shell, &t);
     }
 }

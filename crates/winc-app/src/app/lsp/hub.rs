@@ -331,6 +331,7 @@ impl Hub {
             server.live()
                 && other.same_command(key)
                 && other.project == key.project
+                && other.python == key.python
                 && (key.project.is_none() || other.root == key.root)
                 && path.starts_with(&other.root)
         });
@@ -831,6 +832,8 @@ impl Hub {
                 | InteractiveRequest::Execute(_)
                 | InteractiveRequest::Rename { .. }
                 | InteractiveRequest::Diagnostics(_)
+                | InteractiveRequest::PrepareCallHierarchy(_)
+                | InteractiveRequest::Calls { .. }
                 | InteractiveRequest::WorkspaceSymbols(_),
             ) => super::features::WORKSPACE_REQUEST_TIMEOUT,
             _ => super::features::REQUEST_TIMEOUT,

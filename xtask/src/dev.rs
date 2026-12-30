@@ -114,8 +114,11 @@ const LAYERS: &[(&str, &[&str])] = &[
         "winc-server",
         &["winc-backend", "winc-search", "winc-watch"],
     ),
-    // 消息中的路径与服务进程用同一种写法（`host_path`）；`winc-config` 仅测试依赖。
-    ("winc-watch", &["winc-backend", "winc-config"]),
+    // 路径与服务进程共用 `host_path`，监视名额不足时复用搜索的忽略规则。`winc-config` 仅测试依赖。
+    (
+        "winc-watch",
+        &["winc-backend", "winc-config", "winc-search"],
+    ),
     // `xtask` 编译语言定义时与 `winc-syntax` 共用规则数据的格式。
     (
         "xtask",

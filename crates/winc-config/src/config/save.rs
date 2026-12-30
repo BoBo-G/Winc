@@ -155,7 +155,7 @@ impl Config {
 
     /// 把相对 `base`（上次读入或写出该文件时的配置）修改过的项写入指定文件，目录不存在时先创建。
     ///
-    /// 单独修改服务器命令时优先编辑对应的条目，保留注释。需要整份写出且原文件无法解析
+    /// 单独修改服务器命令或调试适配器时优先编辑对应的条目，保留注释。需要整份写出且原文件无法解析
     /// 或含有注释时，先原样另存为同目录下的 `config.json.bak`。
     /// Unix 上的备份使用私有权限；最终配置可能含凭据时也采用私有权限。
     ///
@@ -169,32 +169,41 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
-        let root = if old.trim_ascii().is_empty() {
-            Some((Json::Object(BTreeMap::new()), false))
+        let original_text = std::str::from_utf8(&old)
+            .ok()
+            .map(|s| if s.trim().is_empty() { "{}\n" } else { s });
+        let debug = if let Some(text) = original_text {
+            edit::prepare_debug_save(self, base, text)
+                .map_err(|e| edit::CommandConflict::wrap(&e, text))?
         } else {
-            std::str::from_utf8(&old).ok().and_then(Json::parse_jsonc)
+            None
         };
+        let (source, base) = match &debug {
+            Some((text, updated)) => (Some(text.as_str()), updated),
+            None => (original_text, base),
+        };
+        let root = source.and_then(Json::parse_jsonc);
         let original = root.as_ref().and_then(|(root, _)| root.as_object());
         let comments = root.as_ref().is_some_and(|&(_, comments)| comments);
 
-        let (edited, servers) =
-            if let Some((root, source)) = original.zip(std::str::from_utf8(&old).ok()) {
-                let source = if source.trim().is_empty() {
-                    "{}\n"
-                } else {
-                    source
-                };
-                let edited = edit::prepare_command_save(self, base, root, source)
-                    .map_err(|e| edit::CommandConflict::wrap(&e, source))?;
-                let servers = if edited.is_none() {
-                    edit::merge_lsp_server_settings(self, base, root)?
-                } else {
-                    None
-                };
-                (edited, servers)
+        let (edited, servers) = if let (Some(root), Some(source), Some(original_text)) =
+            (original, source, original_text)
+        {
+            let edited = if debug.is_some() && base == self {
+                Some(source.to_owned())
             } else {
-                (None, None)
+                edit::prepare_command_save(self, base, root, source)
+                    .map_err(|e| edit::CommandConflict::wrap(&e, original_text))?
             };
+            let servers = if edited.is_none() {
+                edit::merge_lsp_server_settings(self, base, root)?
+            } else {
+                None
+            };
+            (edited, servers)
+        } else {
+            (None, None)
+        };
         let mut backup = None;
         if edited.is_none() && (original.is_none() || comments) {
             let path = path.with_extension("json.bak");

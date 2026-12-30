@@ -55,6 +55,8 @@ pub struct RunConfig {
     pub cwd: Option<String>,
     /// 额外的环境变量，每项是（键，值），按键排序。
     pub env: Vec<(String, String)>,
+    /// 相对于工作目录的环境文件。运行前再读取，同名变量以 env 为准。
+    pub env_file: Option<String>,
     /// 运行前需先执行的同文件内配置名列表。
     pub depends_on: Vec<String>,
     /// 多个依赖项的执行顺序（默认并行）。
@@ -81,6 +83,10 @@ impl RunConfig {
         for (key, value) in &self.env {
             add(key);
             add(value);
+        }
+        if let Some(path) = &self.env_file {
+            add("envFile");
+            add(path);
         }
         if !self.depends_on.is_empty() {
             let order = match self.depends_order {
@@ -399,14 +405,26 @@ fn config(item: &Json, problems: &mut Problems) -> Option<RunConfig> {
     } else {
         None
     };
-    let depends_on = depends_on?;
     let (command, args, env) = command?;
+    let env_file = if item.get("envFile").is_some() {
+        if command.is_empty() {
+            problems
+                .key("envFile")
+                .push(t!("config-run-env-file-command").to_owned());
+            return None;
+        }
+        Some(required(item, "envFile", problems)?)
+    } else {
+        None
+    };
+    let depends_on = depends_on?;
     Some(RunConfig {
         name: name?,
         command,
         args,
         cwd,
         env,
+        env_file,
         depends_on,
         depends_order,
     })
@@ -466,6 +484,7 @@ pub(crate) const FIELDS: &[&str] = &[
     "args",
     "cwd",
     "env",
+    "envFile",
     "dependsOn",
     "dependsOrder",
 ];

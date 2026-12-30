@@ -2,9 +2,9 @@
 //!
 //! 坐标在布局的方向里计算（见 [`Plan`]），最后按图的方向换成屏幕坐标。
 
-use winc_preview::markdown::mermaid::{Dir, Flow, Head, Shape};
+use winc_preview::markdown::mermaid::{Dir, Endpoint, Flow, Head, Shape};
 
-use super::rank::{Plan, Route};
+use super::rank::Plan;
 use super::{Label, Point};
 
 /// 相邻两条轨道的间距，以字号为单位。取自调参：0.6 倍字号（字号 14 时约 8 逻辑像素）时并排的
@@ -54,31 +54,44 @@ pub(super) fn square_routes(
     ports: Ports,
 ) -> (Vec<Option<Squared>>, Vec<f32>) {
     let vertical = matches!(flow.dir, Dir::Down | Dir::Up);
-    let across = |node: usize| if vertical { sizes[node].0 } else { sizes[node].1 } / 2.0;
-    let pointed = |node: usize| {
-        let shape = flow.nodes[node].shape;
-        let round = matches!(
-            shape,
-            Shape::Circle | Shape::DoubleCircle | Shape::Start | Shape::End
-        );
-        ports == Ports::Shared && (round || shape == Shape::Diamond)
+    let center = |end| match end {
+        Endpoint::Node(i) => plan.centers[i].0,
+        Endpoint::Group(g) => (plan.boxes[g][0] + plan.boxes[g][2]) / 2.0,
     };
-    // 形状在离中心横向 `off` 处的半高：菱形和圆形越靠边越矮。
-    let reach = |node: usize, off: f32| {
-        let along = if vertical {
-            sizes[node].1
-        } else {
-            sizes[node].0
-        } / 2.0;
-        let t = (off.abs() / across(node).max(1.0)).min(1.0);
-        match flow.nodes[node].shape {
-            _ if !pointed(node) => along,
-            Shape::Diamond => along * (1.0 - t),
-            _ => along * (1.0 - t * t).sqrt(),
-        }
+    let across = |end| match end {
+        Endpoint::Node(i) => (if vertical { sizes[i].0 } else { sizes[i].1 }) / 2.0,
+        Endpoint::Group(g) => (plan.boxes[g][2] - plan.boxes[g][0]) / 2.0,
+    };
+    let pointed = |end| {
+        let Endpoint::Node(i) = end else { return false };
+        ports == Ports::Shared
+            && matches!(
+                flow.nodes[i].shape,
+                Shape::Circle | Shape::DoubleCircle | Shape::Start | Shape::End | Shape::Diamond
+            )
+    };
+    // 子图的接点在外框上，节点的接点在形状的边缘。菱形和圆形越靠边越矮。
+    let port = |end, from: Point, to: Point| {
+        let down = to.1 > from.1;
+        let y = match end {
+            Endpoint::Group(g) => plan.boxes[g][if down { 3 } else { 1 }],
+            Endpoint::Node(i) => {
+                let mut reach = if vertical { sizes[i].1 } else { sizes[i].0 } / 2.0;
+                if pointed(end) {
+                    let t = ((from.0 - center(end)).abs() / across(end).max(1.0)).min(1.0);
+                    reach *= if flow.nodes[i].shape == Shape::Diamond {
+                        1.0 - t
+                    } else {
+                        (1.0 - t * t).sqrt()
+                    };
+                }
+                from.1 + if down { reach } else { -reach }
+            }
+        };
+        (from.0, y)
     };
     // 接点离中心最远的距离：离角留出 [`CORNER`]，菱形和圆形只用中间的一半。
-    let slack = |node: usize| {
+    let slack = |node| {
         let half = across(node);
         if pointed(node) {
             half * 0.5
@@ -86,14 +99,18 @@ pub(super) fn square_routes(
             (half - s * CORNER).max(half * 0.4)
         }
     };
-    let routes: Vec<Option<&Route>> = (plan.routes.iter())
-        .map(|route| route.as_ref().filter(|r| r.points.len() >= 2))
-        .collect();
+    let routes = &plan.routes;
+    let routed = || {
+        routes
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !r.points.is_empty())
+    };
     // 节点的一侧（`true` 为朝向下一层）上各条连线的端点：连线、是否为终点、对面一点所在的列。
     type Side = Vec<(usize, bool, f32)>;
-    let mut sides: std::collections::BTreeMap<(usize, bool), Side> = Default::default();
-    for (k, edge) in flow.edges.iter().enumerate() {
-        let Some(route) = routes[k] else { continue };
+    let mut sides: std::collections::BTreeMap<(Endpoint, bool), Side> = Default::default();
+    for (k, route) in routed() {
+        let edge = &flow.edges[k];
         let (p, n) = (&route.points, route.points.len());
         let far = 2.min(n - 1);
         sides
@@ -113,12 +130,12 @@ pub(super) fn square_routes(
     let mut head = vec![0f32; flow.edges.len()];
     for (heads, arrows) in [(false, false), (false, true), (true, false)] {
         for (&(node, _), side) in &sides {
-            let center = plan.centers[node].0;
+            let center = center(node);
             let (low, high) = (center - slack(node), center + slack(node));
             let mut ends: Vec<(usize, f32, f32)> = (side.iter())
                 .filter(|end| end.1 == heads && (heads || arrow_tail(end.0) == arrows))
                 .map(|&(k, _, far)| {
-                    let direct = heads && routes[k].is_some_and(|r| r.points.len() == 3);
+                    let direct = heads && routes[k].points.len() == 3;
                     (k, if direct { tail[k] } else { far }, far)
                 })
                 .collect();
@@ -173,8 +190,7 @@ pub(super) fn square_routes(
     let mut lanes: Vec<Vec<Point>> = vec![Vec::new(); flow.edges.len()];
     // 奇数层上无标签的过路点：连线和点的序号。
     let mut passing: Vec<(usize, usize)> = Vec::new();
-    for (k, route) in routes.iter().enumerate() {
-        let Some(route) = route else { continue };
+    for (k, route) in routed() {
         let mut centers = route.points.clone();
         let n = centers.len();
         centers[0].0 = tail[k];
@@ -208,14 +224,14 @@ pub(super) fn square_routes(
                 let half = if vertical { text.w } else { text.h } / 2.0 + s * LABEL_CLEAR;
                 other != k
                     && !flow.edges[other].label.is_empty()
-                    && (route.and_then(|r| r.label))
+                    && route
+                        .label
                         .is_some_and(|p| level(p, at) && (p.0 - at.0).abs() < half)
             })
     };
     for (k, i) in passing {
-        let (Some(route), at) = (routes[k], lanes[k][i]) else {
-            continue;
-        };
+        let route = &routes[k];
+        let at = lanes[k][i];
         if !on_text(k, at) {
             continue;
         }
@@ -233,8 +249,8 @@ pub(super) fn square_routes(
     let mut lines: Vec<Option<Vec<Point>>> = vec![None; flow.edges.len()];
     let mut labels: Vec<Option<Point>> = vec![None; flow.edges.len()];
     let mut jogs: Vec<Jog> = Vec::new();
-    for (k, edge) in flow.edges.iter().enumerate() {
-        let Some(route) = routes[k] else { continue };
+    for (k, route) in routed() {
+        let edge = &flow.edges[k];
         let centers = &lanes[k];
         let n = centers.len();
         labels[k] = route.label.map(|p| {
@@ -242,19 +258,8 @@ pub(super) fn square_routes(
             plan.place(at.map_or(p, |i| centers[i]), flow.dir)
         });
         let mut points = centers.clone();
-        let toward =
-            |from: Point, to: Point, by: f32| (from.0, from.1 + by * (to.1 - from.1).signum());
-        let off = |node: usize, at: f32| at - plan.centers[node].0;
-        points[0] = toward(
-            points[0],
-            points[1],
-            reach(edge.from, off(edge.from, tail[k])),
-        );
-        points[n - 1] = toward(
-            points[n - 1],
-            points[n - 2],
-            reach(edge.to, off(edge.to, head[k])),
-        );
+        points[0] = port(edge.from, centers[0], centers[1]);
+        points[n - 1] = port(edge.to, centers[n - 1], centers[n - 2]);
         for (at, pair) in centers.windows(2).enumerate() {
             let (a, b) = (pair[0], pair[1]);
             // 相差不到 1.5 逻辑像素的不拐弯，画成一条几乎竖直的线。
@@ -349,7 +354,7 @@ pub(super) fn square_routes(
 }
 
 /// 把折线 `points` 的各个拐角换成半径不超过 `radius` 的圆角（以二次贝塞尔曲线近似，各取 4 点）。
-fn rounded(points: &[Point], radius: f32) -> Vec<Point> {
+pub(super) fn rounded(points: &[Point], radius: f32) -> Vec<Point> {
     let mut out = vec![points[0]];
     for w in points.windows(3) {
         let (a, corner, b) = (w[0], w[1], w[2]);

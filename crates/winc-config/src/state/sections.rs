@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::Json;
 
-/// 文件树下方的一个插件收缩栏。
+/// 停靠在文件树下方收缩栏或插件面板中的一个插件页面。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct SessionSection {
     /// 插件标识。
@@ -15,14 +15,14 @@ pub struct SessionSection {
 
 impl SessionSection {
     /// 读出插件和页面标识，缺少时返回 `None`。
-    fn read(item: &Json) -> Option<Self> {
+    pub(super) fn read(item: &Json) -> Option<Self> {
         Some(Self {
             plugin: item.get("plugin")?.as_str()?.to_owned(),
             page: item.get("page")?.as_str()?.to_owned(),
         })
     }
 
-    fn fields(&self) -> [(&'static str, Json); 2] {
+    pub(super) fn fields(&self) -> [(&'static str, Json); 2] {
         [
             ("plugin", Json::String(self.plugin.clone())),
             ("page", Json::String(self.page.clone())),

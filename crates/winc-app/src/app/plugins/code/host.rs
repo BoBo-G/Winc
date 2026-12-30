@@ -20,6 +20,7 @@ use crate::app::plugins::pages::DiskVersion;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 mod content;
+mod ranges;
 #[cfg(test)]
 mod tests;
 mod writes;
@@ -73,10 +74,17 @@ pub(super) struct RunRequest {
 pub(super) enum HostRequest {
     /// `winc/run`。
     Run(RunRequest),
-    /// `winc/readFile`。
-    Read(FileRef, Option<Chunk>, Option<DocumentId>, bool),
-    /// `winc/writeFile`：位置与要写入的内容。
-    Write(FileRef, Vec<u8>, Option<Chunk>, Option<String>),
+    /// 文件位置与要执行的操作。
+    File(FileRef, FileOp),
+}
+
+/// 文件操作携带各自的参数，局部保存必须带凭据。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum FileOp {
+    Read(Option<Chunk>, Option<DocumentId>, bool),
+    Range(ranges::Range, Option<DocumentId>),
+    Write(Vec<u8>, Option<Chunk>, Option<String>),
+    Patch(Vec<fs::Patch>, String),
 }
 
 /// 请求失败时的错误码和说明。
@@ -107,6 +115,7 @@ pub(super) struct Reply {
 #[derive(Debug)]
 enum Payload {
     File(Json),
+    Range(Box<ranges::Read>),
     Program(HeadOutput),
 }
 
@@ -114,6 +123,7 @@ impl Payload {
     fn json(self) -> Json {
         match self {
             Self::File(value) => value,
+            Self::Range(read) => read.json(),
             Self::Program(output) => program_result(output),
         }
     }
@@ -160,26 +170,22 @@ impl ReplyQueue {
         self.bytes.load(Ordering::Acquire)
     }
 
-    fn try_take(&self, ready: impl FnOnce(usize) -> bool) -> Option<Take> {
+    fn try_take(&self, process: &Process) -> Option<Take> {
         let mut done = self.queue.try_lock().ok()?;
-        let Some(next) = done.front() else {
+        let Some(next) = done.front_mut() else {
             return Some(Take::Empty);
         };
-        if !ready(next.bytes()) {
+        if let Ok(Payload::Range(read)) = &mut next.result
+            && read.waiting(process)
+        {
+            return Some(Take::Wait);
+        }
+        if !process.ready(next.bytes()) {
             return Some(Take::Wait);
         }
         let reply = done.pop_front()?;
         self.bytes.fetch_sub(reply.bytes(), Ordering::AcqRel);
         Some(Take::Ready(reply, !done.is_empty()))
-    }
-
-    #[cfg(all(test, unix))]
-    pub(super) fn extend(&self, items: impl IntoIterator<Item = Reply>) {
-        let mut done = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        for item in items {
-            self.bytes.fetch_add(item.bytes(), Ordering::AcqRel);
-            done.push_back(item);
-        }
     }
 }
 
@@ -212,6 +218,7 @@ impl Reply {
     fn bytes(&self) -> usize {
         let data = match &self.result {
             Ok(Payload::Program(output)) => output.stdout.bytes.len() + output.stderr.bytes.len(),
+            Ok(Payload::Range(read)) => read.base64.len(),
             Ok(Payload::File(Json::Object(fields))) => {
                 fields.values().filter_map(Json::as_str).map(str::len).sum()
             }
@@ -330,6 +337,7 @@ fn chunk(
 /// 读取 `winc/readFile` 的参数。
 pub(super) fn read_file(params: &Json) -> Result<Request, Reason> {
     let file = read_file_ref(params, "winc/readFile", None)?;
+    let range = ranges::range(params)?;
     if let Some(request) = super::buffers::unsaved(params, &file)? {
         return Ok(request);
     }
@@ -344,35 +352,33 @@ pub(super) fn read_file(params: &Json) -> Result<Request, Reason> {
                 })
         })
         .transpose()?;
-    Ok(Request::Host(HostRequest::Read(
-        file,
-        chunk(params, "winc/readFile", None)?,
-        tab,
-        match params.get("staged") {
-            None => false,
-            Some(Json::Bool(staged))
-                if !*staged
-                    || tab.is_some()
-                        && params.get("offset").is_none()
-                        && params.get("length").is_none() =>
-            {
-                *staged
-            }
+    let op = if let Some(range) = range {
+        FileOp::Range(range, tab)
+    } else {
+        let chunk = chunk(params, "winc/readFile", None)?;
+        let staged = match params.get("staged") {
+            None | Some(Json::Bool(false)) => false,
+            Some(Json::Bool(true)) if tab.is_some() && chunk.is_none() => true,
             _ => {
                 return Err(Reason::BadParams {
                     method: "winc/readFile",
                     field: "staged",
                 });
             }
-        },
-    )))
+        };
+        FileOp::Read(chunk, tab, staged)
+    };
+    Ok(Request::Host(HostRequest::File(file, op)))
 }
 
-/// 读取 `winc/writeFile` 的参数：位置，以及 `text` 或 `base64` 二者之一。
+/// 读取 `winc/writeFile` 的参数。局部改动、文字和二进制内容互斥。
 pub(super) fn write_file(params: &Json) -> Result<Request, Reason> {
     let method = "winc/writeFile";
     let bad = |field| Reason::BadParams { method, field };
     let file = read_file_ref(params, method, None)?;
+    if params.get("edits").is_some() {
+        return ranges::patches(params, file);
+    }
     if let Some(request) = super::buffers::plain_write(params, &file) {
         return Ok(request);
     }
@@ -385,12 +391,22 @@ pub(super) fn write_file(params: &Json) -> Result<Request, Reason> {
         return Err(bad("text"));
     }
     let chunk = chunk(params, method, Some(data.len()))?;
-    let token = match params.get("saveToken") {
-        None => None,
-        Some(Json::String(token)) if (1..=64).contains(&token.len()) => Some(token.clone()),
-        _ => return Err(bad("saveToken")),
-    };
-    Ok(Request::Host(HostRequest::Write(file, data, chunk, token)))
+    let token = params.get("saveToken").map(save_token).transpose()?;
+    Ok(Request::Host(HostRequest::File(
+        file,
+        FileOp::Write(data, chunk, token),
+    )))
+}
+
+fn save_token(value: &Json) -> Result<String, Reason> {
+    value
+        .as_str()
+        .filter(|token| (1..=64).contains(&token.len()))
+        .map(str::to_owned)
+        .ok_or(Reason::BadParams {
+            method: "winc/writeFile",
+            field: "saveToken",
+        })
 }
 
 /// `winc/run` 运行程序的位置。
@@ -432,12 +448,14 @@ pub(super) fn busy(count: usize) -> Failure {
 struct PageFile {
     disk: Option<DiskVersion>,
     save: Option<SaveWrite>,
-    ordinary: Option<Arc<writes::Ordinary>>,
+    order: Option<Arc<writes::Order>>,
     protected: Vec<PathBuf>,
 }
 
 /// 保存结束时写入资格随请求释放，所有分块共用同一个截止时间。
 struct SaveWrite {
+    tab: DocumentId,
+    basis: Option<fs::Metadata>,
     written: Weak<AtomicBool>,
     until: Instant,
 }
@@ -472,21 +490,22 @@ impl PageFile {
     }
 
     fn write(
-        app: &App,
+        app: &mut App,
         plugin: &str,
         path: &Path,
         token: Option<&str>,
         received: Instant,
+        chunk: Option<Chunk>,
     ) -> Result<Self, Failure> {
-        let plugins = app.plugins.as_ref().ok_or_else(denied)?;
-        let code = &plugins.code;
+        let code = &mut app.plugins.as_mut().ok_or_else(denied)?.code;
         let mut page = Self::default();
         let owner = if let Some(token) = token {
+            let continuation = chunk.is_some_and(|c| c.offset != 0);
             let (pending, (disk, written, until)) = code
                 .saving
-                .iter()
+                .iter_mut()
                 .find_map(|p| {
-                    p.writer(plugin, token, path, received)
+                    p.writer(plugin, token, path, received, continuation)
                         .map(|write| (p, write))
                 })
                 .ok_or_else(denied)?;
@@ -494,12 +513,17 @@ impl PageFile {
                 return Err(lost());
             }
             page.disk = Some(disk);
-            page.save = Some(SaveWrite { written, until });
+            page.save = Some(SaveWrite {
+                tab: pending.tab,
+                basis: pending.basis,
+                written,
+                until,
+            });
             Some(pending.tab)
         } else {
-            page.ordinary = Some(code.writes.begin(received, path));
             None
         };
+        page.order = Some(code.writes.begin(received, path));
         page.protected = protected(app, path, owner)?;
         Ok(page)
     }
@@ -568,15 +592,16 @@ impl PageFile {
         data: Option<&[u8]>,
         access: &fs::FileAccess<'_>,
     ) -> Result<Vec<u8>, Failure> {
-        self.complete(path, data, access, self.ordinary.as_deref())
+        let data = data.map(ranges::Data::Whole);
+        self.complete(path, data, access, self.order.as_deref())
     }
 
     fn complete(
         &self,
         path: &Path,
-        data: Option<&[u8]>,
+        data: Option<ranges::Data<'_>>,
         access: &fs::FileAccess<'_>,
-        ordinary: Option<&writes::Ordinary>,
+        order: Option<&writes::Order>,
     ) -> Result<Vec<u8>, Failure> {
         let access = fs::FileAccess {
             deadline: self
@@ -592,44 +617,53 @@ impl PageFile {
             },
             ..*access
         };
-        let result = if let Some(disk) = &self.disk {
+        let result = if let Some(data) = data {
+            let order = order.ok_or_else(denied)?;
+            order.guarded(path, &self.protected, &access, |access, protected| {
+                if let Some(disk) = &self.disk {
+                    let mut version = disk
+                        .try_lock()
+                        .map_err(|_| std::io::ErrorKind::WouldBlock)?;
+                    version.write(path, access, |meta| {
+                        data.publish(path, meta, protected, access)
+                    })
+                } else if let ranges::Data::Whole(bytes) = data {
+                    access.write_excluding(path, bytes, None, protected)
+                } else {
+                    Err(std::io::ErrorKind::PermissionDenied.into())
+                }
+            })
+        } else if let Some(disk) = &self.disk {
             let mut version = disk.try_lock().map_err(|_| busy(1))?;
-            if let Some(bytes) = data {
-                version.write(path, &access, |meta| {
-                    access.write_excluding(path, bytes, Some(meta), &self.protected)
-                })
-            } else if version.unread() {
+            if version.unread() {
                 let mut meta = None;
-                let result = access.transfer_checked(path, data, &mut meta);
+                let result = access.transfer_checked(path, None, &mut meta);
                 if result.is_ok() {
                     version.record_read(meta, false);
                 }
                 result
             } else {
-                access.transfer(path, data)
+                access.transfer(path, None)
             }
-        } else if let Some(bytes) = data {
-            ordinary
-                .ok_or_else(denied)?
-                .write(path, bytes, &self.protected, &access)
         } else {
             access.transfer(path, None)
         };
-        if result.is_ok()
-            && let Some(done) = self.save.as_ref().and_then(|save| save.written.upgrade())
-        {
+        let bytes = result.map_err(|error| {
+            self.failure(path, &error, access.session.is_some() && data.is_some())
+        })?;
+        if let Some(done) = self.save.as_ref().and_then(|save| save.written.upgrade()) {
             done.store(true, Ordering::Release);
         }
-        result
-            .map_err(|error| self.failure(path, &error, access.session.is_some() && data.is_some()))
+        Ok(bytes)
     }
 
     fn failure(&self, path: &Path, error: &std::io::Error, remote_write: bool) -> Failure {
         match error.kind() {
-            std::io::ErrorKind::AlreadyExists if self.ordinary.is_some() => write_conflict(),
+            std::io::ErrorKind::WouldBlock if self.disk.is_some() => busy(1),
             std::io::ErrorKind::AlreadyExists if self.disk.is_some() => {
                 (CONFLICT, t!("plugin-page-conflict").to_owned())
             }
+            std::io::ErrorKind::AlreadyExists if self.order.is_some() => write_conflict(),
             std::io::ErrorKind::FileTooLarge => {
                 (TOO_LARGE, t!("plugin-log-code-file-too-large").to_owned())
             }
@@ -651,7 +685,7 @@ pub(super) struct Transfers {
 
 struct Sequence {
     page: Option<Weak<AtomicBool>>,
-    ordinary: Option<Arc<writes::Ordinary>>,
+    order: Option<Arc<writes::Order>>,
     disk: Option<DiskVersion>,
     path: PathBuf,
     root: Option<PathBuf>,
@@ -661,17 +695,48 @@ struct Sequence {
     total: usize,
 }
 
+impl Sequence {
+    /// 工作线程可能乱序启动。较早受理的写入不能清除后来的分块。
+    fn newer_than(&self, page: &PageFile) -> bool {
+        self.order
+            .as_ref()
+            .zip(page.order.as_ref())
+            .is_some_and(|(a, b)| a.id > b.id)
+    }
+}
+
 impl Transfers {
-    /// 非分块写入开始前放弃同一路径未完成的分块缓冲，避免阻塞自身。
-    fn clear_write(&self, path: &Path) {
-        let mut pending = self.write.lock().unwrap_or_else(PoisonError::into_inner);
-        let stale = if pending.as_ref().is_some_and(|s| s.path == path) {
-            pending.take()
-        } else {
-            None
+    fn execute(
+        &self,
+        path: PathBuf,
+        op: FileOp,
+        page: PageFile,
+        source: Option<ranges::Source>,
+        access: fs::FileAccess<'_>,
+    ) -> Result<Payload, Failure> {
+        let whole = fs::FileAccess {
+            limit: i64::MAX as usize,
+            ..access
         };
-        drop(pending);
-        drop(stale);
+        if matches!(op, FileOp::Write(_, None, _) | FileOp::Patch(..)) {
+            let mut pending = self.write.lock().unwrap_or_else(PoisonError::into_inner);
+            let stale = pending.take_if(|s| s.path == path && !s.newer_than(&page));
+            drop(pending);
+            drop(stale);
+        }
+        match op {
+            FileOp::Range(range, tab) => return page.range(path, range, tab, &whole),
+            FileOp::Read(Some(chunk), _, _) => self.part(&path, None, chunk, &page, &access),
+            FileOp::Read(None, _, _) => transfer(&page, &path, None, &access),
+            FileOp::Write(data, Some(chunk), _) => {
+                self.part(&path, Some(&data), chunk, &page, &access)
+            }
+            FileOp::Write(data, None, _) => transfer(&page, &path, Some(&data), &access),
+            FileOp::Patch(edits, _) => {
+                page.patch(&path, &edits, &source.ok_or_else(denied)?, &whole)
+            }
+        }
+        .map(Payload::File)
     }
 
     /// 只在工作线程执行。各分块必须连续，收齐后才一次性替换文件。
@@ -690,12 +755,23 @@ impl Transfers {
             &self.read
         };
         let mut pending = slot.try_lock().map_err(|_| busy(1))?;
+        // 新写入可能先于旧首块进入工作线程，此时不能重新占住同一路径的队列。
+        if page
+            .save
+            .as_ref()
+            .is_some_and(|save| save.written.strong_count() == 0)
+        {
+            return Err(denied());
+        }
         let invalid = || {
             (
                 messages::INVALID_PARAMS,
                 t!("plugin-log-code-chunk").to_owned(),
             )
         };
+        if pending.as_ref().is_some_and(|s| s.newer_than(page)) {
+            return Err(invalid());
+        }
         if offset == 0 {
             *pending = None;
             let bytes = if data.is_some() {
@@ -705,7 +781,7 @@ impl Transfers {
             };
             *pending = Some(Sequence {
                 page: page.save.as_ref().map(|s| s.written.clone()),
-                ordinary: page.ordinary.clone(),
+                order: page.order.clone(),
                 disk: page.disk.clone(),
                 path: path.to_owned(),
                 root: access.root.map(Path::to_owned),
@@ -728,21 +804,16 @@ impl Transfers {
                     _ => false,
                 }
                 && s.next == offset
+                && (data.is_none() || s.total == length)
                 && s.root.as_deref() == access.root
                 && s.session.as_ref().is_none_or(Session::current)
         }) else {
-            let stale = pending.take();
+            let stale = pending.take_if(|s| s.path == path);
             drop(pending);
             drop(stale);
             return Err(invalid());
         };
         if let Some(data) = data {
-            if length != sequence.total {
-                let stale = pending.take();
-                drop(pending);
-                drop(stale);
-                return Err(invalid());
-            }
             sequence.bytes.extend_from_slice(data);
             sequence.next += data.len();
             let done = sequence.next == length;
@@ -751,9 +822,9 @@ impl Transfers {
                 drop(pending);
                 page.complete(
                     path,
-                    Some(&complete.bytes),
+                    Some(ranges::Data::Whole(&complete.bytes)),
                     access,
-                    complete.ordinary.as_deref(),
+                    complete.order.as_deref(),
                 )?;
             }
             return Ok(Json::object([("written", Json::Bool(done))]));
@@ -855,15 +926,15 @@ fn check_remote_dir(
     Ok(resolved)
 }
 
-/// 在 `place` 运行 `request`，本机的程序在用户 shell 的环境 `shell` 中查找。要等程序结束，
-/// 在工作线程上调用。
+/// 在 `place` 运行 `request`，本机的程序在用户 shell 的环境 `shell` 中查找。`grants` 与 `folder` 为
+/// 插件已批准的权限和所在的目录。要等程序结束，在工作线程上调用。
 fn run_program(
     shell: &Shell,
     (place, cwd_root): (&Place, Option<&Path>),
     request: RunRequest,
     cancel: &Cancel,
     session: Option<&Session>,
-    grants: &[Permission],
+    (grants, folder): (&[Permission], &Path),
     deadline: Instant,
 ) -> Result<Payload, Failure> {
     let (local_cwd, remote_cwd) = match (cwd_root, place) {
@@ -877,7 +948,8 @@ fn run_program(
     let RunRequest { argv, stdin, .. } = request;
     let windows = session.map_or(cfg!(windows), |session| session.host().is_windows());
     let program = &argv[0];
-    if !argv::permitted(grants, &argv, windows) {
+    let folder = session.is_none().then_some(folder);
+    if !argv::permitted(grants, &argv, windows, folder) {
         return Err(denied());
     }
     let failed = |error: String| {
@@ -959,58 +1031,6 @@ fn program_result(output: HeadOutput) -> Json {
 }
 
 impl App {
-    /// 在两次运行中复用请求标识和序号，让旧应答先进入新进程的应答箱。
-    #[cfg(all(test, unix))]
-    pub(in crate::app) fn check_late_reply(&mut self, plugin: &str, id: Json) {
-        let start = |app: &mut App, value| {
-            let process = app
-                .plugins
-                .as_mut()
-                .unwrap()
-                .code
-                .running
-                .get_mut(plugin)
-                .unwrap();
-            process.jobs.push(Job {
-                request: None,
-                token: 1,
-                run: true,
-                stage: None,
-                cancel: Cancel::default(),
-            });
-            Reply {
-                page_save: false,
-                token: 1,
-                generation: process.generation,
-                receipt: Receipt::default(),
-                id: id.clone(),
-                method: "winc/run",
-                result: Ok(Payload::File(Json::Number(value))),
-            }
-        };
-        let late = start(self, 1.0);
-        self.code_fake_stop(plugin);
-        self.code_fake_start(plugin, "python3 main.py");
-        let fresh = start(self, 2.0);
-        assert_ne!(late.generation, fresh.generation);
-        let process = self
-            .plugins
-            .as_ref()
-            .unwrap()
-            .code
-            .running
-            .get(plugin)
-            .unwrap();
-        process.replies.extend([late, fresh]);
-        self.code_wake(plugin);
-        assert!(self.code_fake_sent(plugin).is_empty());
-        self.code_wake(plugin);
-        assert_eq!(
-            self.code_fake_sent(plugin),
-            [messages::response(id, Json::Number(2.0))]
-        );
-    }
-
     /// 处理插件 `plugin` 的请求 `id`（方法 `method`）：检查位置之后交给工作线程执行。
     pub(super) fn code_host(
         &mut self,
@@ -1024,10 +1044,10 @@ impl App {
         let Some(code) = self.contributions().and_then(|all| all.code.get(plugin)) else {
             return self.code_answer(plugin, id, method, Err(denied()));
         };
-        let grants = Arc::clone(&code.grants);
-        let staged = matches!(request, HostRequest::Read(_, _, _, true));
-        let (file, write, chunk, tab) = match request {
+        let (file, op) = match request {
             HostRequest::Run(run) => {
+                let grants = Arc::clone(&code.grants);
+                let folder = code.launch.folder.clone();
                 let place = match self.code_run_place(run.cwd.as_ref()) {
                     Ok(place) => place,
                     Err(error) => return self.code_answer(plugin, id, method, Err(error)),
@@ -1057,7 +1077,7 @@ impl App {
                 };
                 let shell = self.format.formatter.shell().clone();
                 let deadline = received + run.timeout;
-                return self.code_spawn(
+                self.code_spawn(
                     plugin,
                     (id, method, None),
                     false,
@@ -1069,16 +1089,14 @@ impl App {
                             run,
                             cancel,
                             bound.session.as_ref(),
-                            &grants,
+                            (&grants, &folder),
                             deadline,
                         )
                     },
                 );
+                return;
             }
-            HostRequest::Read(file, chunk, tab, _) => (file, None, chunk, tab),
-            HostRequest::Write(file, data, chunk, token) => {
-                (file, Some((data, token)), chunk, None)
-            }
+            HostRequest::File(file, op) => (file, op),
         };
         let path = match self.code_reach(&file) {
             Ok(path) => path,
@@ -1091,68 +1109,64 @@ impl App {
             Err(error) => return self.code_answer(plugin, id, method, Err(error)),
         };
         let deadline = Instant::now() + FILE_TIMEOUT;
-        // 用户放下或选中的文件只能读取，且只限这个确切的路径。
-        let granted = write.is_none() && self.code_user_file(plugin, &path);
-        let (data, page) = match write {
-            Some((data, token)) => (
-                Some(data),
-                PageFile::write(self, plugin, &path, token.as_deref(), received),
-            ),
-            None => (None, PageFile::read(self, plugin, &path, tab)),
+        let page = match &op {
+            FileOp::Read(_, tab, _) | FileOp::Range(_, tab) => {
+                PageFile::read(self, plugin, &path, *tab)
+            }
+            FileOp::Write(_, chunk, token) => {
+                PageFile::write(self, plugin, &path, token.as_deref(), received, *chunk)
+            }
+            FileOp::Patch(_, token) => {
+                PageFile::write(self, plugin, &path, Some(token), received, None)
+            }
         };
         let page = match page {
             Ok(page) => page,
             Err(error) => return self.code_answer(plugin, id, method, Err(error)),
         };
         // 本页读取和持有效保存凭据的写入由页面授权，其他路径按清单核对。
-        let mut page_root = None;
-        let scope = if let Some(disk) = &page.disk {
-            if !grants.contains(&Permission::AllFiles) {
-                page_root = self.workspace_root_for(&path);
+        let root = if let Some(disk) = &page.disk {
+            let root = self.code_page_root(plugin, &path);
+            if let FileOp::Read(_, Some(tab), true) = &op {
+                return self.stage_content(plugin, id, *tab, (path, root), disk.clone(), bound);
             }
-            if staged && let Some(tab) = tab {
-                return self.stage_content(plugin, id, tab, (path, page_root), disk.clone(), bound);
-            }
-            None
-        } else if granted {
+            root
+        } else if matches!(op, FileOp::Read(..) | FileOp::Range(..))
+            && self.code_user_file(plugin, &path)
+        {
             None
         } else {
-            Some((grants, self.editor.root().map(Path::to_owned)))
+            match self.code_file_root(plugin) {
+                Ok(root) => root,
+                Err(error) => return self.code_answer(plugin, id, method, Err(error)),
+            }
         };
-        let transfers = self
-            .plugins
-            .as_ref()
-            .and_then(|p| p.code.running.get(plugin))
-            .map(|process| process.transfers.clone());
+        let source = if matches!(op, FileOp::Patch(..)) {
+            match page.patch_source(self, plugin, receipt) {
+                Ok(source) => Some(source),
+                Err(error) => return self.code_answer(plugin, id, method, Err(error)),
+            }
+        } else {
+            None
+        };
+        let Some(process) = self.code_process_mut(plugin) else {
+            return;
+        };
+        let transfers = process.transfers.clone();
         self.code_spawn(
             plugin,
             (id, method, None),
             page.save.is_some(),
             bound,
             move |cancel, bound| {
-                let root = match &scope {
-                    Some((grants, dir)) => scope::root(grants, dir.as_deref())?,
-                    None => page_root.as_deref(),
-                };
                 let access = fs::FileAccess {
-                    root,
+                    root: root.as_deref(),
                     limit: PLUGIN_TEXT_LIMIT,
                     session: bound.session.as_ref(),
                     deadline,
                     cancelled: &|| cancel.is_cancelled() || !bound.valid(),
                 };
-                if let Some(chunk) = chunk {
-                    return transfers
-                        .ok_or_else(denied)?
-                        .part(&path, data.as_deref(), chunk, &page, &access)
-                        .map(Payload::File);
-                }
-                if data.is_some()
-                    && let Some(transfers) = &transfers
-                {
-                    transfers.clear_write(&path);
-                }
-                transfer(&page, &path, data.as_deref(), &access).map(Payload::File)
+                transfers.execute(path, op, page, source, access)
             },
         );
     }
@@ -1199,8 +1213,7 @@ impl App {
         if busy.is_some_and(|count| count >= MAX_JOBS) {
             return self.code_answer(plugin, id, method, Err(super::host::busy(MAX_JOBS)));
         }
-        let Some(process) = (self.plugins.as_mut()).and_then(|p| p.code.running.get_mut(plugin))
-        else {
+        let Some(process) = self.code_process_mut(plugin) else {
             return;
         };
         if !page_save
@@ -1306,8 +1319,7 @@ impl App {
                     text.len()
                 }
             };
-        let process = (self.plugins.as_mut()).and_then(|p| p.code.running.get_mut(plugin));
-        if let Some(process) = process {
+        if let Some(process) = self.code_process_mut(plugin) {
             process.send_with(bytes, Instant::now(), move || {
                 let body = match result {
                     Ok(result) => messages::response(id.clone(), result),
@@ -1333,7 +1345,7 @@ impl App {
         if process.jobs.is_empty() || !process.running() {
             return;
         }
-        let (reply, more) = match process.replies.try_take(|bytes| process.ready(bytes)) {
+        let (mut reply, more) = match process.replies.try_take(process) {
             None => return,
             Some(Take::Empty) => {
                 process.reply_wait = false;
@@ -1378,12 +1390,21 @@ impl App {
             registration = Some(stage.registration());
             plugins.code.staged.insert(stage.tab, *stage);
         }
+        if let Ok(Payload::Range(read)) = &mut reply.result
+            && reply.receipt.valid()
+            && let Err(error) = read.record(self, plugin)
+        {
+            reply.result = Err(error);
+        }
         let bytes = reply.bytes();
         let receipt = reply.receipt;
         let method = reply.method;
         let id = reply.id;
         match reply.result {
             Ok(result) => {
+                let Some(process) = self.code_process_mut(plugin) else {
+                    return;
+                };
                 process.send_with(bytes, Instant::now(), move || {
                     let result = result.json();
                     let published = method == "winc/writeFile"

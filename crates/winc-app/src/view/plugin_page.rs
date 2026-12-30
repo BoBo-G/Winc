@@ -341,6 +341,8 @@ struct RowPaint {
     readouts: HashMap<Arc<str>, (crate::app::plugins::pages::controls::Thumbs, String)>,
     /// 正文列的左边。
     left: f32,
+    /// 正文列的右边。
+    right: f32,
     /// 绘制范围。
     area: Rect,
     /// 焦点环的绘制范围：容器的绘制范围在内容未被滚走的几侧向外扩出 [`FOCUS_BLEED`]，
@@ -633,19 +635,14 @@ fn draw_row(
             let offset = key
                 .as_ref()
                 .and_then(|key| {
-                    let offsets = &mut app.plugin_page_mut(doc)?.view.offsets;
-                    let saved = offsets.get_mut(key)?;
-                    let offset = saved.clamp(0.0, max);
-                    if paint.save_offsets {
-                        if *end && offset == max {
-                            offsets.remove(key);
-                        } else {
-                            *saved = offset;
-                        }
+                    let view = &mut app.plugin_page_mut(doc)?.view;
+                    let offset = view.offset(key, max, *end);
+                    if paint.save_offsets && offset == max {
+                        view.sync_offset(key, offset, max, *end);
                     }
                     Some(offset)
                 })
-                .unwrap_or(if *end { max } else { 0.0 });
+                .unwrap_or_default();
             let top = track.y - (offset * frame.scale()).round() / frame.scale();
             let clip = track.intersect(area);
             let animating = *reveal < 1.0;
@@ -669,14 +666,6 @@ fn draw_row(
                 content.visible(clip.y - top, clip.bottom() - top, |child| {
                     draw_row(app, frame, paint, child, top + child.y, images);
                 });
-                if let Some(key) = key
-                    && let Some((thumb, look)) =
-                        paint
-                            .bars
-                            .show(app, Some((key, *end)), track, clip, offset, max)
-                {
-                    draw_thumb(frame, &app.palette, thumb, look);
-                }
             };
             frame.within(ring, |frame| {
                 if animating {
@@ -686,6 +675,27 @@ fn draw_row(
                     draw_children(app, frame, paint);
                 }
             });
+            // 容器占满正文列时，滚动条画在页面右侧的留白中，不遮挡内容。
+            let gutter = if track.right() + 1.0 >= paint.right && !paint.in_card {
+                (area.right() - track.right()).clamp(0.0, winc_theme::SCROLLBAR_HIT)
+            } else {
+                0.0
+            };
+            let widen = |r: Rect| Rect::new(r.x, r.y, r.w + gutter, r.h);
+            if let Some(key) = key
+                && let Some((thumb, look)) = (paint.bars).show(
+                    app,
+                    Some((key, *end)),
+                    widen(track),
+                    widen(clip),
+                    offset,
+                    max,
+                )
+            {
+                frame.within(widen(clip), |frame| {
+                    draw_thumb(frame, &app.palette, thumb, look);
+                });
+            }
             paint.area = area;
             paint.ring = outer;
             paint.base = base;
@@ -781,7 +791,7 @@ fn draw_row(
                     / 0.78;
                 let ink = tone.map_or(app.palette.text_muted, |tone| tone_color(app, tone));
                 icons::spinner(frame, center(rect), 5.2, turn, ink, clip);
-                app.request_redraw();
+                app.keep_page_spinning();
                 return;
             }
             let font = Font::ui(size);
@@ -1038,8 +1048,8 @@ fn draw_row(
                         (input, cache),
                         placeholder,
                         (rect, area, paint.ring),
-                        focused,
-                        seamless,
+                        paint.doc,
+                        (focused, seamless),
                     );
                 });
                 paint.room = paint.room.saturating_sub(cache.bytes());
@@ -1117,7 +1127,7 @@ pub(super) fn draw_indeterminate_bar(
     let start = bar_rect.x - span + (bar_rect.w + span) * eased;
     let bar = Rect::new(start, bar_rect.y, span, bar_rect.h);
     frame.rect_clipped(bar, radius, fill, clip);
-    app.request_redraw();
+    app.keep_page_spinning();
 }
 
 fn empty_id() -> Arc<str> {
@@ -1178,8 +1188,8 @@ fn draw_input(
     (input, cache): (&mut PageField, &mut FieldPaint),
     placeholder: &str,
     (rect, area, ring): (Rect, Rect, Rect),
-    focused: bool,
-    seamless: bool,
+    doc: DocumentId,
+    (focused, seamless): (bool, bool),
 ) {
     if !seamless {
         frame.within(ring, |frame| {
@@ -1193,7 +1203,9 @@ fn draw_input(
         }
         let inset = if seamless { 6.0 } else { DIALOG_FIELD_INSET };
         let text = rect.inset(inset, FIELD_PAD);
-        cache.draw(app, frame, text, input, placeholder, focused)
+        let caret = cache.draw(app, frame, text, input, placeholder, focused);
+        code_cell::draw_problems(app, frame, (doc, input), text);
+        caret
     });
     if focused {
         app.ime.cursor = caret;

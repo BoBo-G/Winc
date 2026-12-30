@@ -233,6 +233,8 @@ pub enum MenuCommand {
     GroupFolder(usize, usize),
     /// 用系统为该类文件设置的默认应用打开；目录在系统文件管理器中打开。
     OpenWithDefaultApp,
+    /// 从文件树按页查看远端文件，不先以文本打开。
+    BrowseRemoteText,
     /// 在系统文件管理器中显示。
     Reveal,
     OpenInTerminal,
@@ -435,6 +437,8 @@ pub enum MenuCommand {
     /// 打开光标处的链接。
     OpenLink,
     FindReferences,
+    /// 查看光标处符号的调用者及被调用者。
+    CallHierarchy,
     /// 有选区时在文件中查找选中的文字。
     FindInFiles,
     /// 在当前行添加书签。
@@ -465,6 +469,10 @@ pub enum MenuCommand {
     CompareWithTab(DocumentId),
     /// 设置中「添加语言…」菜单的一项，参数为语言在 `winc_syntax::languages()` 中的序号（从 0 起）。
     Language(usize),
+    /// 按语言选择调试器，未指定时跟随插件。
+    Debugger(Option<&'static str>),
+    /// 为当前语言添加自定义适配器。
+    AddDebugAdapter,
     /// 设置中「排除的语言」菜单的一项：切换某种语言保存时是否跳过格式化和修复，
     /// 参数为语言序号（从 0 起）。
     SkipOnSave(usize),
@@ -493,6 +501,8 @@ pub enum MenuCommand {
     /// 设置中「拉取方式」菜单的一项，参数为 [`PullMode::ALL`](winc_config::PullMode::ALL) 中的
     /// 序号（从 0 起）。
     PullMode(usize),
+    /// 语言服务器或调试是否启用，`None` 由已有插件与配置决定。
+    ToolMode(Option<bool>),
     /// 设置中「接口协议」菜单的一项，参数为 [`AiProtocol::ALL`](winc_config::AiProtocol::ALL)
     /// 中的序号（从 0 起）。
     AiProtocol(usize),
@@ -542,6 +552,8 @@ pub enum MenuCommand {
     /// 设置中「背景显示方式」菜单的一项，参数为
     /// [`BackgroundFit::ALL`](winc_config::BackgroundFit::ALL) 中的序号（从 0 起）。
     BackgroundFit(usize),
+    /// Markdown 默认视图，`None` 表示记住上次选择。
+    MarkdownDefaultView(Option<winc_config::MarkdownView>),
     /// [`TextWidth::ALL`](winc_config::TextWidth::ALL) 中的序号（从 0 起）。
     TextWidth(usize),
     /// 分栏时预览所在的位置。
@@ -814,6 +826,8 @@ pub enum MenuCommand {
     CommitSortBy(crate::app::CommitSort),
     /// 提交视图：在当前仓库的更改之后列出其他仓库的更改（开着时打勾）。
     CommitAllRepositories,
+    /// 提交视图：列出多个仓库时把没有更改的仓库收在末尾的一组里（开着时打勾）。
+    CommitGroupRepositories,
     /// 提交视图：显示暂存区，列表分出「已暂存的更改」一组（开着时打勾）。
     CommitStagingArea,
     /// 提交视图的「⋯」：展开所有组和目录。
@@ -833,6 +847,8 @@ pub enum MenuCommand {
     /// 「提交 ⌄」（卡片太窄、底行放不下勾选框时）和「上一次提交」的「⋯」：开关「修改上一次
     /// 提交」（开着时打勾）。
     CommitAmend,
+    /// 暂存区布局中是否一并提交其他仓库已暂存的更改。
+    CommitOtherStaged,
     /// 提交按钮的菜单：这个仓库提交时附加签署行（开着时打勾）。
     CommitSignOff,
     /// 提交按钮的菜单：下一次提交不运行钩子（开着时打勾，提交成功后关闭）。
@@ -855,6 +871,8 @@ pub enum MenuCommand {
     CommitRefresh,
     /// 文件树工具栏的「⋯」：折叠所有目录。
     TreeCollapseAll,
+    /// 展开所有目录。
+    TreeExpandAll,
     /// 文件树工具栏的「⋯」：定位当前文件。
     TreeLocate,
     /// 文件树工具栏的「⋯」：显示或隐藏「已打开的编辑器」面板。
@@ -959,6 +977,18 @@ const LINE_ENDINGS: [LineEnding; 3] = [LineEnding::Lf, LineEnding::CrLf, LineEnd
 pub const INDENT_SIZES: std::ops::RangeInclusive<usize> = 1..=8;
 
 impl MenuCommand {
+    /// 编辑器、Markdown 预览和终端中的文件链接共用的操作。
+    fn acts_on_link_path(self) -> bool {
+        matches!(
+            self,
+            Self::CopyPath
+                | Self::CopyRelativePath
+                | Self::OpenWithDefaultApp
+                | Self::Reveal
+                | Self::RevealInTree
+        )
+    }
+
     /// 是否由插件模块执行：插件贡献的菜单命令和片段的自定义。
     pub fn runs_in_plugins(self) -> bool {
         matches!(
@@ -1186,6 +1216,7 @@ fn tree_tool_of(command: MenuCommand) -> Option<TreeTool> {
         MenuCommand::NewFolder => TreeTool::NewFolder,
         MenuCommand::TreeRefresh => TreeTool::Refresh,
         MenuCommand::TreeCollapseAll => TreeTool::CollapseAll,
+        MenuCommand::TreeExpandAll => TreeTool::ExpandAll,
         MenuCommand::TreeLocate => TreeTool::Locate,
         _ => return None,
     })
@@ -1200,11 +1231,12 @@ impl App {
         let mut entries: Vec<MenuEntry> = winc_layout::folded_tools(self.hits.tree_tools.len())
             .iter()
             .map(|&tool| {
-                let command = match tool {
+                let command = match self.tree_tool(tool) {
                     TreeTool::NewFile => MenuCommand::NewFile,
                     TreeTool::NewFolder => MenuCommand::NewFolder,
                     TreeTool::Refresh => MenuCommand::TreeRefresh,
                     TreeTool::CollapseAll => MenuCommand::TreeCollapseAll,
+                    TreeTool::ExpandAll => MenuCommand::TreeExpandAll,
                     TreeTool::Locate => MenuCommand::TreeLocate,
                 };
                 MenuEntry::Item(command, true)
@@ -1271,6 +1303,31 @@ impl App {
         menu
     }
 
+    /// 菜单显示和执行时都按编辑器的工作区解析终端中的文件链接。
+    fn terminal_link_path(&self, link: &crate::app::terminal::link::Target) -> Option<PathBuf> {
+        use crate::app::terminal::link::Target;
+        match link {
+            Target::Url(_) => None,
+            Target::File { path, .. } | Target::Problem { path, .. } => {
+                Some(self.editor.document_path(path))
+            }
+        }
+    }
+
+    /// 编辑器和终端的链接操作置于菜单顶部。仅终端中的网址提供复制地址。
+    fn open_link_menu(&self, path: Option<&Path>, copy_url: bool) -> Vec<MenuEntry> {
+        use MenuEntry::{Item, Separator};
+
+        let mut entries = vec![Item(MenuCommand::OpenLink, true)];
+        if let Some(path) = path {
+            entries.extend(self.local_file_link_menu(path));
+        } else if copy_url {
+            entries.push(Item(MenuCommand::CopyLinkUrl, true));
+        }
+        entries.push(Separator);
+        entries
+    }
+
     /// 返回预览/所见即所得 Markdown 菜单顶部的链接复制项与本地文件快捷项。
     fn markdown_link_menu_for(&self, link: Option<&MarkdownMenuLink>) -> Vec<MenuEntry> {
         let file_entries = link
@@ -1294,5 +1351,35 @@ impl App {
             .as_ref()
             .is_some_and(|ws| ws.folder_of(path).is_some());
         local_file_link_entries(exists, remote, in_workspace)
+    }
+
+    /// 下拉菜单和「⋯ → 运行」共用的运行配置项，按目录分组，末尾附编辑或初始化入口。
+    fn run_config_menu_entries(&self, edit_cmd: MenuCommand) -> Vec<MenuEntry> {
+        let mut entries = Vec::new();
+        for (i, entry) in self.run.list.iter().enumerate() {
+            if i > 0 && self.run.list[i - 1].folder != entry.folder {
+                entries.push(MenuEntry::Separator);
+            }
+            entries.push(MenuEntry::Item(MenuCommand::RunSelect(i), true));
+        }
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::Item(edit_cmd, true));
+        entries
+    }
+
+    /// 右键「+」和「⋯ → 选择 Shell」共用的 Shell 与 SSH 终端菜单项。
+    fn terminal_shell_menu_entries(&self) -> Vec<MenuEntry> {
+        let shells = self.terminal_menu_shells().len();
+        let mut entries: Vec<_> = (0..shells)
+            .filter(|_| shells > 1)
+            .map(|i| MenuEntry::Item(MenuCommand::NewTerminalShell(i), true))
+            .collect();
+        if self.remote_enabled() {
+            if !entries.is_empty() {
+                entries.push(MenuEntry::Separator);
+            }
+            entries.push(MenuEntry::Item(MenuCommand::NewSshTerminal, true));
+        }
+        entries
     }
 }

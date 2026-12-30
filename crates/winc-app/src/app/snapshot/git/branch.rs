@@ -192,6 +192,13 @@ fn push_uses_the_confirmed_source_and_target() {
     press_alert(&mut app, 0);
     assert_eq!(rev(&remote, "refs/for/main"), rev(&root, "main"));
     assert_eq!(rev(&remote, "refs/heads/main"), base);
+
+    // 对话框打开后切换分支，不能把新分支的提交推到原目标。
+    app.git_refresh();
+    app.push_to();
+    git_in(&root, &["switch", "-q", "feature"]);
+    press_alert(&mut app, 0);
+    assert_eq!(rev(&remote, "refs/heads/main"), base);
     let _ = std::fs::remove_dir_all(&remote);
     let _ = std::fs::remove_dir_all(&root);
 }

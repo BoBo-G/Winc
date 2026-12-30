@@ -5,7 +5,7 @@ use super::files::{
 };
 use super::*;
 use crate::app::git::log::RowName;
-use crate::app::git::log::{BRANCH_ROW, BranchRow};
+use crate::app::git::log::{BRANCH_ROW, BranchRow, LogBranchRow};
 use crate::view::git::commit::draw_count_pill_in;
 use crate::view::git::track::{self, Count};
 
@@ -53,16 +53,12 @@ pub(super) fn draw_branches(
     let full = parts.branches_w;
     let slid = LogParts::branch_content(Rect::new(area.right() - full, area.y, full, area.h));
     let area = Rect::new(area.x, area.y, area.w - 1.0, area.h);
-    let filter = &view.query.branches;
     // 展开、收起途中按行数较多的那一版画（见 `PanelFold`）。
     let fold = app.git.log.branch_fold.as_ref();
     let rows = fold.map_or_else(|| app.log_branch_rows(), |f| f.rows.clone());
     let is_selected = |i: usize| {
-        rows.get(i).is_some_and(|row| {
-            filter
-                .iter()
-                .any(|name| app.log_reference_matches(row, name))
-        })
+        rows.get(i)
+            .is_some_and(|row| app.log_row_selected(row, &view.query))
     };
     let opened = parts.branches.w >= full;
     let lane = Lane {
@@ -88,22 +84,13 @@ pub(super) fn draw_branches(
         let star_hovered = over(LogTarget::StarBranch(i));
         let hovered = star_hovered || over(target);
         let chosen = is_selected(i);
-        let (starable, starred) = match row {
-            BranchRow::Branch { index, .. } => (
-                true,
-                app.git
-                    .branches
-                    .get(*index)
-                    .is_some_and(|b| app.is_favorite_branch(b)),
-            ),
-            _ => (false, false),
-        };
         let shown = BranchLine {
+            entry: row,
             lane: &lane,
             row: band,
             hovered,
-            starable,
-            starred,
+            starable: matches!(row.item(), Some(BranchRow::Branch { .. })),
+            starred: app.log_branch_starred(row),
             star_hovered,
             color: row_color(p, chosen, false, hovered),
             radii: row_radii(i, chosen, is_selected),
@@ -113,7 +100,38 @@ pub(super) fn draw_branches(
                 _ => None,
             },
         };
-        let out = draw_branch_row(app, frame, row, &shown);
+        let out = match row {
+            LogBranchRow::Item { row, .. } => draw_branch_row(app, frame, row, &shown),
+            LogBranchRow::Repository {
+                root,
+                name,
+                open,
+                error,
+            } => {
+                let ax = arrow_x(lane.content.0, 0);
+                let icon = ax + 8.0;
+                let key = row.name_key(String::new());
+                let mut out =
+                    draw_ref_name(app, frame, &shown, (key, false, (name, None)), icon, &[]);
+                let turned = shown.turned.unwrap_or(f32::from(u8::from(*open)));
+                icons::chevron_turned(
+                    frame,
+                    (ax, center(band).1),
+                    6.0,
+                    turned * FRAC_PI_2,
+                    p.text_dim,
+                    clip,
+                );
+                let cx = icon + icons::FOLDER_WIDTH / 2.0;
+                if error.is_some() {
+                    icons::error(frame, (cx, center(band).1), p.error, clip);
+                    out.cut = true;
+                } else {
+                    super::repository_dot(app, frame, root, cx, band, clip);
+                }
+                out
+            }
+        };
         if out.cut {
             long.push(i);
         }
@@ -155,6 +173,7 @@ const STAR_W: f32 = 22.0;
 
 /// 分支面板里一行的位置和状态。
 struct BranchLine<'a> {
+    entry: &'a LogBranchRow,
     lane: &'a Lane<'a>,
     /// 行的范围（底色铺满它）。
     row: Rect,
@@ -190,6 +209,11 @@ fn draw_branch_row(
 ) -> BranchOut {
     let p = &*app.palette;
     let (x, _) = line.lane.content;
+    let x = if line.entry.root().is_some() {
+        x + 14.0
+    } else {
+        x
+    };
     let band = line.row;
     let cy = band.y + BRANCH_ROW / 2.0;
     let group = |frame: &mut Frame<'_>, title: &str, count: usize, open: bool| {
@@ -253,7 +277,7 @@ fn draw_branch_row(
         } => {
             let ax = x + 14.0 + *depth as f32 * 14.0;
             let icon = ax + 8.0;
-            let key = RowName::Ref(format!("{remote}/{path}/"));
+            let key = line.entry.name_key(format!("{remote}/{path}/"));
             let text = (label.as_str(), None);
             let out = draw_ref_name(app, frame, line, (key, true, text), icon, &[]);
             let turned = line.turned.unwrap_or(f32::from(u8::from(*open)));
@@ -275,14 +299,12 @@ fn draw_branch_row(
             out
         }
         // 当前分支打勾，其余分支前面是淡色的分支记号（远程分支用远程的记号）。
-        BranchRow::Branch {
-            index,
-            depth,
-            label,
-        } => {
+        BranchRow::Branch { depth, label, .. } => {
             let icon = x + 22.0 + *depth as f32 * 14.0;
-            let branch = app.git.branches.get(*index);
-            let key = RowName::Ref(branch.map_or_else(String::new, |b| b.name.clone()));
+            let branch = app.log_branch(line.entry);
+            let key = line
+                .entry
+                .name_key(branch.map_or_else(String::new, |b| b.name.clone()));
             let text = (label.as_str(), None);
             // 有上游的本地分支名后跟着和上游差的提交数；远程分支、没有上游的不标。
             let counts = branch
@@ -326,8 +348,12 @@ fn draw_branch_row(
         }
         BranchRow::Tag(index) => {
             let icon = x + 22.0;
-            let tag = app.git.tags.get(*index).map_or("", String::as_str);
-            let key = RowName::Ref(format!("refs/tags/{tag}"));
+            let tag = app
+                .log_refs(line.entry.root())
+                .1
+                .get(*index)
+                .map_or("", String::as_str);
+            let key = line.entry.name_key(format!("refs/tags/{tag}"));
             let out = draw_ref_name(app, frame, line, (key, false, (tag, None)), icon, &[]);
             let at = (icon + icons::FOLDER_WIDTH / 2.0, cy);
             icons::ref_icon(frame, icons::RefMark::Tag, at, p.text_dim, line.clip);

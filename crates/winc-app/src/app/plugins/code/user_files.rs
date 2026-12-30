@@ -7,6 +7,8 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
+use winc_backend::fs::Kind;
+
 use super::*;
 use crate::app::plugins::page_input::images::Content;
 use crate::app::plugins::pages::{PageAction, PluginPage};
@@ -145,6 +147,7 @@ impl UserFiles {
                 | PageEvent::ViewClick(..)
                 | PageEvent::Activate(_)
                 | PageEvent::ClickUrl(_)
+                | PageEvent::SelectionMenu { .. }
                 | PageEvent::Submit { .. }
                 | PageEvent::Key { .. }
                 | PageEvent::Input { .. }
@@ -302,11 +305,12 @@ fn push_closing_value(events: &mut Vec<PageEvent>, event: PageEvent) {
     events.push(event);
 }
 
-fn canonical_user_file(path: &Path) -> Option<PathBuf> {
+/// 本机的绝对路径 `path` 指向 `kind` 认可的项且不是符号链接时，返回其规范化路径。
+fn canonical_local(path: &Path, kind: fn(Kind) -> bool) -> Option<PathBuf> {
     if !path.is_absolute() || winc_backend::is_remote(path) {
         return None;
     }
-    if !winc_backend::fs::symlink_metadata(path).is_ok_and(|m| m.kind.is_file()) {
+    if !winc_backend::fs::symlink_metadata(path).is_ok_and(|m| kind(m.kind)) {
         return None;
     }
     let canonical = winc_config::files::canonicalize(path).ok()?;
@@ -314,8 +318,12 @@ fn canonical_user_file(path: &Path) -> Option<PathBuf> {
         return None;
     }
     winc_backend::fs::symlink_metadata(&canonical)
-        .is_ok_and(|m| m.kind.is_file())
+        .is_ok_and(|m| kind(m.kind))
         .then_some(canonical)
+}
+
+fn canonical_user_file(path: &Path) -> Option<PathBuf> {
+    canonical_local(path, Kind::is_file)
 }
 
 /// 一次交互中检查的候选路径上限，包括目录和不可用路径。
@@ -326,6 +334,16 @@ pub(in crate::app::plugins) fn usable(paths: &[PathBuf]) -> Vec<PathBuf> {
     paths
         .iter()
         .filter_map(|path| canonical_user_file(path))
+        .take(MAX_PATHS)
+        .collect()
+}
+
+/// 在 `paths` 中保留本机的文件夹，要求和数量上限同 [`usable`]。插件只得到路径，不因此可以读取其中的
+/// 文件。
+pub(in crate::app::plugins) fn folders(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .filter_map(|path| canonical_local(path, Kind::is_dir))
         .take(MAX_PATHS)
         .collect()
 }

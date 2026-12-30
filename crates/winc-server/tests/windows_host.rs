@@ -59,8 +59,13 @@ fn the_server_is_deployed_and_carries_binary_content() {
 
     // 第一次连接上传程序，再次连接直接启动。
     for expected in [
-        &[Stage::Fetching, Stage::Uploading, Stage::Starting][..],
-        &[Stage::Starting],
+        &[
+            Stage::Checking,
+            Stage::Fetching,
+            Stage::Uploading,
+            Stage::Starting,
+        ][..],
+        &[Stage::Checking, Stage::Starting],
     ] {
         let (connection, stages) = deploy(&target, &deployment);
         assert_eq!(stages, expected);

@@ -85,6 +85,7 @@ pub(super) fn companion(
         user_options: None,
         overrides,
         plugin_env,
+        python: None,
         project: None,
         env: Vec::new(),
     }
@@ -332,6 +333,7 @@ mod tests {
             user_options: None,
             overrides: Vec::new(),
             plugin_env: false,
+            python: None,
             project: None,
             env: Vec::new(),
         };

@@ -42,7 +42,7 @@ pub(crate) struct CardEntry {
 
 impl CardEntry {
     /// 由一条诊断生成卡片中的一条。
-    fn new(diagnostic: &Diagnostic) -> Self {
+    pub(super) fn new(diagnostic: &Diagnostic) -> Self {
         let message = diagnostic.message.trim_end();
         let detail = match (&diagnostic.source, &diagnostic.code) {
             (Some(source), Some(code)) => Some(format!("{source}({code})")),

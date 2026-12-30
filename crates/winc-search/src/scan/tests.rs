@@ -81,3 +81,18 @@ fn cached_line_bounds_and_indent_preserve_previews_across_lines() {
         ]
     );
 }
+
+#[test]
+fn whole_file_search_rechecks_the_limit_while_the_file_grows() {
+    let size = LARGE_FILE as usize;
+    let mut bytes = vec![0; size - 1];
+    read_whole(&b"x"[..], &mut bytes, LARGE_FILE, || panic!("exact limit")).unwrap();
+    assert_eq!(bytes.len(), size);
+
+    bytes.truncate(size - 1);
+    let mut skipped = false;
+    let mut appended = &b"xyz"[..];
+    assert!(read_whole(&mut appended, &mut bytes, LARGE_FILE, || skipped = true).is_none());
+    assert!(skipped);
+    assert_eq!(appended, b"z");
+}

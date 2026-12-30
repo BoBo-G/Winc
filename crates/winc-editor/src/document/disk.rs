@@ -6,6 +6,7 @@ use super::*;
 use winc_backend::fs::{Metadata, Stamp};
 use winc_i18n::t;
 
+use super::loaded::FileVersion;
 use super::progress::ReadProgress;
 
 mod append;
@@ -19,8 +20,14 @@ pub(super) use save_job::write_atomic;
 use save_job::write_rope;
 pub use save_job::{HandedSave, SaveJob, Saved};
 
-/// 把文档的内容写到给定路径的操作，由 [`Document::copy_job`] 创建。
-pub type CopyJob = Box<dyn FnOnce(&Path) -> io::Result<()> + Send>;
+fn version_differs(
+    metadata: &Metadata,
+    known: (Option<Stamp>, u64),
+    known_version: Option<FileVersion>,
+) -> bool {
+    (metadata.modified, metadata.len) != known
+        || known_version.is_some_and(|version| version != FileVersion::from(metadata))
+}
 
 /// [`Document::check_disk`] 的结果。
 #[derive(Debug)]
@@ -44,6 +51,7 @@ pub struct Reread {
     revision: u64,
     mtime: Option<Stamp>,
     append: Option<append::Append>,
+    known_identity: Option<(u64, u64)>,
 }
 
 impl Reread {
@@ -59,8 +67,9 @@ impl Reread {
             revision,
             mtime,
             append,
+            known_identity,
         } = self;
-        let outcome = match append.and_then(|a| a.read(&path)) {
+        let outcome = match append.and_then(|a| a.read(&path, known_identity)) {
             Some(appended) => Outcome::Appended(appended),
             None => Outcome::Loaded(load_chosen(&path, chosen, allow_binary, encoding, None)),
         };
@@ -177,6 +186,66 @@ pub struct Opened {
 }
 
 impl Opened {
+    /// 读到的文本与快照一致时复用原来的文本块，界面线程接收文件时不再逐块比较。
+    pub(crate) fn reuse_text(&mut self, snapshot: Rope) {
+        if let OpenedContent::Text(Ok(loaded)) = &mut self.content
+            && loaded.text.rope() == Some(&snapshot)
+        {
+            loaded.text = Content::Rope(snapshot);
+        }
+    }
+
+    /// 仅在后台加载任务中调用。失败仍交付原始磁盘内容，不应用部分改动。
+    pub(crate) fn recover_incremental(
+        &mut self,
+        backup: &crate::backup::Backup,
+        path: &Path,
+        progress: &ReadProgress,
+    ) -> bool {
+        let OpenedContent::Text(Ok(loaded)) = &mut self.content else {
+            return false;
+        };
+        if !matches!(loaded.encoding, Encoding::Utf8 | Encoding::Utf8Bom)
+            || loaded.mtime != backup.mtime
+            || backup.path.as_deref() != Some(path)
+            || progress.is_cancelled()
+        {
+            return false;
+        }
+        let (Some(source), Some(body)) = (&loaded.source, backup.read_incremental()) else {
+            return false;
+        };
+        let restore = |text: &mut LargeText| {
+            text.restore_incremental(path, source, &body, progress)
+                .is_some()
+        };
+        match &mut loaded.text {
+            Content::Large(text) => restore(text),
+            // 大文件保存后缩到阈值以下，后台保存仍对它重建片段表。下次打开是普通文本，
+            // 仅在确有增量时按相同方式重建索引。失败保留正常读出的内容。
+            Content::Rope(_) => {
+                let Ok(opened) = winc_backend::fs::open_for_ranges(path) else {
+                    return false;
+                };
+                if opened.metadata.len != loaded.len
+                    || loaded.len > LARGE_FILE
+                    || opened.metadata.modified != loaded.mtime
+                    || loaded::Source::opened(&opened) != *source
+                {
+                    return false;
+                }
+                let Ok(mut text) = LargeText::open(opened.into_handle()) else {
+                    return false;
+                };
+                if !restore(&mut text) {
+                    return false;
+                }
+                loaded.text = Content::Large(Box::new(text));
+                true
+            }
+        }
+    }
+
     /// 返回后台读好的普通可编辑文本，供应用在打开标签前校验批量编辑。
     pub fn editable_rope(&self) -> Option<&Rope> {
         let OpenedContent::Text(Ok(loaded)) = &self.content else {
@@ -265,7 +334,7 @@ impl Document {
     /// 文档没有路径或只读、文本含当前编码无法表示的字符、大文件的原文件在打开后被其他程序
     /// 修改，或写入失败时返回 `std::io::Error`。
     pub fn save(&mut self) -> io::Result<()> {
-        self.save_with_privacy(false)
+        self.save_current(false, None)
     }
 
     /// 保存用户配置；本机 Unix 上的目标以私有权限原子替换。
@@ -276,8 +345,23 @@ impl Document {
     pub fn save_private(&mut self, to: Option<PathBuf>) -> io::Result<()> {
         match to {
             Some(path) => self.save_as_with_privacy(path, true),
-            None => self.save_with_privacy(true),
+            None => self.save_current(true, None),
         }
+    }
+
+    pub(crate) fn save_current(
+        &mut self,
+        private: bool,
+        session: Option<winc_backend::remote::Session>,
+    ) -> io::Result<()> {
+        // 关闭时的同步保存也要复用后台保存的版本校验，不能在确认冲突后覆盖另一次替换。
+        if let Some(mut job) = self.begin_save_in(session)? {
+            if private {
+                job.require_private_permissions();
+            }
+            return self.finish_save(job.run_with_index(false));
+        }
+        self.save_with_privacy(private)
     }
 
     fn save_with_privacy(&mut self, private: bool) -> io::Result<()> {
@@ -340,7 +424,7 @@ impl Document {
             format,
             private,
             Some(&expected),
-            Some(bounded),
+            Some(save_job::Scope::Bounded(bounded.0, bounded.1)),
             observe,
         )?;
         if !edit.changes.is_empty() {
@@ -368,8 +452,23 @@ impl Document {
         }
     }
 
+    /// 成功写入或换入磁盘版本时才能恢复自动保存。校验失败的旧备份不归此文档清理。
+    fn reset_save_guards(&mut self) {
+        self.observed_version = None;
+        self.recovery = None;
+        self.recovered_incremental = false;
+    }
+
     fn saved_content(&mut self, written: Metadata, remote: Option<PathBuf>) {
+        if let Content::Large(large) = &mut self.text {
+            large.retire_recovery_base();
+        }
         self.history.mark_saved();
+        self.record_write(written, remote);
+    }
+
+    fn record_write(&mut self, written: Metadata, remote: Option<PathBuf>) {
+        self.reset_save_guards();
         self.source = Some(loaded::Source::new(remote.map(Arc::from), &written));
         (self.disk_mtime, self.disk_len) = (written.modified, written.len);
         self.conflict = false;
@@ -386,36 +485,6 @@ impl Document {
     pub fn write_copy(&self, path: &Path, private: bool) -> io::Result<()> {
         let target = winc_config::files::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         self.write_content(&target, private).map(drop)
-    }
-
-    /// 同 [`Document::write_copy`]，返回在后台线程上调用的写入操作。
-    ///
-    /// # Errors
-    ///
-    /// 大文件的原文件在打开后被其他程序修改，或复制文件句柄失败时返回 `std::io::Error`。
-    pub fn copy_job(&self) -> io::Result<CopyJob> {
-        Ok(match &self.text {
-            Content::Rope(rope) => {
-                let (rope, format) = (rope.clone(), self.save_format());
-                Box::new(move |target| {
-                    write_rope(target, &rope, &format, false, None, None, |_| {}).map(drop)
-                })
-            }
-            Content::Large(large) if large.original_changed() => {
-                return Err(io::Error::other(t!("editor-original-changed")));
-            }
-            Content::Large(large) => {
-                let (text, encoding) = (large.try_clone()?, self.encoding);
-                let utf16_bom = self.utf16_bom;
-                let bom = encoding == Encoding::Utf8Bom;
-                Box::new(move |target| {
-                    write_atomic(target, bom, false, false, |out| {
-                        text.write_as(out, encoding, utf16_bom)
-                    })
-                    .map(drop)
-                })
-            }
-        })
     }
 
     /// 把文档的内容按当前的编码写到 `target`，先写临时文件再改名替换，返回写入后的文件信息。
@@ -444,7 +513,7 @@ impl Document {
                 }
 
                 // 片段引用原文件的字节范围，原地写入会在读取这些片段之前截断原文件。
-                write_atomic(target, bom, false, private, |out| {
+                write_atomic(target, bom, private, |out| {
                     large.write_as(out, self.encoding, self.utf16_bom)
                 })?
                 // 继续引用被替换掉的原文件（打开着的句柄仍指向原来的内容），与新文件内容相同：
@@ -468,6 +537,9 @@ impl Document {
     }
 
     fn save_as_with_privacy(&mut self, path: PathBuf, private: bool) -> io::Result<()> {
+        if self.path.as_ref() == Some(&path) {
+            return self.save_current(private, None);
+        }
         let before = (
             self.path.clone(),
             self.highlighter.clone(),
@@ -501,7 +573,10 @@ impl Document {
     pub fn assign_path(&mut self, path: PathBuf, found: Option<&Metadata>, config: FileConfig) {
         self.set_path_with(path, config);
         self.opened_path = None;
+        // 未命名输入可能从未编辑过。首次写入成功之前，目标上没有任何版本可视为已保存。
+        self.history.mark_unsaved();
         (self.disk_mtime, self.disk_len) = found.map_or((None, 0), |m| (m.modified, m.len));
+        self.observed_version = found.map(FileVersion::from);
     }
 
     /// 是否能不询问用户直接保存（自动保存）：磁盘文件自上次读写后没有被其他程序修改或删除，
@@ -510,15 +585,18 @@ impl Document {
     /// 磁盘文件已被修改即为冲突，需要用户决定保留哪一边；已被删除的文件不会自动写回
     /// （[`Document::deleted_on_disk`]），用户手动保存时由 [`Document::save`] 提示。
     pub fn can_save_quietly(&self) -> bool {
-        if self.conflict || self.deleted_on_disk() {
+        if self.recovery.is_some() || self.recovered_incremental || self.conflict {
             return false;
         }
         let Some(path) = &self.path else {
             return false;
         };
-        winc_backend::fs::metadata(path).map_or(true, |metadata| {
-            !metadata.readonly && !self.disk_differs(&metadata)
-        })
+        // 用同一次查询检查删除、只读和版本变化。远端不在前台等待，后台写出前再核实。
+        match winc_backend::fs::metadata(path) {
+            Ok(metadata) => !metadata.readonly && !self.disk_differs(&metadata),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => !self.deleted_on_disk,
+            Err(e) => self.disk_mtime.is_none() && winc_backend::fs::is_absent(&e),
+        }
     }
 
     /// 文件在最近一次读写时还在，现在磁盘上没有了（被其他程序删除、移动、重命名，或切换分支）。
@@ -538,13 +616,27 @@ impl Document {
             })
     }
 
-    /// 磁盘文件是否与最近一次读写时不同：修改时间或大小变了。
+    fn observe_disk_version(&mut self, metadata: &Metadata) {
+        (self.disk_mtime, self.disk_len) = (metadata.modified, metadata.len);
+        self.observed_version = Some(metadata.into());
+    }
+
+    /// 大文件和远端文件按块读取，路径被替换后尺寸和时间可能保持不变。
+    fn known_version(&self) -> Option<FileVersion> {
+        if !self.is_large() && !winc_backend::is_remote(self.path.as_deref()?) {
+            return None;
+        }
+        self.observed_version
+            .or_else(|| self.source.as_ref().map(|source| source.version))
+    }
+
+    /// 磁盘文件是否与最近一次读写时不同：修改时间、大小或大文件的文件号、状态变更时间有变化。
     ///
     /// 仅比较修改时间不足：有的文件系统时间只精确到 1～2 秒（FAT、exFAT、HFS+、一些网络文件
     /// 系统），保存后同一秒内别的程序再写一次，修改时间可能不变，大小通常会变。最近一次读写时
     /// 文件还不存在（`disk_mtime` 为 `None`）而现在有了，也算不同。
     fn disk_differs(&self, metadata: &Metadata) -> bool {
-        metadata.modified != self.disk_mtime || metadata.len != self.disk_len
+        version_differs(metadata, self.disk_stamp(), self.known_version())
     }
 
     /// 磁盘文件是否已被其他程序修改，而文档也有未保存的修改，用户还没有决定保留哪一边。
@@ -569,7 +661,7 @@ impl Document {
             return false;
         };
         if self.disk_differs(&metadata) {
-            (self.disk_mtime, self.disk_len) = (metadata.modified, metadata.len);
+            self.observe_disk_version(&metadata);
             self.conflict = true;
         }
         self.conflict
@@ -650,8 +742,8 @@ impl Document {
         self.line_ending = loaded.line_ending;
         self.disk_mtime = loaded.mtime;
         self.disk_len = loaded.len;
-        self.deleted_on_disk = false;
         self.history.mark_saved();
+        self.reset_save_guards();
         self.conflict = false;
         self.deleted_on_disk = false;
         Ok(Some(true))
@@ -659,11 +751,7 @@ impl Document {
 
     /// 解决冲突：保留未保存的修改，下次保存时覆盖磁盘上的内容（之后自动保存也仍然进行）。
     pub fn keep_mine(&mut self) {
-        if let Some(path) = &self.path
-            && let Ok(metadata) = winc_backend::fs::metadata(path)
-        {
-            (self.disk_mtime, self.disk_len) = (metadata.modified, metadata.len);
-        }
+        // 只认可冲突发生时记录的磁盘版本。重新查询会把之后悄悄发生的替换也当作已确认。
         self.conflict = false;
     }
 
@@ -720,7 +808,7 @@ impl Document {
     /// 和 [`Document::check_disk`] 一样，但用调用方读好的文件元数据 `metadata`（文件不存在或
     /// 无法访问时为 `None`），自身不访问磁盘。
     pub fn check_disk_with(&mut self, metadata: Option<&Metadata>) -> DiskSync {
-        let Some(path) = self.path.clone() else {
+        let Some(path) = self.path.as_ref() else {
             return DiskSync::Done(DiskChange::Unchanged);
         };
         if metadata.is_some() {
@@ -782,19 +870,20 @@ impl Document {
 
         if self.is_dirty() {
             // 记录新的修改时间和大小，使同一次外部修改只提示一次。
-            (self.disk_mtime, self.disk_len) = (metadata.modified, metadata.len);
+            self.observe_disk_version(metadata);
             self.conflict = true;
             return DiskSync::Done(DiskChange::Conflict);
         }
 
         DiskSync::Reread(Reread {
-            path,
+            path: path.clone(),
             allow_binary: self.encoding == Encoding::Binary,
             encoding: self.encoding,
             chosen: self.chosen,
             revision: self.revision,
             mtime: metadata.modified,
             append: self.append_source(),
+            known_identity: self.known_version().and_then(|version| version.identity),
         })
     }
 
@@ -826,6 +915,7 @@ impl Document {
                     && self.escape_origin == loaded.origin
                     && matches!((&self.text, &loaded.text), (Content::Rope(a), Content::Rope(b)) if a == b)
                 {
+                    self.observed_version = None;
                     self.source = loaded.source;
                     self.disk_mtime = loaded.mtime;
                     self.disk_len = loaded.len;
@@ -878,6 +968,7 @@ impl Document {
     /// 换成新读入的内容 `loaded`：清空撤销历史，光标尽量保持在原来的行和列。
     fn replace_content(&mut self, loaded: Loaded) {
         let (line, col) = self.text.pos_to_line_col(self.selection.head);
+        self.reset_save_guards();
         self.set_content(loaded);
         self.history.clear();
         self.forget_replaced();
@@ -1272,13 +1363,10 @@ impl Document {
     /// 把文本整体换成 `text`，换行风格记为 `line_ending`，并重置依赖原文位置的状态。
     ///
     /// 不改动撤销记录、当前窗格的选区、编码和磁盘信息，由调用方处理。
-    pub(crate) fn replace_text(&mut self, text: Content, line_ending: LineEnding) {
+    pub(super) fn replace_text(&mut self, text: Content, line_ending: LineEnding) -> Content {
         self.parked.replace_text(&self.text, &text);
-        self.text = text;
-        self.reset_run_text();
-        self.reset_lsp_text();
-        self.whole.forget();
-        self.clear_folds();
+        let previous = std::mem::replace(&mut self.text, text);
+        self.reset_text_state();
         self.line_ending = line_ending;
         self.detected_indent = indent::detect(&self.text);
         // 尚不含换行符的文本（例如新建的空文件）使用 `.editorconfig` 指定的换行风格。
@@ -1287,6 +1375,14 @@ impl Document {
         {
             self.line_ending = eol;
         }
+        previous
+    }
+
+    pub(super) fn reset_text_state(&mut self) {
+        self.reset_run_text();
+        self.reset_lsp_text();
+        self.whole.forget();
+        self.clear_folds();
     }
 }
 

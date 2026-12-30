@@ -6,7 +6,7 @@
 //! 各插一个「边框点」，框外的点排不进来；边框点按子图对齐成一条竖线，框就不会遮住别的节点。
 //! 层与层之间按子图开始、结束的地方多留出框的边距和标题。
 
-use winc_preview::markdown::mermaid::{Dir, Flow};
+use winc_preview::markdown::mermaid::{Dir, Endpoint, Flow};
 
 use super::Label;
 
@@ -16,7 +16,7 @@ pub(crate) struct Plan {
     /// 各节点的中心。
     pub(crate) centers: Vec<(f32, f32)>,
     /// 各连线经过的点（中心到中心）和文字的位置；连到自己的为空的路线。
-    pub(crate) routes: Vec<Option<Route>>,
+    pub(crate) routes: Vec<Route>,
     /// 各子图的框（左、上、右、下），和 [`Flow::groups`] 一一对应。
     pub(crate) boxes: Vec<[f32; 4]>,
     /// 各层占据的纵向范围和层间留给连线的范围（逻辑像素），从第 0 层起。
@@ -40,6 +40,7 @@ pub(crate) struct Row {
 }
 
 /// 一条连线排好的路线：经过的点和文字的位置（逻辑像素，坐标系同 [`Plan`]）。
+#[derive(Default)]
 pub(crate) struct Route {
     /// 从起点到终点依次经过的点；连到自己的线为空。
     pub(crate) points: Vec<(f32, f32)>,
@@ -106,6 +107,8 @@ impl Vertex {
 struct Chain {
     /// 边在 `Flow::edges` 中的下标。
     edge: usize,
+    /// 分层方向是否与连线声明相反。
+    reversed: bool,
     /// 从起点到终点依次经过的点在 `vs` 中的下标。
     points: Vec<usize>,
     /// 中间一层的虚节点在 `vs` 中的下标，连线有文字时放置文字；没有中间层时为 `None`。
@@ -129,18 +132,10 @@ impl Tree {
     fn new(f: &Flow) -> Tree {
         let g = f.groups.len();
         let len = |h: usize| f.groups[h].members.len();
-        let inside = |a: usize, b: usize| {
-            f.groups[a]
-                .members
-                .iter()
-                .all(|m| f.groups[b].members.binary_search(m).is_ok())
-        };
-        // 一样大、成员相同的两个子图，先写的算外层。
-        let outer = |b: usize, a: usize| len(b) > len(a) || (len(b) == len(a) && b < a);
         let parent: Vec<Option<usize>> = (0..g)
             .map(|a| {
                 (0..g)
-                    .filter(|&b| b != a && outer(b, a) && inside(a, b))
+                    .filter(|&b| f.group_contains(b, Endpoint::Group(a)))
                     .min_by_key(|&b| (len(b), std::cmp::Reverse(b)))
             })
             .collect();
@@ -151,7 +146,7 @@ impl Tree {
         let home = (0..f.nodes.len())
             .map(|v| {
                 (0..g)
-                    .filter(|&h| f.groups[h].members.binary_search(&v).is_ok())
+                    .filter(|&h| f.group_contains(h, Endpoint::Node(v)))
                     .min_by_key(|&h| (len(h), std::cmp::Reverse(h)))
             })
             .collect();
@@ -245,112 +240,102 @@ fn arrange(
     block(root, key, tree, &direct, &borders, rank_of).map_or_else(Vec::new, |b| b.1)
 }
 
-/// 排流程图的分层布局，返回各点的位置、连线的路线和子图的框。
-///
-/// `sizes` 是各节点在屏幕上的宽高，`labels` 是各连线上排好的文字，`titles` 是各子图标题的
-/// 高度（都是逻辑像素）；`s` 是字号，`dir` 是图的方向。`room` 是各层之后额外留出的高度，
-/// 比层数短时其余的层不加。
-pub(crate) fn layout(
-    f: &Flow,
-    sizes: &[(f32, f32)],
-    labels: &[Label],
-    titles: &[f32],
-    s: f32,
-    dir: Dir,
-    room: &[f32],
-) -> Plan {
-    let n = f.nodes.len();
-    let vertical = matches!(dir, Dir::Down | Dir::Up);
-    let flip = |(w, h): (f32, f32)| if vertical { (w, h) } else { (h, w) };
-    let tree = Tree::new(f);
-    let groups = f.groups.len();
-    // 1. 去掉环：深度优先，回头的边反过来。
-    let mut out_edges: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (k, e) in f.edges.iter().enumerate() {
-        if e.from != e.to {
-            out_edges[e.from].push(k);
-        }
-    }
-    let mut reversed = vec![false; f.edges.len()];
-    let mut state = vec![0u8; n];
-    for root in 0..n {
-        if state[root] != 0 {
-            continue;
-        }
-        let mut stack = vec![(root, 0usize)];
-        state[root] = 1;
-        while let Some(&mut (v, ref mut next)) = stack.last_mut() {
-            if let Some(&k) = out_edges[v].get(*next) {
-                *next += 1;
-                let w = f.edges[k].to;
-                match state[w] {
-                    0 => {
-                        state[w] = 1;
-                        stack.push((w, 0));
-                    }
-                    1 => reversed[k] = true,
-                    _ => {}
+/// 建立分层约束。连到子图的边进入首层、从末层出发，每个被引用的子图只增设一对边界点。
+fn rank_graph(f: &Flow) -> Vec<Vec<(usize, usize)>> {
+    let mut dag = vec![Vec::new(); f.nodes.len()];
+    let mut bounds = vec![None; f.groups.len()];
+    let mut ends = |end| match end {
+        Endpoint::Node(i) => (i, i),
+        Endpoint::Group(g) => *bounds[g].get_or_insert_with(|| {
+            let entry = dag.len();
+            let exit = entry + 1;
+            dag.push(Vec::new());
+            dag.push(Vec::new());
+            for &member in &f.groups[g].members {
+                dag[entry].push((member, 0));
+                dag[member].push((exit, 0));
+            }
+            (entry, exit)
+        }),
+    };
+    // 先约束外框，再安排内部连线。否则内框与同一外部节点的往返边可能把该节点夹进外框的层间。
+    let size = |end| match end {
+        Endpoint::Node(_) => 0,
+        Endpoint::Group(g) => f.groups[g].members.len(),
+    };
+    let mut links: Vec<_> = f
+        .edges
+        .iter()
+        .filter(|e| e.from != e.to)
+        .map(|e| {
+            let (a, b) = (size(e.from), size(e.to));
+            let priority = std::cmp::Reverse((a.max(b), a.min(b)));
+            (priority, ends(e.from), ends(e.to), e.span.clamp(1, 16) * 2)
+        })
+        .collect();
+    links.sort_by_key(|link| link.0);
+    let mut seen = vec![false; dag.len()];
+    let mut stack = Vec::new();
+    for (_, (a_in, a_out), (b_in, b_out), len) in links {
+        // 从终点已能走到起点时，正向加入会成环。反向排布仍从出口到入口，走线时恢复箭头方向。
+        for (from, to) in [(a_out, b_in), (b_out, a_in)] {
+            seen.fill(false);
+            seen[to] = true;
+            stack.clear();
+            stack.push(to);
+            while let Some(v) = stack.pop() {
+                if v == from {
+                    break;
                 }
-            } else {
-                state[v] = 2;
-                stack.pop();
+                for &(w, _) in &dag[v] {
+                    if !seen[w] {
+                        seen[w] = true;
+                        stack.push(w);
+                    }
+                }
+            }
+            if !seen[from] {
+                dag[from].push((to, len));
+                break;
             }
         }
     }
-    let dag: Vec<(usize, usize, usize, usize)> = f
-        .edges
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.from != e.to)
-        .map(|(k, e)| {
-            let (a, b) = if reversed[k] {
-                (e.to, e.from)
-            } else {
-                (e.from, e.to)
-            };
-            (k, a, b, e.span.clamp(1, 16) * 2)
-        })
-        .collect();
-    // 2. 分层：最长路径；只有出边的节点再往下挪，挨着它连到的节点。
+    dag
+}
+
+/// 按最长路径分层，只有出边的节点再往下挪，挨着它连到的节点。
+fn ranks(f: &Flow) -> Vec<usize> {
+    let dag = rank_graph(f);
+    let n = dag.len();
     let mut indegree = vec![0usize; n];
-    for &(_, _, b, _) in &dag {
-        indegree[b] += 1;
+    for &(to, _) in dag.iter().flatten() {
+        indegree[to] += 1;
     }
     let mut order: Vec<usize> = (0..n).filter(|&v| indegree[v] == 0).collect();
+    let sources = order.len();
     let mut i = 0;
-    let mut left = indegree.clone();
+    let mut rank = vec![0usize; n];
     while i < order.len() {
         let v = order[i];
-        for &(_, a, b, _) in &dag {
-            if a == v {
-                left[b] -= 1;
-                if left[b] == 0 {
-                    order.push(b);
-                }
+        for &(b, len) in &dag[v] {
+            rank[b] = rank[b].max(rank[v] + len);
+            indegree[b] -= 1;
+            if indegree[b] == 0 {
+                order.push(b);
             }
         }
         i += 1;
     }
-    let mut rank = vec![0usize; n];
-    for &v in &order {
-        for &(_, a, b, len) in &dag {
-            if a == v {
-                rank[b] = rank[b].max(rank[v] + len);
-            }
+    for &v in &order[..sources] {
+        let lowest = dag[v]
+            .iter()
+            .map(|&(b, len)| rank[b].saturating_sub(len))
+            .min();
+        if let Some(lowest) = lowest {
+            rank[v] = rank[v].max(lowest);
         }
     }
-    for &v in order.iter().rev() {
-        if indegree[v] == 0 {
-            let lowest = dag
-                .iter()
-                .filter(|e| e.1 == v)
-                .map(|&(_, _, b, len)| rank[b].saturating_sub(len))
-                .min();
-            if let Some(lowest) = lowest {
-                rank[v] = rank[v].max(lowest);
-            }
-        }
-    }
+    rank.truncate(f.nodes.len());
     let max_rank = rank.iter().copied().max().unwrap_or(0);
     if max_rank >= MAX_RANKS {
         let mut unique: Vec<usize> = rank.clone();
@@ -366,15 +351,51 @@ pub(crate) fn layout(
             }
         }
     }
+    rank
+}
+
+/// 排流程图的分层布局，返回各点的位置、连线的路线和子图的框。
+///
+/// `sizes`、`titles` 分别是节点和子图标题的宽高，`labels` 是各连线上排好的文字，`s` 是字号。
+/// `room` 是各层之后额外留出的高度，未指定的层不加。尺寸均使用逻辑像素。
+pub(crate) fn layout(
+    f: &Flow,
+    sizes: &[(f32, f32)],
+    labels: &[Label],
+    titles: &[(f32, f32)],
+    s: f32,
+    room: &[f32],
+) -> Plan {
+    let dir = f.dir;
+    let n = f.nodes.len();
+    let vertical = matches!(dir, Dir::Down | Dir::Up);
+    let flip = |(w, h): (f32, f32)| if vertical { (w, h) } else { (h, w) };
+    let tree = Tree::new(f);
+    let groups = f.groups.len();
+    // 1、2. 去环并按最长路径分层。
+    let rank = ranks(f);
+
     // 3. 跨层的边插入虚节点，位于中间一层的虚节点放置连线文字。子图跨越其成员所在的各层。
-    let span: Vec<Option<(usize, usize)>> = f
+    // 子图用首层、末层的成员参与连线排序。实际接点由走线时的外框确定。
+    let limits: Vec<_> = f
         .groups
         .iter()
         .map(|g| {
-            let ranks = g.members.iter().map(|&m| rank[m]);
-            Some((ranks.clone().min()?, ranks.max()?))
+            let members = g.members.iter().copied();
+            Some((
+                members.clone().min_by_key(|&m| rank[m])?,
+                members.max_by_key(|&m| rank[m])?,
+            ))
         })
         .collect();
+    let span: Vec<_> = limits
+        .iter()
+        .map(|bounds| bounds.map(|(first, last)| (rank[first], rank[last])))
+        .collect();
+    let ends = |end| match end {
+        Endpoint::Node(i) => (i, i),
+        Endpoint::Group(g) => limits[g].expect("连线指向的子图非空"),
+    };
     // 第 `r` 层的虚节点所属的子图：从一端所在的子图逐级向外，取第一个跨越该层的子图；两端各得到
     // 一个时取内层的一个。连线因此在子图跨越的各层中位于框内，离开这些层后才穿过边框，不需要
     // 绕到框外。两个结果互不包含时取二者共同的外层子图。
@@ -396,8 +417,37 @@ pub(crate) fn layout(
             }
         })
         .collect();
+    // 在最宽的成员处为标题留足横向空间。只扩大排版占位，节点轮廓和连线接点仍用实际尺寸。
+    for (group, &(width, _)) in f.groups.iter().zip(titles) {
+        let widest = group
+            .members
+            .iter()
+            .copied()
+            .max_by(|&a, &b| sizes[a].0.total_cmp(&sizes[b].0));
+        if let Some(i) = widest {
+            let space = if vertical {
+                &mut vs[i].cross
+            } else {
+                &mut vs[i].along
+            };
+            *space = space.max(width);
+        }
+    }
     let mut chains: Vec<Chain> = Vec::new();
-    for &(k, a, b, _) in &dag {
+    for (k, edge) in f.edges.iter().enumerate() {
+        if edge.from == edge.to {
+            continue;
+        }
+        let (start, a) = ends(edge.from);
+        let (b, end) = ends(edge.to);
+        let reversed = rank[a] > rank[b];
+        let (a, b) = if reversed && rank[end] <= rank[start] {
+            (end, start)
+        } else if reversed {
+            (b, a)
+        } else {
+            (a, b)
+        };
         let (ra, rb) = (rank[a], rank[b]);
         let mut group = tree.common(tree.home[a], tree.home[b]);
         let mut chain = vec![a];
@@ -444,6 +494,7 @@ pub(crate) fn layout(
         }
         chains.push(Chain {
             edge: k,
+            reversed,
             points: chain,
             label_at,
             group,
@@ -481,7 +532,7 @@ pub(crate) fn layout(
     let pad = s * 0.8;
     let band: Vec<f32> = titles
         .iter()
-        .map(|&h| if h > 0.0 { h + s * 0.4 } else { 0.0 })
+        .map(|&(_, h)| if h > 0.0 { h + s * 0.4 } else { 0.0 })
         .collect();
     let lead_left: Vec<f32> = (0..groups)
         .map(|g| pad + if vertical { 0.0 } else { band[g] })
@@ -791,32 +842,24 @@ pub(crate) fn layout(
         b[2] -= min;
     }
     let center = |v: usize| (x[v] - min, y[vs[v].rank]);
-    let mut routes: Vec<Option<Route>> = f.edges.iter().map(|_| None).collect();
+    let mut routes: Vec<_> = f.edges.iter().map(|_| Route::default()).collect();
     for Chain {
         edge: k,
+        reversed,
         points: chain,
         label_at,
         group,
     } in chains
     {
         let mut points: Vec<(f32, f32)> = chain.iter().map(|&v| center(v)).collect();
-        if reversed[k] {
+        if reversed {
             points.reverse();
         }
-        routes[k] = Some(Route {
+        routes[k] = Route {
             points,
             label: label_at.map(center),
             group,
-        });
-    }
-    for (k, e) in f.edges.iter().enumerate() {
-        if e.from == e.to {
-            routes[k] = Some(Route {
-                points: Vec::new(),
-                label: None,
-                group: None,
-            });
-        }
+        };
     }
     Plan {
         centers: (0..n).map(center).collect(),
@@ -945,8 +988,8 @@ fn long_chain_bounds_ranks_and_vertices() {
         .collect();
     let edges: Vec<Edge> = (0..n - 1)
         .map(|i| Edge {
-            from: i,
-            to: i + 1,
+            from: Endpoint::Node(i),
+            to: Endpoint::Node(i + 1),
             label: String::new(),
             line: Line::Solid,
             head: Head::Arrow,
@@ -961,7 +1004,7 @@ fn long_chain_bounds_ranks_and_vertices() {
         groups: Vec::new(),
     };
     let sizes = vec![(40.0, 20.0); n];
-    let plan = layout(&flow, &sizes, &[], &[], 12.0, Dir::Down, &[]);
+    let plan = layout(&flow, &sizes, &[], &[], 12.0, &[]);
     assert_eq!(plan.centers.len(), n);
     assert!(plan.rows.len() <= MAX_RANKS);
 }

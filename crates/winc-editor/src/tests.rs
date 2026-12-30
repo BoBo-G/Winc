@@ -115,8 +115,8 @@ fn remote_source_follows_moves_and_save_as() {
     winc_backend::fs::write(remote("src/a.py"), b"pass").unwrap();
     let mut editor = Editor::default();
     editor.open(&remote("src/a.py"));
-    let (_, inode) = editor.active().unwrap().file_source().unwrap();
-    assert!(inode.is_some());
+    let (_, identity) = editor.active().unwrap().file_source().unwrap();
+    assert!(identity.is_some());
     for (from, to, file) in [
         ("src/a.py", "src/b.py", "src/b.py"),
         ("src", "lib", "lib/b.py"),
@@ -125,7 +125,7 @@ fn remote_source_follows_moves_and_save_as() {
         editor.moved(&remote(from), &remote(to));
         assert_eq!(
             editor.active().unwrap().file_source(),
-            Some((remote(file).as_path(), inode))
+            Some((remote(file).as_path(), identity))
         );
     }
     let doc = editor.active_mut().unwrap();
@@ -148,16 +148,10 @@ fn remote_source_follows_moves_and_save_as() {
     assert!(!crate::document::lsp::followed_under(&remote("alias")));
     let job = doc.begin_save().unwrap().unwrap();
     doc.finish_save(job.run()).unwrap();
-    let written = winc_backend::fs::metadata(remote("lib/d.py"))
-        .unwrap()
-        .unix
-        .unwrap();
+    let written = winc_backend::fs::metadata(remote("lib/d.py")).unwrap();
     assert_eq!(
         doc.file_source(),
-        Some((
-            remote("lib/d.py").as_path(),
-            Some((written.dev, written.ino))
-        ))
+        Some((remote("lib/d.py").as_path(), written.identity))
     );
     winc_backend::remote::disconnect(&target);
     winc_backend::fs::remove_all(&dir).unwrap();

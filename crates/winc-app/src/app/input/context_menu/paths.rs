@@ -212,6 +212,7 @@ impl App {
         }
         self.panels.global.mask_off &= include.is_empty();
         self.panels.global.details_open |= !include.is_empty();
+        self.remember_session();
         // 打开面板时，若选中的文字覆盖了查询，面板已用新掩码启动过搜索。
         let version = self.panels.global.engine.version();
         self.open_global_search(false);
@@ -542,6 +543,37 @@ impl App {
         self.flash(message);
         self.relayout();
         self.request_redraw();
+    }
+
+    /// 文件树里选中的文件（不含目录），按显示顺序。
+    pub(in crate::app) fn tree_selected_files(&self) -> Vec<PathBuf> {
+        let Some(ws) = self.editor.workspace.as_ref() else {
+            return Vec::new();
+        };
+        ws.rows()
+            .iter()
+            .enumerate()
+            .filter(|&(i, e)| e.kind == EntryKind::File && ws.is_selected(i))
+            .map(|(_, e)| e.path.clone())
+            .collect()
+    }
+
+    /// 在编辑区打开文件树里选中的各个文件（目录跳过），最后一个成为当前标签；焦点留在文件树。
+    pub(in crate::app) fn open_tree_selection(&mut self) {
+        let selection = self.editor.workspace.as_ref().map(|w| w.selection());
+        let files = self.tree_selected_files();
+        for path in &files {
+            self.editor.choose_spelling(path);
+            self.open_path(path);
+        }
+        if files.is_empty() {
+            return;
+        }
+        // 打开时文件树会跟着定位到当前文件，选区随之收成一行；打开完再选回去。
+        if let (Some(ws), Some(selection)) = (&mut self.editor.workspace, selection) {
+            ws.select_paths(&selection);
+        }
+        self.set_focus(Focus::Tree);
     }
 
     /// 返回文件树里选中的各项（去掉上级目录也选中了的，见 `Workspace::selection_roots`）；没有

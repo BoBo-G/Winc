@@ -1,4 +1,4 @@
-//! 大纲和终端面板的大小在状态文件中的读写。
+//! 面板和位置浮窗的大小在状态文件中的读写。
 
 use std::collections::BTreeMap;
 
@@ -17,6 +17,8 @@ pub struct PanelSizes {
     pub terminal_width: f32,
     /// 终端标签排在右侧时竖向列表的宽度。
     pub terminal_list: f32,
+    /// 位置浮窗的宽和高；未手动调整时随结果自适应。
+    pub places: (f32, f32),
 }
 
 impl PanelSizes {
@@ -30,6 +32,7 @@ impl PanelSizes {
                 terminal_height: read("terminalHeight"),
                 terminal_width: read("terminalWidth"),
                 terminal_list: read("terminalList"),
+                places: (read("placesWidth"), read("placesHeight")),
             };
         }
         let sessions = root.get("sessions").and_then(Json::as_array);
@@ -47,6 +50,7 @@ impl PanelSizes {
             terminal_height: recent(&["terminal", "aux"], "height"),
             terminal_width: recent(&["terminal", "aux"], "width"),
             terminal_list: recent(&["terminal"], "listWidth"),
+            ..Self::default()
         }
     }
 
@@ -58,6 +62,8 @@ impl PanelSizes {
             ("terminalHeight", self.terminal_height),
             ("terminalWidth", self.terminal_width),
             ("terminalList", self.terminal_list),
+            ("placesWidth", self.places.0),
+            ("placesHeight", self.places.1),
         ];
         let changed = sizes.into_iter().filter(|(_, size)| *size > 0.0);
         let fields: Vec<_> = changed

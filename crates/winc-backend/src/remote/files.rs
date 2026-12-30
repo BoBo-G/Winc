@@ -1,12 +1,83 @@
 //! 连接上的文件操作：元数据、读取、目录、写入、重命名、复制、删除和保存。
 
+use std::path::PathBuf;
+
 use super::*;
+
+/// 发布请求可能已经到达，未收到可信结果。区分上传中断与发布回执丢失，
+/// 同时保留原有 I/O 错误种类。
+#[derive(Debug)]
+struct Unconfirmed(io::Error);
+
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for Unconfirmed {}
+
+fn unconfirmed(error: io::Error) -> SaveError {
+    io::Error::new(error.kind(), Unconfirmed(error)).into()
+}
+
+/// 远端保存是否已请求发布但无法确认结果。此时不能自动再次写入。
+pub fn save_unconfirmed(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<Unconfirmed>())
+}
 
 /// 一次往返最多查询文件信息的路径数（个）。
 ///
 /// 一项文件信息的应答不足 128 字节（错误时是一句英文的原因），4096 项合计不超过 512 KiB，
 /// 在一帧的上限（`wire::MAX_FRAME`，约 1 MiB）以内。
 const METADATA_BATCH: usize = 4096;
+
+/// 单独 READ 及 BATCH 内嵌 READ 的末帧格式相同。
+pub(super) fn read_tail(payload: &[u8]) -> io::Result<(&[u8], bool)> {
+    let mut reply = Reader::new(payload);
+    let bytes = reply.bytes()?;
+    let end = match reply.u8()? {
+        0 => false,
+        1 => true,
+        _ => return Err(wire::invalid("invalid end of file flag")),
+    };
+    reply.finish()?;
+    Ok((bytes, end))
+}
+
+/// READ 两种入口共用相同的分段长度与末帧校验。额度按本次实际请求长度计算。
+pub(super) fn read_response(
+    len: u32,
+    mut receive: impl FnMut() -> io::Result<Frame>,
+) -> io::Result<(Vec<u8>, bool)> {
+    let mut data = Vec::new();
+    loop {
+        let frame = receive()?;
+        let last = frame.kind != kind::CHUNK;
+        let payload = if last { finish(frame)? } else { frame.payload };
+        let (part, end) = if last {
+            read_tail(&payload)?
+        } else {
+            (payload.as_slice(), false)
+        };
+        if part.len() > len as usize - data.len() {
+            return Err(wire::invalid("read returned more than requested"));
+        }
+        if !last && part.is_empty() {
+            return Err(wire::invalid("empty read chunk"));
+        }
+        if !last && data.is_empty() {
+            data.reserve_exact(len as usize);
+        }
+        data.extend_from_slice(part);
+        if last {
+            if data.is_empty() && !end && len != 0 {
+                return Err(wire::invalid("empty read before the end"));
+            }
+            return Ok((data, end));
+        }
+    }
+}
 
 impl Connection {
     /// 取若干远端路径的文件信息，结果与 `paths` 的顺序对应，`follow` 为是否跟随符号链接。
@@ -22,33 +93,50 @@ impl Connection {
         } else {
             kind::SYMLINK_METADATA
         };
-        let decode = |reply: Vec<u8>| {
-            let mut reply = Reader::new(&reply);
-            let metadata = wire::read_metadata(&mut reply)?;
-            reply.finish()?;
-            Ok(metadata)
-        };
         let mut found = Vec::with_capacity(paths.len());
         for paths in paths.chunks(METADATA_BATCH) {
             let requests: Vec<(u8, Vec<u8>)> = (paths.iter())
                 .map(|path| (kind, Writer::default().bytes(path).finish()))
                 .collect();
             let replies = self.batch(&requests)?;
-            found.extend(replies.into_iter().map(|reply| reply.and_then(decode)));
+            found.extend(
+                replies
+                    .into_iter()
+                    .map(|reply| reply.and_then(|bytes| wire::metadata_reply(&bytes))),
+            );
         }
         Ok(found)
     }
 
     /// 在同一文件句柄上取得文件信息与首段内容，后续读取沿用解析后的路径。
     pub(crate) fn open(&self, path: &[u8], len: u32) -> io::Result<(Metadata, Vec<u8>, Vec<u8>)> {
+        self.open_with_cancel(path, len, None)
+    }
+
+    pub(crate) fn open_with_cancel(
+        &self,
+        path: &[u8],
+        len: u32,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> io::Result<(Metadata, Vec<u8>, Vec<u8>)> {
         let payload = Writer::default().bytes(path).u32(len).finish();
-        let reply = self.request(kind::OPEN, &payload)?;
-        let mut input = Reader::new(&reply);
+        let _slot = self.link.admit_read(len, true, None, cancelled)?;
+        let (id, replies) = self.link.submit(kind::OPEN, payload, None, cancelled)?;
+        let reply = session::wait_reply(&replies, None, cancelled)
+            .and_then(finish)
+            .inspect_err(|_| {
+                self.link.forget(id);
+            })?;
+        Self::opened(&reply, len)
+    }
+
+    fn opened(reply: &[u8], len: u32) -> io::Result<(Metadata, Vec<u8>, Vec<u8>)> {
+        let mut input = Reader::new(reply);
         let metadata = wire::read_metadata(&mut input)?;
-        let real = input.bytes()?.to_vec();
+        let real = wire::absolute_path(input.bytes()?)?.to_vec();
         let data = input.bytes()?.to_vec();
         input.finish()?;
-        if !real.starts_with(b"/") || real.contains(&0) || data.len() > len as usize {
+        if data.len() > len as usize {
             return Err(wire::invalid("invalid open reply"));
         }
         Ok((metadata, real, data))
@@ -62,10 +150,7 @@ impl Connection {
             kind::SYMLINK_METADATA
         };
         let reply = self.request(request, &Writer::default().bytes(path).finish())?;
-        let mut reply = Reader::new(&reply);
-        let metadata = wire::read_metadata(&mut reply)?;
-        reply.finish()?;
-        Ok(metadata)
+        wire::metadata_reply(&reply)
     }
 
     /// 列出远端目录 `path`，返回各项的名字（远端的原始字节）和种类。
@@ -104,34 +189,24 @@ impl Connection {
         offset: u64,
         len: u32,
     ) -> io::Result<(Vec<u8>, bool)> {
-        let request = Writer::default()
-            .bytes(path)
-            .u64(offset)
-            .u32(len.min(wire::MAX_READ))
-            .finish();
-        let (_, replies) = self.link.send(kind::READ, &request)?;
-        // 较长的数据分段到达：前面各段是 `CHUNK`，最后一帧带着余下的数据和是否已到末尾。
-        let mut data = Vec::new();
-        let end = loop {
-            let Ok(frame) = replies.recv() else {
-                return Err(unavailable(Unavailable::Lost));
-            };
-            let last = frame.kind != kind::CHUNK;
-            let payload = if last { finish(frame)? } else { frame.payload };
-            let mut reply = Reader::new(&payload);
-            let part = if last { reply.bytes()? } else { &payload };
-            // 调用方按请求的长度准备缓冲区：对端多给的数据不能接受。
-            if data.len() + part.len() > len as usize {
-                return Err(wire::invalid("read returned more than requested"));
-            }
-            data.extend_from_slice(part);
-            if last {
-                let end = reply.u8()? != 0;
-                reply.finish()?;
-                break end;
-            }
-        };
-        Ok((data, end))
+        self.read_range_with_cancel(path, offset, len, None)
+    }
+
+    pub(crate) fn read_range_with_cancel(
+        &self,
+        path: &[u8],
+        offset: u64,
+        len: u32,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> io::Result<(Vec<u8>, bool)> {
+        let len = len.min(wire::MAX_READ);
+        let request = Writer::default().bytes(path).u64(offset).u32(len).finish();
+        let _slot = self.link.admit_read(len, false, None, cancelled)?;
+        let (id, replies) = self.link.submit(kind::READ, request, None, cancelled)?;
+        read_response(len, || session::wait_reply(&replies, None, cancelled)).inspect_err(|_| {
+            // 出错的分段后面不一定还有末帧，不能让本次请求留在等待表里。
+            self.link.forget(id);
+        })
     }
 
     /// 读取远端文件 `path` 的全部内容，按 [`wire::MAX_READ`] 分块请求。
@@ -139,10 +214,6 @@ impl Connection {
         let mut content = Vec::new();
         loop {
             let (data, end) = self.read_range(path, content.len() as u64, wire::MAX_READ)?;
-            // 未到末尾却没有数据：对端不守约定，继续请求不会结束。
-            if data.is_empty() && !end {
-                return Err(wire::invalid("empty read before the end"));
-            }
             content.extend_from_slice(&data);
             if end {
                 return Ok(content);
@@ -183,6 +254,40 @@ impl Connection {
             kind::RENAME,
             Writer::default().bytes(from).bytes(to).finish(),
         )
+    }
+
+    /// 文件树改名。把改名前的版本、改名和新路径的核实放进同一请求，不额外往返。
+    /// 元数据不可用时保留改名结果，不更新打开的文档所信任的版本。
+    pub(crate) fn rename_entry(
+        &self,
+        from: &[u8],
+        to: &[u8],
+        moved: &mut crate::fs::Destination,
+        resolve: bool,
+    ) -> io::Result<()> {
+        let replies = self.batch(&[
+            (
+                kind::SYMLINK_METADATA,
+                Writer::default().bytes(from).finish(),
+            ),
+            (
+                kind::RENAME,
+                Writer::default().bytes(from).bytes(to).finish(),
+            ),
+            (kind::OPEN, Writer::default().bytes(to).u32(0).finish()),
+        ])?;
+        let [before, renamed, after] = replies
+            .try_into()
+            .map_err(|_| wire::invalid("invalid batch"))?;
+        Reader::new(&renamed?).finish()?;
+        if let Ok((metadata, real, _)) = after.and_then(|reply| Self::opened(&reply, 0))
+            && (resolve || metadata.is_file())
+            && let Some(at) = crate::locate(&moved.path)
+        {
+            let before = before.and_then(|reply| wire::metadata_reply(&reply)).ok();
+            moved.record(before, crate::virtual_path(&at.target, &real), metadata);
+        }
+        Ok(())
     }
 
     /// 把远端文件 `from` 复制到 `to`，返回复制的字节数。
@@ -226,6 +331,24 @@ impl Connection {
         self.command(kind::REMOVE_ALL, Writer::default().bytes(path).finish())
     }
 
+    /// 使用已经选定的连接发布，不能在保存过程中按别名重新选择主机。
+    pub(crate) fn save_resolved(
+        &self,
+        at: &crate::Location,
+        options: &crate::fs::SaveOptions<'_>,
+        write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    ) -> Result<(Metadata, Option<PathBuf>), SaveError> {
+        if cfg!(unix) && options.private {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "private save requires a local file",
+            )
+            .into());
+        }
+        let (metadata, real) = self.save(&at.path, options, write)?;
+        Ok((metadata, Some(crate::virtual_path(&at.target, &real))))
+    }
+
     /// 把 `write` 写出的内容保存到远端文件 `path`，返回写入后的文件信息。
     ///
     /// 内容边写边分段发出，对端收齐后按 [`fs::save`](crate::fs::save) 的流程写入。`write` 失败时
@@ -235,7 +358,7 @@ impl Connection {
         path: &[u8],
         options: &crate::fs::SaveOptions<'_>,
         write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
-    ) -> Result<(Metadata, Option<Vec<u8>>), SaveError> {
+    ) -> Result<(Metadata, Vec<u8>), SaveError> {
         let begin = Writer::default()
             .bytes(path)
             .flag(options.bom)
@@ -255,14 +378,13 @@ impl Connection {
             self.link.cancel(id);
             return Err(error.into());
         }
-        let mut end = Writer::default().u8(kind::SAVE_RESOLVED);
-        if let Some(expected) = options.expected {
-            end = end.flag(expected.is_some());
-            if let Some(metadata) = expected {
-                end = wire::write_metadata(end, metadata);
-            }
-        }
-        self.link.write(kind::SAVE_END, id, &end.finish())?;
+        let end = wire::write_expected(Writer::default().u8(kind::SAVE_RESOLVED), options.expected);
+        self.link
+            .write(kind::SAVE_END, id, &end.finish())
+            .map_err(|e| {
+                self.link.forget(id);
+                unconfirmed(e)
+            })?;
         let reply = match replies.recv_timeout(STALL) {
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let waiting = || (self.link.waiting.lock()).unwrap_or_else(PoisonError::into_inner);
@@ -273,31 +395,106 @@ impl Connection {
             }
             reply => reply.ok(),
         };
-        let reply = match reply {
-            Some(frame) => finish(frame),
-            None => Err(unavailable(Unavailable::Lost)),
-        };
-        let reply = reply?;
-        let mut reply = Reader::new(&reply);
+        let frame = reply.ok_or_else(|| unconfirmed(unavailable(Unavailable::Lost)))?;
+        // 服务端明确拒绝写入时保留原错误。协议损坏、发布后目标无法核对时结果未知。
+        let reply = finish(frame).map_err(|e| {
+            self.link.forget(id);
+            if e.kind() == io::ErrorKind::InvalidData {
+                unconfirmed(e)
+            } else {
+                SaveError::Io(e)
+            }
+        })?;
+        let expected_len = upload.bytes + if options.bom { 3 } else { 0 };
+        Self::saved(&reply, expected_len).map_err(|e| match e {
+            SaveError::Io(e) => unconfirmed(e),
+            other => other,
+        })
+    }
+
+    fn saved(reply: &[u8], expected_len: u64) -> Result<(Metadata, Vec<u8>), SaveError> {
+        let mut reply = Reader::new(reply);
         match reply.u8()? {
             kind::SAVED => {
-                let metadata = wire::read_metadata(&mut reply)?;
-                let real = if reply.has_more() {
-                    let path = reply.bytes()?;
-                    if !path.starts_with(b"/") || path.contains(&0) {
-                        return Err(wire::invalid("invalid saved path").into());
-                    }
-                    Some(path.to_vec())
-                } else {
-                    None
-                };
+                let metadata = wire::read_written(&mut reply, expected_len)?;
+                let path = wire::absolute_path(reply.bytes()?)?;
                 reply.finish()?;
-                Ok((metadata, real))
+                Ok((metadata, path.to_vec()))
             }
-            kind::SAVE_READ_ONLY => Err(SaveError::ReadOnly),
-            kind::SAVE_IDENTITY => Err(SaveError::IdentityWouldChange),
-            kind::SAVE_TEMPORARY => Err(SaveError::TemporaryFile),
-            _ => Err(wire::invalid("unknown save result").into()),
+            reason => {
+                reply.finish()?;
+                Err(match reason {
+                    kind::SAVE_READ_ONLY => SaveError::ReadOnly,
+                    kind::SAVE_IDENTITY => SaveError::IdentityWouldChange,
+                    kind::SAVE_TEMPORARY => SaveError::TemporaryFile,
+                    _ => wire::invalid("unknown save result").into(),
+                })
+            }
         }
+    }
+}
+
+pub(super) fn upload_ack(frame: Frame) -> io::Result<()> {
+    if frame.kind == kind::CHUNK && frame.payload.is_empty() {
+        return Ok(());
+    }
+    finish(frame)?;
+    Err(wire::invalid("missing upload acknowledgement"))
+}
+
+/// 保存的内容的写入端：攒够 [`UPLOAD_CHUNK`] 就作为一帧发出。
+struct Upload<'a> {
+    link: &'a Link,
+    id: u32,
+    pending: Vec<u8>,
+    replies: &'a mpsc::Receiver<Frame>,
+    bytes: u64,
+    outstanding: usize,
+}
+
+impl Upload<'_> {
+    fn acknowledge(&mut self) -> io::Result<()> {
+        let frame = self
+            .replies
+            .recv()
+            .map_err(|_| unavailable(Unavailable::Lost))?;
+        upload_ack(frame)?;
+        self.outstanding -= 1;
+        Ok(())
+    }
+    fn send_part(&mut self) -> io::Result<()> {
+        if self.outstanding == UPLOAD_WINDOW {
+            self.acknowledge()?;
+        }
+        self.link.write(kind::SAVE_DATA, self.id, &self.pending)?;
+        self.bytes += self.pending.len() as u64;
+        if self.bytes > wire::UPLOAD_MAX as u64 {
+            self.outstanding += 1;
+        }
+        Ok(())
+    }
+}
+
+impl Write for Upload<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let n = data.len().min(UPLOAD_CHUNK - self.pending.len());
+        self.pending.extend_from_slice(&data[..n]);
+        if self.pending.len() == UPLOAD_CHUNK {
+            self.send_part()?;
+            self.pending.clear();
+        }
+        Ok(n)
+    }
+
+    /// 发出尚未攒够一段的内容。
+    fn flush(&mut self) -> io::Result<()> {
+        if !self.pending.is_empty() {
+            self.send_part()?;
+            self.pending.clear();
+        }
+        while self.outstanding != 0 {
+            self.acknowledge()?;
+        }
+        Ok(())
     }
 }

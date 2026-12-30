@@ -40,6 +40,19 @@ fn existing_files_with_colons_open_as_they_are() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 仅比较文件的进程不写回会话；未指定 `-n` 或 `--wait` 时仍可将比较交给已有实例。
+#[test]
+fn diff_only_launches_keep_the_saved_session_intact() {
+    let new = args(&["-n", "-d", "left", "right"]).unwrap();
+    assert!(new.one_off() && !new.can_forward(false));
+    let diff = args(&["--diff", "left", "right"]).unwrap();
+    assert!(diff.one_off() && diff.can_forward(false));
+    let wait = args(&["--wait", "-d", "left", "right"]).unwrap();
+    assert!(wait.one_off() && !wait.can_forward(false));
+    let mixed = args(&["-d", "left", "right", "note.txt"]).unwrap();
+    assert!(!mixed.one_off());
+}
+
 /// `-m`、`--merge` 之后的四个参数依次是当前、对方、共同祖先和结果（不拆出行号，不当作选项）；
 /// 结果文件同时作为目标打开。不足四个文件时说明原因，不能与 `ssh://` 参数一起使用。
 #[test]
@@ -71,6 +84,34 @@ fn wsl_resolves_absolute_paths_inside_the_distribution() {
     );
     assert_eq!(parsed.targets[0].pos, position(Some(2), Some(1)));
     assert_eq!(parsed.targets[1].path, PathBuf::from("b.rs"));
+}
+
+/// 启动脚本将 `winc .` 的目录写成发行版中的绝对路径。旧的共享目录现场不能抢先打开工作区。
+#[test]
+fn wsl_folder_uses_the_distribution_even_with_a_saved_unc_session() {
+    let mut state = winc_config::State::default();
+    state.set_session(winc_config::Session {
+        folder: PathBuf::from(r"\\wsl.localhost\Ubuntu\home\me\my project"),
+        ..Default::default()
+    });
+    for dir in ["/home/me/my project/./", "/home/me/old/../my project/"] {
+        let parsed = args(&["--launcher", "--wsl", "Ubuntu", dir]).unwrap();
+        let mut editor = winc_editor::Editor::default();
+        let opened = crate::open_targets(&mut editor, &parsed);
+        assert!(
+            opened.problems.is_empty() && editor.root().is_none(),
+            "{dir}"
+        );
+        assert!(crate::launch_home(&state, &parsed).is_none(), "{dir}");
+        let open = remote_open(&parsed.targets).unwrap();
+        assert_eq!(open.target.distro(), Some("Ubuntu"), "{dir}");
+        assert_eq!(
+            winc_backend::locate(&open.folder).unwrap().path,
+            b"/home/me/my project",
+            "{dir}"
+        );
+        assert!(open.files.is_empty(), "{dir}");
+    }
 }
 
 /// `winc://file/<绝对路径>[:行[:列]]` 链接：百分号编码解码，忽略查询和片段，Windows 盘符路径去掉
@@ -241,4 +282,50 @@ fn numbers_after_a_file_are_its_line_and_column() {
         assert_eq!(args(paths).unwrap().targets.len(), paths.len());
     }
     assert_eq!(args(&["--", "a.rs", "2"]).unwrap().targets.len(), 2);
+}
+
+/// 用独立的 shell 启动脚本，将参数转交给记录路径的替身，不依赖 Windows 和 WSL。
+#[cfg(unix)]
+#[test]
+fn wsl_launcher_resolves_symlink_parents_without_realpath() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::Path;
+    use std::process::Command;
+
+    let root = std::env::temp_dir().join(format!("winc-launcher-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let root = winc_config::files::canonicalize(&root).unwrap();
+    let bin = root.join("bin");
+    fs::create_dir(&bin).unwrap();
+    let script = bin.join("winc");
+    fs::write(&script, include_str!("../../../../release/windows/winc")).unwrap();
+    // 限制 PATH，仅保留脚本依赖的 dirname，模拟没有 realpath 和 readlink 的发行版。
+    symlink("/usr/bin/dirname", bin.join("dirname")).unwrap();
+    let stub = root.join("winc.exe");
+    fs::write(&stub, "#!/bin/sh\nprintf '%s' \"$4\"\n").unwrap();
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o700)).unwrap();
+    let physical = root.join("actual parent");
+    fs::create_dir_all(physical.join("child")).unwrap();
+    let link = root.join("alias");
+    symlink(physical.join("child"), &link).unwrap();
+    let run = |cwd: &Path, arg: &str| {
+        let output = Command::new("/bin/sh")
+            .arg(&script)
+            .arg(arg)
+            .current_dir(cwd)
+            .env("PWD", cwd)
+            .env("PATH", &bin)
+            .env("WSL_DISTRO_NAME", "Ubuntu")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let parent = format!("{}/", physical.display());
+    assert_eq!(run(&link, ".."), parent);
+    assert_eq!(run(&root, "alias/.."), parent);
+    assert_eq!(run(&root, "alias"), format!("{}/", link.display()));
+    assert_eq!(run(&root, "note.rs:12"), "note.rs:12");
+    fs::remove_dir_all(root).unwrap();
 }

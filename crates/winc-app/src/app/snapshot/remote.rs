@@ -1,7 +1,8 @@
 //! 远程模块的测试：模块开关、经连接打开目录和文件、失败的提示，以及最近列表中的远端目录；
 //! 系统面板选不了目录时，在同一个面板中选本机的目录。
 //!
-//! 服务端在本进程内运行。关闭模块会断开所有连接，因此该检查独占连接状态。
+//! 在本进程内运行服务端。
+//! 关闭模块会断开所有连接，因此该检查独占连接状态。
 
 use std::os::unix::ffi::OsStrExt;
 use std::sync::{RwLock, RwLockReadGuard};
@@ -14,6 +15,9 @@ use winc_keymap::Action;
 use winc_pty::protocol::Modes;
 
 mod project;
+mod save;
+mod stdin;
+mod windows;
 
 static CONNECTIONS: RwLock<()> = RwLock::new(());
 
@@ -792,8 +796,13 @@ fn shared_host(
 #[test]
 fn disconnect_keeps_the_same_connection_until_the_last_window_leaves() {
     let _connections = remote_test();
-    let dir = search_folder("shared-ssh");
-    let target = loopback("shared-ssh");
+    check_shared_disconnect("shared-ssh");
+    check_shared_disconnect("wsl=shared-wsl");
+}
+
+fn check_shared_disconnect(host: &str) {
+    let dir = search_folder(host);
+    let target = loopback(host);
     let (mut winc, a, b) = shared_host(&target, &dir);
     let second = winc.app(b).editor.root().unwrap().to_owned();
     let serial = remote::connection_state(&target).unwrap().0;

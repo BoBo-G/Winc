@@ -171,6 +171,8 @@ type ScrollAnchor = (Option<Arc<str>>, Arc<str>, Option<Arc<str>>, f32);
 pub(crate) enum Reveal {
     /// 仅定位节点。
     Node(String),
+    /// 定位节点并使其位于可见范围的顶端。
+    Top(String),
     /// 定位后接收输入，可指定将光标移至开头或末尾。
     Field(String, Option<bool>),
 }
@@ -179,7 +181,7 @@ impl std::ops::Deref for Reveal {
     type Target = str;
     fn deref(&self) -> &str {
         match self {
-            Self::Node(id) | Self::Field(id, _) => id,
+            Self::Node(id) | Self::Top(id) | Self::Field(id, _) => id,
         }
     }
 }
@@ -254,7 +256,7 @@ pub(crate) struct PageView {
     /// 等待新布局完成后定位的节点。
     pub reveal: Option<Reveal>,
     /// 最近报告的页尾状态和下次允许发送的时刻。
-    pub(in crate::app::plugins) near_end: Option<(bool, Instant)>,
+    pub(in crate::app::plugins) scroll_report: Option<(crate::plugin_page::PageScroll, Instant)>,
 }
 
 /// 页面中的一个标签组。
@@ -492,7 +494,8 @@ impl PageView {
             .clamp(0.0, max)
     }
 
-    fn store_offset(&mut self, id: &Arc<str>, offset: f32, max: f32, end: bool) {
+    /// 绘制同步视口时保存偏移，不使当前帧已登记的命中范围失效。
+    pub(crate) fn sync_offset(&mut self, id: &Arc<str>, offset: f32, max: f32, end: bool) {
         if end && offset == max {
             self.offsets.remove(id);
         } else if let Some(old) = self.offsets.get_mut(id) {
@@ -507,12 +510,7 @@ impl PageView {
         if self.offset(id, max, end) != offset {
             self.geometry += 1;
         }
-        self.store_offset(id, offset, max, end);
-    }
-
-    /// 绘制同步视口时保存偏移，不使当前帧已登记的命中范围失效。
-    pub(crate) fn sync_offset(&mut self, id: &Arc<str>, offset: f32, max: f32, end: bool) {
-        self.store_offset(id, offset, max, end);
+        self.sync_offset(id, offset, max, end);
     }
 
     /// 焦点键为 `key` 的标签组打开的子节点：用户的选择仍有效时按选择，否则按插件给出的取值
@@ -624,16 +622,19 @@ impl PluginPage {
             return;
         };
         if self.view.anim_revision != tree.revision {
+            let mut across = tree.item_trees();
+            across.retain(|(_, list)| list.scroll_x);
             self.view.offsets.retain(|id, _| {
-                matches!(
-                    tree.scroll_box(id).map(|node| &node.kind),
-                    Some(NodeKind::DocumentView(_))
-                        | Some(NodeKind::Box {
-                            max_height: Some(_),
-                            ..
-                        })
-                        | Some(NodeKind::Box { grow: true, .. })
-                )
+                across.iter().any(|(key, _)| *key == id)
+                    || matches!(
+                        tree.scroll_box(id).map(|node| &node.kind),
+                        Some(NodeKind::DocumentView(_))
+                            | Some(NodeKind::Box {
+                                max_height: Some(_),
+                                ..
+                            })
+                            | Some(NodeKind::Box { grow: true, .. })
+                    )
             });
         }
         if !self.view.toggled.is_empty() || !self.view.links.is_empty() {
@@ -828,6 +829,14 @@ impl PluginPage {
         ))
     }
 
+    /// 选中文字的右键菜单中附加的菜单项，页面脱离进程后没有。
+    pub(in crate::app::plugins) fn selection_menu(&self) -> Arc<[(String, String)]> {
+        match &self.state {
+            PageState::Ready(tree) if !self.detached() => tree.selection_menu.clone(),
+            _ => Arc::default(),
+        }
+    }
+
     /// 等待附件期间节点可能被替换、隐藏或禁用。富文本链接和图片热点没有独立的节点。
     pub(in crate::app::plugins) fn accepts_action(&self, event: &PageEvent) -> bool {
         let PageState::Ready(tree) = &self.state else {
@@ -863,6 +872,15 @@ impl PluginPage {
             ),
             _ => true,
         }
+    }
+
+    /// 返回输入框 `id` 之后（`back` 为真时之前）可以聚焦的输入框，没有时返回 `None`。
+    pub(in crate::app::plugins) fn field_beside(&self, id: &str, back: bool) -> Option<String> {
+        let mut fields = self.stops(None);
+        fields.retain(|(_, action)| *action == PageAction::Field);
+        let at = fields.iter().position(|(key, _)| **key == *id)?;
+        let next = if back { at.checked_sub(1)? } else { at + 1 };
+        fields.get(next).map(|(key, _)| key.to_string())
     }
 
     /// 指定焦点时只构造与之相符的动作。

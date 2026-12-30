@@ -608,23 +608,24 @@ impl App {
                 (
                     d.id,
                     d.revision,
-                    d.path.clone(),
+                    d.path.as_deref(),
                     d.unsupported == Some(Unsupported::Pptx),
                 )
             })
             .or_else(|| {
                 (self.latex_pdf()).map(|(id, path, serial)| (id, serial, Some(path), false))
             });
-        let pdf = &mut self.preview.pdf;
         let Some((id, revision, Some(path), is_pptx)) = active else {
-            if pdf.doc.is_some() {
-                pdf.reset();
+            if self.preview.pdf.doc.is_some() {
+                self.preview.pdf.reset();
             }
             return;
         };
-        if pdf.doc == Some((id, revision)) {
+        if self.preview.pdf.doc == Some((id, revision)) {
             return;
         }
+        let path = path.to_path_buf();
+        let pdf = &mut self.preview.pdf;
         // 同一文档的版本改变（磁盘上的文件被修改）时保留显示的内容和滚动位置。换文档时回到该
         // 文件上次的阅读位置，本次运行中没有预览过的文件取上次记下的位置。
         let same = pdf.doc.map(|(d, _)| d) == Some(id);

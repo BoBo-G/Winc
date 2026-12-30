@@ -2,13 +2,61 @@
 
 use super::*;
 
+/// 同一轮连接中若上一条通知仍在排队，只覆盖进度，不重复唤醒界面。
+#[derive(Default)]
+pub(super) struct Updates(Mutex<Option<(Stage, Option<u8>)>>);
+
+impl Updates {
+    pub(super) fn record(&self, stage: Stage, percent: Option<u8>) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace((stage, percent))
+            .is_none()
+    }
+
+    fn take(&self) -> Option<(Stage, Option<u8>)> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+impl RemoteState {
+    /// 再次发起连接时保留当前主机的实际阶段，避免把安装进度改回「正在连接」。
+    pub(super) fn connection_message(&self, target: &Target) -> String {
+        let host = target.display_name();
+        match self.progress {
+            None => t!("workspace-remote-connecting", host = host),
+            Some((Stage::Checking, _)) => t!("workspace-remote-checking", host = host),
+            Some((Stage::Fetching, Some(percent))) => {
+                t!(
+                    "workspace-remote-downloading",
+                    host = host,
+                    percent = percent
+                )
+            }
+            Some((Stage::Fetching, None)) => t!("workspace-remote-preparing", host = host),
+            Some((Stage::Uploading, _)) => t!("workspace-remote-installing", host = host),
+            Some((Stage::Starting, _)) => t!("workspace-remote-starting", host = host),
+        }
+    }
+
+    pub(super) fn begin_attempt(&mut self) -> (Arc<Updates>, Sender<Question>) {
+        let (send, receive) = channel();
+        self.questions = Some(receive);
+        self.declined = false;
+        self.progress = None;
+        self.updates = Arc::default();
+        (Arc::clone(&self.updates), send)
+    }
+}
+
 impl App {
     /// 处理 `ssh` 送达的输入请求；没有连接在进行时丢弃，askpass 程序按取消处理。
     pub(in crate::app) fn poll_remote_questions(&mut self) {
-        while let Ok(question) = self.remote.questions.1.try_recv() {
-            if self.remote.connecting.is_some() {
-                self.open_question(Asker::Remote, question);
-            }
+        while let Some(questions) = &self.remote.questions
+            && let Ok(question) = questions.try_recv()
+        {
+            self.open_question(Asker::Remote, question);
         }
     }
 
@@ -89,6 +137,7 @@ impl App {
     pub(in crate::app) fn begin_connection_for_test(&mut self) -> remote::Abort {
         let abort = remote::Abort::default();
         self.remote.abort = Some(abort.clone());
+        self.remote.begin_attempt();
         self.remote.connecting = Target::new("devbox");
         abort
     }
@@ -101,7 +150,11 @@ impl App {
                 self.link.shared.pause_recovery(target);
             }
             self.remote.declined = true;
+            self.remote.questions = None;
+            self.remote.progress = None;
             abort.abort();
+            self.end_remote_questions();
+            self.dismiss_notice(NoticeKey::Connect);
         }
     }
 
@@ -168,12 +221,12 @@ impl App {
 
     /// 只在最后一个使用者关闭目录后断开，保留其他窗口的终端、端口转发和语言服务器。
     pub(in crate::app) fn disconnect_unused(&mut self, target: &Target) {
-        let shared = target.is_ssh() && self.link.shared.other_window_on(target, self.link.key);
+        let shared = self.link.shared.other_window_on(target, self.link.key);
         if self.connecting_host() == Some(target) {
             // 已确认关闭目录，晚到的手动连接也不能重新打开它。其他窗口仍在使用时允许连接完成。
             self.remote.after = After::Restore { quiet: true };
-            if !shared && let Some(abort) = &self.remote.abort {
-                abort.abort();
+            if !shared {
+                self.cancel_remote();
             }
         }
         if shared {
@@ -186,6 +239,12 @@ impl App {
     /// 关闭 SSH 远程模块时调用：断开全部非 WSL 的远端连接（WSL 为本机子系统，不受该开关影响）。
     pub(in crate::app) fn stop_remote(&mut self) {
         self.clear_remote_loss();
+        if self
+            .connecting_host()
+            .is_some_and(|target| target.distro().is_none())
+        {
+            self.cancel_remote();
+        }
         self.link.shared.stop_recovery(None);
         for target in remote::connected() {
             if target.distro().is_none() {
@@ -194,40 +253,30 @@ impl App {
         }
     }
 
-    /// 正在下载远端服务程序的进度百分比（`0..=99`）；未在下载时为 `None`。
+    /// 下载百分比只显示在正在连接的对话框里，不能借给同时打开的其他表单。
     pub(crate) fn remote_download_progress(&self) -> Option<u8> {
-        if self.remote_stage() != Some(Stage::Fetching) {
+        let dialog = self.overlays.form_dialog.as_ref()?;
+        if !matches!(dialog.kind, FormKind::Connect) || dialog.running.is_none() {
             return None;
         }
-        let pct = self.remote.download_progress.load(Ordering::Relaxed);
-        (pct <= 100).then_some(pct)
+        match self.remote.progress {
+            Some((Stage::Fetching, percent)) => percent,
+            _ => None,
+        }
     }
 
-    /// 正在进行的连接在登录之后到达的阶段；没有连接在进行、还在连接网络或登录时为 `None`。
-    pub(super) fn remote_stage(&self) -> Option<Stage> {
-        let stage = *(self.remote.stage.lock()).unwrap_or_else(PoisonError::into_inner);
-        stage.filter(|_| self.remote.connecting.is_some())
-    }
-
-    /// 连接到达了新的阶段：更新右上角的提示；连接对话框按钮上的字在绘制时读取。
+    /// 只接收当前连接的最新阶段；取消或结束后的迟到事件不重新显示进度。
     pub(in crate::app) fn remote_stage_changed(&mut self) {
-        let (Some(stage), Some(target)) = (self.remote_stage(), &self.remote.connecting) else {
+        let (Some(progress), Some(target)) = (self.remote.updates.take(), &self.remote.connecting)
+        else {
             return;
         };
+        if self.remote.declined || self.remote.progress == Some(progress) {
+            return;
+        }
+        self.remote.progress = Some(progress);
         if self.notices.shows(NoticeKey::Connect) {
-            let host = target.as_str();
-            let message = match (stage, self.remote_download_progress()) {
-                (Stage::Fetching, Some(percent)) => {
-                    t!(
-                        "workspace-remote-downloading",
-                        host = host,
-                        percent = percent
-                    )
-                }
-                (Stage::Fetching, None) => t!("workspace-remote-preparing", host = host),
-                (Stage::Uploading, _) => t!("workspace-remote-installing", host = host),
-                (Stage::Starting, _) => t!("workspace-remote-starting", host = host),
-            };
+            let message = self.remote.connection_message(target);
             self.pin_notice(NoticeKey::Connect, message, NoticeAction::CancelConnect);
         }
         self.request_redraw();
@@ -243,9 +292,8 @@ impl App {
             .take();
         let outcome = outcome?;
         let target = self.remote.connecting.take()?;
-        self.remote
-            .download_progress
-            .store(u8::MAX, Ordering::Relaxed);
+        self.remote.questions = None;
+        self.remote.progress = None;
         self.end_remote_questions();
         // 取消与完成同时发生时以取消为准：不打开用户已经放弃的目录。
         let aborted = (self.remote.abort.take()).is_some_and(|abort| abort.is_aborted());

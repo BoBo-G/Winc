@@ -49,6 +49,51 @@ fn finish(app: &mut App, stdout: &str) {
     app.finish_background_plugin_command(done);
 }
 
+/// 插件显示页面或后台命令输出到达时，都不能提交文件树里尚未输完的名字。
+#[test]
+fn plugin_results_do_not_submit_a_partial_rename() {
+    let dir = sample_folder("plugin-results-rename");
+    let path = dir.join("short.rs");
+    let mut app = app_with(&path, false);
+    enable(
+        &mut app,
+        &dir,
+        r#"[{"id":"report","title":"Report","command":"tool","in":"background",
+            "output":{"to":"newDocument","split":"right"}}]"#,
+    );
+    assert!(app.run_plugin_command(0));
+    app.code_fake_start("acme.a", "test");
+    app.code_fake_file_page("acme.a", "results", &[]);
+    app.code_interacted("acme.a");
+    let original = app.editor.active().unwrap().id;
+    app.start_rename(&path);
+    let input = app.panels.name_input.as_mut().unwrap();
+    input.field.set_text("par");
+
+    let params = Json::object([("page", text("results"))]);
+    app.code_message("acme.a", &request(text("show"), "winc/showPage", params));
+    let reply = reply_to(&mut app, "show", std::time::Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        reply.get("error").unwrap().get("code"),
+        Some(&Json::Number(-32010.0))
+    );
+    app.code_fake_grants("acme.a", &[Permission::AllFiles]);
+    app.code_interacted("acme.a");
+    let open = Json::object([
+        ("path", text(path.to_str().unwrap())),
+        ("beside", Json::Bool(true)),
+    ]);
+    app.code_message("acme.a", &notification("winc/openFile", open));
+    assert!(!app.editor.panes.is_split());
+    finish(&mut app, "result");
+    assert!(path.is_file());
+    assert_eq!(app.panels.name_input.as_ref().unwrap().field.text(), "par");
+    assert_eq!(app.editor.active().unwrap().id, original);
+    let output = app.editor.tabs().last().unwrap();
+    assert_eq!(output.text().rope().unwrap(), "result");
+    delete_for_test(&dir).unwrap();
+}
+
 #[test]
 fn replace_selection_is_one_undo_step_and_drops_output_when_the_document_changes() {
     let dir = search_folder("plugin-replace-selection");
@@ -397,4 +442,30 @@ fn a_printed_folder_opens_here_or_in_a_new_window_and_only_inside_the_working_di
     }
     assert_eq!(winc.app(key).editor.root(), Some(repo.as_path()));
     delete_for_test(&dir).unwrap();
+}
+
+/// 同一插件在同一目录编译不同主文件时，各自使用对应的产物，互不阻止对方编译。
+#[test]
+fn latex_preview_shares_the_output_of_the_plugin() {
+    let dir = sample_folder("plugin-latex-preview");
+    let path = dir.join("main.tex");
+    std::fs::write(&path, "\\documentclass{article}").unwrap();
+    let mut app = app_with(&path, false);
+    enable(
+        &mut app,
+        &dir,
+        r#"[{"id":"build","title":"Build","shell":false,"command":"latexmk",
+            "args":["-pdf","./${file:name}"],"cwd":"${file:dir}","in":"background",
+            "env":{"LATEX_OUTDIR":"out/"},
+            "output":{"to":"open","path":"${file:dir}/out/${file:stem}.pdf"}}]"#,
+    );
+    let shared = app.latex_shared(&path).unwrap();
+    assert_eq!(shared.job.pdf, dir.join("out/main.pdf"));
+    assert!(app.run_plugin_command(0));
+    assert!(app.latex_shared(&path).unwrap().busy);
+    let other = app.latex_shared(&dir.join("other.tex")).unwrap();
+    assert_eq!(other.job.pdf, dir.join("out/other.pdf"));
+    assert!(!other.busy);
+    finish(&mut app, "");
+    assert!(!app.latex_shared(&path).unwrap().busy);
 }

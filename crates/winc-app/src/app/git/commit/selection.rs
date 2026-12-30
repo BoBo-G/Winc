@@ -79,15 +79,16 @@ impl App {
             _ => return None,
         };
         let side = self.git.commit.staging().then_some(staged);
-        let (root, path, conflicted, selected) = self.other_status(repo, |root, status| {
-            let entry = status.entries.get(index)?;
-            Some((
-                root.to_owned(),
-                entry.path.clone(),
-                entry.conflicted(),
-                self.other_file_selected(root, entry, side),
-            ))
-        })??;
+        let (root, path, conflicted, selected) =
+            self.other_hit_status(repo, true, |root, status| {
+                let entry = status.entries.get(index)?;
+                Some((
+                    root.to_owned(),
+                    entry.path.clone(),
+                    entry.conflicted(),
+                    self.other_file_selected(root, entry, side),
+                ))
+            })??;
         self.set_focus(Focus::CommitList);
         self.scope_commit_selection(Some(&root));
         let group = side.map(|s| {
@@ -177,6 +178,7 @@ impl App {
         if conflict {
             self.remember_conflict_preview(path.clone());
         }
+        self.make_room_for_editor();
         self.git.preview_seq += 1;
         self.fetch_diff(&path, Target::Preview(self.git.preview_seq), kind);
     }

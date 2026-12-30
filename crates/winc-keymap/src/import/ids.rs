@@ -670,6 +670,11 @@ const IDS: &[(Action, &[&str], &[&str])] = &[
         &["workbench.action.terminal.clear"],
     ),
     (
+        TerminalRecentDirs,
+        &[],
+        &["workbench.action.terminal.goToRecentDirectory"],
+    ),
+    (
         TerminalCopy,
         &["Terminal.CopySelectedText"],
         &[

@@ -179,6 +179,69 @@ fn staged_page_saves_edits_after_reconnect() {
     delete_for_test(&dir).unwrap();
 }
 
+/// 局部保存替代未完成的分块写入。旧尾块和重复提交都不能再次改写文件。
+#[test]
+fn a_patch_supersedes_unfinished_chunks_and_cannot_be_applied_twice() {
+    let dir = sample_folder("settings-plugin-patch");
+    let mut app = app_with_plugin(&dir);
+    let plugin = "acme.a";
+    let file = dir.join("table.csv");
+    winc_backend::fs::write(&file, b"ABCDE").unwrap();
+    app.code_fake_file_page(plugin, "grid", &["*.csv"]);
+    let (tab, _) = app
+        .open_page_tab(plugin, "grid", Some(&file), "grid")
+        .unwrap();
+    let path = text(file.to_str().unwrap());
+    let wait = Duration::from_secs(3);
+    let read = Json::object([("path", path.clone()), ("tab", Json::Number(tab.0 as f64))]);
+    app.code_message(plugin, &request(text("read"), "winc/readFile", read));
+    assert!(
+        reply_to(&mut app, "read", wait)
+            .unwrap()
+            .get("result")
+            .is_some()
+    );
+
+    let dirty = Json::object([
+        ("page", text("grid")),
+        ("tab", Json::Number(tab.0 as f64)),
+        ("dirty", Json::Bool(true)),
+    ]);
+    app.code_message(plugin, &notification("winc/setDirty", dirty));
+    app.save_page(tab, None, None);
+    let save = Json::parse(&app.code_fake_sent(plugin).pop().unwrap()).unwrap();
+    let token = save.get("params").unwrap().get("saveToken").unwrap();
+    let mut write = |mut params: Vec<(&str, Json)>| {
+        params.extend([("path", path.clone()), ("saveToken", token.clone())]);
+        app.code_message(
+            plugin,
+            &request(text("write"), "winc/writeFile", Json::object(params)),
+        );
+        reply_to(&mut app, "write", wait).unwrap()
+    };
+    let insert = vec![(
+        "edits",
+        Json::parse(r#"[{"offset":1,"length":0,"base64":"WA=="}]"#).unwrap(),
+    )];
+    let part = |offset| {
+        vec![
+            ("offset", Json::Number(offset)),
+            ("length", Json::Number(2.0)),
+            ("text", text("z")),
+        ]
+    };
+    let written = |reply: Json| reply.get("result").unwrap().get("written").unwrap().clone();
+    assert_eq!(written(write(part(0.0))), Json::Bool(false));
+    assert_eq!(written(write(insert.clone())), Json::Bool(true));
+    assert!(write(part(1.0)).get("error").is_some());
+    assert_eq!(
+        write(insert).get("error").unwrap().get("code"),
+        Some(&Json::Number(-32011.0))
+    );
+    assert_eq!(winc_backend::fs::read(&file).unwrap(), b"AXBCDE");
+    delete_for_test(&dir).unwrap();
+}
+
 /// 超长帧末尾的标识仍可应答，乱序写入不会截断文件，分块读取始终使用同一快照。
 #[test]
 fn oversized_request_and_atomic_chunk_round_trip() {
@@ -197,6 +260,19 @@ fn oversized_request_and_atomic_chunk_round_trip() {
     );
     let file = dir.join("short.rs");
     let old = winc_backend::fs::read(&file).unwrap();
+    // 混用局部改动和空文字时不能按整文件写入截断原件。
+    let params = Json::object([
+        ("path", text(file.to_str().unwrap())),
+        ("text", text("")),
+        ("edits", Json::Array(Vec::new())),
+    ]);
+    app.code_message("acme.a", &request(text("mixed"), "winc/writeFile", params));
+    let reply = reply_to(&mut app, "mixed", Duration::from_secs(1)).unwrap();
+    assert_eq!(
+        reply.get("error").unwrap().get("code"),
+        Some(&Json::Number(-32602.0))
+    );
+    assert_eq!(winc_backend::fs::read(&file).unwrap(), old);
     let part = |app: &mut App, offset, bytes: Option<&str>| {
         let mut params = vec![
             ("path", text(file.to_str().unwrap())),
@@ -341,7 +417,8 @@ fn host_requests_require_their_own_grants() {
     delete_for_test(&dir).unwrap();
 }
 
-/// 放到页面上的文件只能由该插件按确切路径读取，不能写入，同一目录的其他文件仍受权限限制。
+/// 放到页面上的文件只能由该插件按确切路径读取，不能写入。放下的文件夹只给出路径，其中的其他文件仍受
+/// 权限限制。
 #[test]
 fn a_dropped_file_is_readable_by_its_exact_path_only() {
     use winc_config::plugin::Permission;
@@ -387,6 +464,8 @@ fn a_dropped_file_is_readable_by_its_exact_path_only() {
         .unwrap();
     let paths = Json::Array(vec![text(dropped.to_str().unwrap())]);
     assert_eq!(drop.get("params").unwrap().get("paths"), Some(&paths));
+    let folders = Json::Array(vec![text(dir.to_str().unwrap())]);
+    assert_eq!(drop.get("params").unwrap().get("folders"), Some(&folders));
     assert!(
         ask(&mut app, "winc/readFile", &dropped)
             .get("result")

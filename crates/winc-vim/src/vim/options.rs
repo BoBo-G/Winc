@@ -122,7 +122,11 @@ impl Shared {
             Target::WrapScan => usize::from(self.options.wrapscan),
             Target::GDefault => usize::from(self.options.gdefault),
             Target::ScrollOff => (self.options.scrolloff).unwrap_or_else(|| host.scroll_margin()),
-            Target::TimeoutLen => self.options.timeoutlen.map_or(1000, |ms| ms as usize),
+            Target::TimeoutLen => {
+                self.options
+                    .timeoutlen
+                    .unwrap_or_else(|| host.mapping_timeout()) as usize
+            }
             Target::Clipboard => usize::from(self.clipboard == Clipboard::Always),
         })
     }

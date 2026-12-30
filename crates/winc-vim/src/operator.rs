@@ -269,6 +269,17 @@ pub(crate) fn indent_cells<H: Host>(host: &H, line: usize) -> usize {
     text::cell_of(text, line, text::indent_chars(text, line), host.tab_width())
 }
 
+/// 把缩进级数换算为显示列数。
+fn shift_width(host: &impl Host, amount: usize) -> usize {
+    host.indentation().width.max(1).saturating_mul(amount)
+}
+
+/// 每行增加的缩进按每列一个空格估算，全部行合计不超过单次命令的输出上限。
+pub(crate) fn indent_fits(host: &impl Host, lines: usize, amount: usize) -> bool {
+    let by = shift_width(host, amount);
+    lines.saturating_mul(by) <= crate::vim::MAX_OUTPUT
+}
+
 /// 返回把第 `first` 至 `last` 行增加（`left` 为假）或减少 `amount` 级缩进的修改；空行不变。
 pub(crate) fn shift<H: Host>(
     host: &H,
@@ -278,7 +289,7 @@ pub(crate) fn shift<H: Host>(
     left: bool,
 ) -> Vec<Change> {
     let text = host.text();
-    let by = host.indentation().width.max(1).saturating_mul(amount);
+    let by = shift_width(host, amount);
     (first..=last)
         .rev()
         .filter(|line| text.line_len(*line) > 0)

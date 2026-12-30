@@ -252,7 +252,8 @@ fn apply_transform(held: &mut List, plugin: &Arc<str>, reply: &Reply) {
 impl App {
     /// 当前文档是否有插件声明参与补全。
     pub(in crate::app) fn completion_plugin_declared(&self) -> bool {
-        (self.editor.active()).is_some_and(|doc| self.code_completion_declared(doc))
+        self.typed_document()
+            .is_some_and(|doc| self.code_completion_declared(doc))
     }
 
     /// 取消尚未应答的插件请求，不保留已收到的候选。
@@ -295,7 +296,8 @@ impl App {
         servers: bool,
     ) {
         self.cancel_completion_plugins();
-        let Some((providers, text)) = (self.editor.active())
+        let Some((providers, text)) = self
+            .typed_document()
             .filter(|doc| doc.id == cursor.doc && doc.revision == cursor.revision)
             .and_then(|doc| {
                 let text = doc.text().rope()?.clone();
@@ -382,7 +384,10 @@ impl App {
         let Some((at, trigger, rest)) = self.lsp.completion.plugin.awaiting.take() else {
             return;
         };
-        let Some(text) = (self.editor.active()).and_then(|doc| doc.text().rope().cloned()) else {
+        let Some(text) = self
+            .typed_document()
+            .and_then(|doc| doc.text().rope().cloned())
+        else {
             return;
         };
         if (at.doc, at.start) != (cursor.doc, cursor.start) || cursor.head < at.head {
@@ -432,8 +437,9 @@ impl App {
         let Some(current) = self.completion_cursor() else {
             return;
         };
-        let usable =
-            (self.editor.active()).is_some_and(|doc| growth(doc, &list, current).is_some());
+        let usable = self
+            .typed_document()
+            .is_some_and(|doc| growth(doc, &list, current).is_some());
         if !usable {
             return;
         }
@@ -511,7 +517,8 @@ impl App {
         let Some(current) = self.completion_cursor() else {
             return;
         };
-        let usable = (self.editor.active())
+        let usable = self
+            .typed_document()
             .is_some_and(|doc| growth_from(doc, asked.cursor, &asked.text, current).is_some());
         if !usable {
             return;
@@ -573,7 +580,7 @@ impl App {
     ) -> Option<(Cursor, Rope)> {
         match pending {
             Some((origin, snapshot)) => {
-                let doc = self.editor.active();
+                let doc = self.typed_document();
                 let usable =
                     doc.is_some_and(|doc| growth_from(doc, origin, &snapshot, current).is_some());
                 if !usable {
@@ -590,7 +597,8 @@ impl App {
                 Some((origin, snapshot))
             }
             None => {
-                let text = (self.editor.active())
+                let text = self
+                    .typed_document()
                     .and_then(|doc| doc.text().rope())
                     .cloned()?;
                 Some((current, text))

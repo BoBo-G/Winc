@@ -367,6 +367,7 @@ cmd-toggle-breakpoint = 切换断点
 cmd-show-debug-panel = 显示调试面板
 cmd-send-http-request = 发送请求
 cmd-clear-terminal = 终端：清除
+cmd-terminal-recent-dirs = 终端：转到最近使用的目录
 cmd-terminal-copy = 终端：复制
 cmd-terminal-paste = 终端：粘贴
 cmd-new-terminal = 新建终端
@@ -520,7 +521,7 @@ cmd-cli-plugin-import-converted = 已写入 { $path }：{ $snippets } 个代码�
 ## 「快捷键」页：命令的生效范围和分组
 
 cmd-when-editor = 编辑区
-cmd-when-markdown = Markdown 预览
+cmd-when-markdown = Markdown 编辑
 cmd-when-editor-or-find = 编辑区、查找栏
 cmd-when-replace-input = 替换框
 cmd-when-panel = 搜索视图

@@ -258,6 +258,15 @@ pub(super) fn show_input(params: &Json) -> Result<Request, Reason> {
 }
 
 impl App {
+    /// 切走焦点或更换文档可能提交未完成的文件、标签或符号重命名。
+    pub(in crate::app::plugins) fn code_prompt_open(&self) -> bool {
+        self.panels.name_input.is_some()
+            || self.bars.goto_input.is_some()
+            || self.tabs.rename.is_some()
+            || self.terminal.rename.is_some()
+            || self.lsp_rename_state() == Some(false)
+    }
+
     /// 处理插件 `plugin` 的请求 `id`（方法 `method`）：显示面板或对话框，等用户选择或输入后应答。
     pub(super) fn code_ask(
         &mut self,
@@ -275,18 +284,16 @@ impl App {
             Some(t!("plugin-log-code-ask-open"))
         } else if self.panels.name_input.is_some()
             || self.bars.goto_input.is_some()
-            || (self.focus.is_field()
-                && !matches!(ask, Ask::Files(_))
+            || (!matches!(ask, Ask::Files(_))
+                && (self.focus.is_field() || self.lsp_rename_state() == Some(false))
                 && !(self.focus == Focus::PageField
                     && self
                         .keyboard_page()
                         .and_then(|doc| self.plugin_page(doc))
                         .is_some_and(|p| p.plugin == plugin)))
             || overlays.alert.is_some()
-            || overlays.project_icon_dialog.is_some()
+            || overlays.has_dialog()
             || overlays.picker.open
-            || overlays.plugin_input.is_some()
-            || overlays.form_dialog.is_some()
         {
             Some(t!("plugin-log-code-ask-busy"))
         } else {
@@ -295,8 +302,7 @@ impl App {
         if let Some(text) = failure {
             return self.code_answer(plugin, id, method, Err((ASK_BUSY, text.to_owned())));
         }
-        let Some(process) = (self.plugins.as_mut()).and_then(|p| p.code.running.get_mut(plugin))
-        else {
+        let Some(process) = self.code_process_mut(plugin) else {
             return;
         };
         if !process.take_interaction(received) {
@@ -496,18 +502,10 @@ impl App {
 
     /// 以 `result` 应答插件 `plugin` 序号为 `token` 的请求。请求已应答过或进程已停止时不做什么。
     fn code_answer_ask(&mut self, plugin: &str, token: u64, result: Json) {
-        let process = (self.plugins.as_mut()).and_then(|p| p.code.running.get_mut(plugin));
-        let Some(process) = process else {
+        let Some(process) = self.code_process_mut(plugin) else {
             return;
         };
-        if process
-            .asking
-            .as_ref()
-            .is_none_or(|asking| asking.token != token)
-        {
-            return;
-        }
-        if let Some(asking) = process.asking.take() {
+        if let Some(asking) = process.asking.take_if(|asking| asking.token == token) {
             process.send(messages::response(asking.id, result), Instant::now());
         }
     }

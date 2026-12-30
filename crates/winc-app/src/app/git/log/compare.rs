@@ -16,8 +16,13 @@ impl App {
             return;
         }
         let pinned = |row: usize| {
-            let oid = view.commits.get(row).map(|c| c.oid.as_str());
-            oid.is_some() && oid == view.query.pin.as_deref()
+            view.commits.get(row).is_some_and(|commit| {
+                view.query.pin.as_ref() == Some(&commit.oid)
+                    && commit
+                        .repository
+                        .as_deref()
+                        .is_none_or(|root| Some(root) == view.root.as_ref())
+            })
         };
         let (newer, older) = match (pinned(a), pinned(b)) {
             (true, false) => (b, a),

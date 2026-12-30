@@ -12,6 +12,11 @@ mod staging;
 mod stash;
 mod sync;
 
+/// 最近一次提交的完整信息。
+fn last_message(repo: &Path) -> String {
+    git_output(repo, &["log", "-1", "--format=%B"])
+}
+
 #[test]
 fn focus_changes_opens_the_list_and_keeps_preview_navigation_there() {
     use winc_keymap::{Custom, KeyCode, Mods, Preset, Stroke, install};

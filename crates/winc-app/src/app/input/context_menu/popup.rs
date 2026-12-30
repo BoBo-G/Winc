@@ -9,8 +9,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError};
 
-use winit::event::{KeyEvent, MouseButton};
-use winit::keyboard::{Key, NamedKey};
+use winit::event::MouseButton;
+use winit::keyboard::{Key, NamedKey, PhysicalKey};
 
 use winc_i18n::t;
 
@@ -58,12 +58,12 @@ pub(crate) enum PopupRow {
     Separator,
     /// 分组标题，不能选中。
     Header(String),
-    /// 一条命令：文字、左边的图标、快捷键的显示文字、是否可用、是否打勾、是否为可以打勾的选项
+    /// 一条命令：文字、左边的图标、快捷键和显示文字、是否可用、是否打勾、是否为可以打勾的选项
     /// 或开关、是否危险样式、编号（同系统菜单的 tag）、预览使用的字体主名（见 [`FontSamples`]）。
     Item {
         label: MenuLabel,
         icon: Option<MenuIcon>,
-        key: String,
+        key: Option<(Stroke, String)>,
         enabled: bool,
         checked: bool,
         checkable: bool,
@@ -141,6 +141,19 @@ pub(crate) struct PopupLevel {
 }
 
 impl PopupLevel {
+    /// 在这一级当前列出的可用命令中查找快捷键 `stroke`，返回命令编号。
+    fn shortcut_tag(&self, stroke: Stroke) -> Option<isize> {
+        self.rows.iter().find_map(|row| match row {
+            PopupRow::Item {
+                key: Some((key, _)),
+                enabled: true,
+                tag,
+                ..
+            } if *key == stroke => Some(*tag),
+            _ => None,
+        })
+    }
+
     /// 换上各行 `rows`，清除按原来的各行记下的位置，下一次绘制时重新记下。
     fn set_rows(&mut self, rows: Vec<PopupRow>) {
         self.rows = rows;
@@ -301,6 +314,12 @@ impl PopupMenu {
         let level = &mut self.levels[0];
         level.set_rows(rows);
         level.scroll = 0.0;
+        self.select_first();
+    }
+
+    /// 选中第一级菜单中首个可用的命令，按回车即可执行。
+    pub(super) fn select_first(&mut self) {
+        let level = &mut self.levels[0];
         level.hover = level.rows.iter().position(PopupRow::selectable);
     }
 }
@@ -326,7 +345,7 @@ fn filtered(all: &[PopupRow], typed: &str) -> Vec<PopupRow> {
         rows.push(PopupRow::Item {
             label: MenuLabel::plain(t!("menu-filter-no-match")),
             icon: None,
-            key: String::new(),
+            key: None,
             enabled: false,
             checked: false,
             checkable: false,
@@ -508,7 +527,7 @@ fn entry_rows(entries: Vec<FolderEntry>) -> Vec<PopupRow> {
             FolderEntry::Note(note) => PopupRow::Item {
                 label: MenuLabel::plain(&note),
                 icon: None,
-                key: String::new(),
+                key: None,
                 enabled: false,
                 checked: false,
                 checkable: false,
@@ -580,10 +599,18 @@ impl App {
             match entry {
                 MenuEntry::Item(command, enabled) => {
                     *numbered += 1;
+                    // 菜单导航占用的键不显示为命令快捷键。
                     let key = command
                         .shortcut(context)
-                        .map(|s| s.label(winc_keymap::Os::CURRENT))
-                        .unwrap_or_default();
+                        .filter(|s| {
+                            use winc_keymap::{KeyCode::*, Mods};
+                            !matches!(s.mods, Mods::NONE | Mods::SHIFT)
+                                || !matches!(
+                                    s.key,
+                                    Up | Down | Left | Right | Enter | Space | Escape
+                                )
+                        })
+                        .map(|s| (s, s.label(winc_keymap::Os::CURRENT)));
                     let check = self.menu_check(*command);
                     let danger = matches!(command, MenuCommand::MarkdownBlock(BlockOp::Delete));
                     rows.push(PopupRow::Item {
@@ -823,26 +850,52 @@ impl App {
         true
     }
 
-    /// 按键：窗口内的菜单打开时返回 `true`，菜单之外的快捷键都不处理。
+    /// 菜单打开时接管按键 `key`。只执行当前这一级列出的可用快捷键 `stroke`。
+    ///
+    /// 记下执行命令的物理键 `physical`，避免长按时继续输入。没有命中命令时，
+    /// `Option` 和 `AltGr` 产生的字符与普通文字一样用于筛选。
+    pub(in crate::app) fn popup_key(
+        &mut self,
+        key: &Key,
+        physical: PhysicalKey,
+        stroke: Option<Stroke>,
+        altgr: bool,
+    ) -> bool {
+        let Some(popup) = self.popup() else {
+            return false;
+        };
+        let mods = self.pointer.modifiers;
+        let command = mods.control_key() || mods.super_key();
+        // 有筛选文字时，退格键先删除最后一个字。
+        let shortcut = stroke.filter(|s| {
+            command
+                || mods.alt_key()
+                || s.key != winc_keymap::KeyCode::Backspace
+                || popup.query.is_empty()
+        });
+        let tag = shortcut.and_then(|s| popup.levels.last()?.shortcut_tag(s));
+        if let Some(tag) = tag {
+            self.choose_popup(tag);
+        } else if altgr || !command && !self.reserved_alt(key, None) {
+            self.popup_logical_key(key);
+        }
+        if tag.is_some() || self.popup().is_none() {
+            self.input.menu_key = Some(physical);
+        }
+        true
+    }
+
+    /// 处理菜单导航、筛选和输入法提交的文字 `key`。
     ///
     /// `↑` `↓` 移动，`→` 展开子菜单，`←` 收起，`↩` 或空格选中，`Esc` 先收起子菜单、
     /// 再关掉菜单。只有命令的菜单中键入文字筛选（见 [`PopupMenu::query`]）：筛选时空格是文字，
     /// `⌫` 删去最后一个字，`Esc` 先清空筛选。
-    pub(in crate::app) fn popup_key(&mut self, event: &KeyEvent) -> bool {
-        self.popup_logical_key(&event.logical_key)
-    }
-
-    /// 同 [`App::popup_key`]，给的是按键的逻辑键。
-    pub(in crate::app) fn popup_logical_key(&mut self, key: &Key) -> bool {
-        let mods = self.pointer.modifiers;
-        let shortcut = mods.control_key() || mods.super_key();
+    pub(in crate::app) fn popup_logical_key(&mut self, key: &Key) {
         let Some(popup) = self.popup_mut() else {
-            return false;
+            return;
         };
         let typed = match key {
-            Key::Character(text) if !shortcut && popup.filterable() => {
-                Some(format!("{}{text}", popup.query))
-            }
+            Key::Character(text) if popup.filterable() => Some(format!("{}{text}", popup.query)),
             Key::Named(NamedKey::Space) if !popup.query.is_empty() => {
                 Some(format!("{} ", popup.query))
             }
@@ -857,7 +910,7 @@ impl App {
         if let Some(query) = typed.filter(|q| !q.chars().any(char::is_control)) {
             popup.set_query(query);
             self.request_redraw();
-            return true;
+            return;
         }
         let level = popup.levels.len() - 1;
         let hovered = popup.levels[level].hover;
@@ -913,7 +966,7 @@ impl App {
                 _ => Outcome::Redraw,
             };
             self.popup_outcome(outcome);
-            return true;
+            return;
         }
         let row = hovered.map(|r| &popup.levels[level].rows[r]);
         let outcome = match key {
@@ -949,7 +1002,6 @@ impl App {
             _ => Outcome::Redraw,
         };
         self.popup_outcome(outcome);
-        true
     }
 }
 

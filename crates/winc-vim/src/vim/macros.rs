@@ -113,6 +113,15 @@ fn keys_text(keys: &[(Key, bool)]) -> String {
     text
 }
 
+/// 按键在插入模式下产生的文字，包括换行和制表符。
+fn text_input(key: Key) -> Option<Input> {
+    match key.code() {
+        Code::Named(Named::Enter) if key.mods().is_empty() => Some(Input::Newline),
+        Code::Named(Named::Tab) if key.mods().is_empty() => Some(Input::Text("\t".into())),
+        _ => key.as_char().map(|c| Input::Text(c.to_string())),
+    }
+}
+
 /// 返回寄存器 `name` 的文本 `text` 所表示的按键，以及各按键是否经过用户的映射。文本是记录的宏时
 /// 与记录时相同，否则都经过。
 fn register_keys(shared: &Shared, name: char, text: &str) -> Vec<(Key, bool)> {
@@ -162,7 +171,11 @@ impl Vim {
     /// `q{寄存器}`：开始记录。
     pub(super) fn start_recording(&mut self, name: Option<char>) {
         match name {
-            Some(name) if name.is_ascii_alphanumeric() || name == '"' => {
+            Some(name)
+                if name.is_ascii_alphanumeric()
+                    || name == '"'
+                    || (self.helix.on && name == '@') =>
+            {
                 self.recording = Some(Recording {
                     name,
                     keys: Vec::new(),
@@ -176,8 +189,10 @@ impl Vim {
     pub(super) fn stop_recording(&mut self, shared: &mut Shared, key: Key) -> bool {
         let idle = self.mode != Mode::Insert
             && self.parser.at_start()
-            && !self.parser.is_operator_pending();
-        if !idle || key != Key::char('q') {
+            && !self.parser.is_operator_pending()
+            && self.helix.is_idle();
+        let stop = if self.helix.on { 'Q' } else { 'q' };
+        if !idle || key != Key::char(stop) {
             return false;
         }
         let Some(mut recording) = self.recording.take() else {
@@ -218,7 +233,7 @@ impl Vim {
         }
         let times = count.map_or(1, |n| usize::try_from(n).unwrap_or(usize::MAX));
         let name = match name {
-            Some('@') => shared.last_macro,
+            Some('@') if !self.helix.on => shared.last_macro,
             name => name,
         };
         let Some(name) = name else {
@@ -336,6 +351,27 @@ impl Vim {
         self.play_depth -= 1;
     }
 
+    /// 宿主打断插入时，只输入前缀中的文字。不能执行较短的映射，它可能改变宿主操作的目标。
+    pub fn commit_insert_prefix(&mut self, host: &mut impl Host) {
+        if self.mode != Mode::Insert || self.mapped.is_empty() {
+            return;
+        }
+        // 保存、切换焦点等操作不进入宏。把记录末尾的前缀换成实际输入的文字，回放时不再映射。
+        if let Some(recording) = &mut self.recording {
+            for key in self.mapped.iter().rev() {
+                recording.keys.pop_if(|(last, _)| last == key);
+            }
+        }
+        for i in 0..self.mapped.len() {
+            let key = self.mapped[i];
+            if let Some(input) = text_input(key) {
+                self.record(key, false);
+                self.play(host, &input);
+            }
+        }
+        self.mapped.clear();
+    }
+
     /// 按键入的方式处理按键 `key`：等待输入时进入行内的输入，插入模式下没有定义的按键作为
     /// 文字输入。
     pub(super) fn type_key(
@@ -358,14 +394,13 @@ impl Vim {
             return;
         }
         let input = match key.code() {
-            Code::Char(c) if key.as_char().is_some() => Input::Text(c.to_string()),
-            Code::Named(Named::Enter) => Input::Newline,
-            Code::Named(Named::Tab) => Input::Text("\t".into()),
-            Code::Named(Named::Backspace) => Input::Backspace { word: false },
-            Code::Named(Named::Delete) => Input::Delete { word: false },
-            _ => return,
+            Code::Named(Named::Backspace) => Some(Input::Backspace { word: false }),
+            Code::Named(Named::Delete) => Some(Input::Delete { word: false }),
+            _ => text_input(key),
         };
-        self.play(host, &input);
+        if let Some(input) = input {
+            self.play(host, &input);
+        }
     }
 
     /// 等待输入期间由状态机自行处理按键：字符加入输入的一行，回车提交，`Esc` 放弃。

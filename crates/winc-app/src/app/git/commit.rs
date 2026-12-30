@@ -701,10 +701,16 @@ pub(crate) struct CommitParts {
 
 /// 后台交回来的结果。
 enum Outcome {
-    /// 提交完成：新提交的提交号，或者失败的原因。
-    ///
-    /// 第二项是提交的信息，第三项是在哪个仓库里提交的，第四项是成功以后是否继续推送。
-    Committed(Result<String, String>, String, PathBuf, bool),
+    /// 以发起时的视图和草稿范围接收结果，切换仓库后不能沿用新视图的推送设置。
+    Committed {
+        /// 首个实际提交的仓库和提交号，或者失败的原因。
+        result: Result<(PathBuf, String), String>,
+        message: String,
+        root: PathBuf,
+        view_id: u64,
+        shared: bool,
+        pushes: bool,
+    },
     /// 取到了上一次提交的信息（打开「修改上一次提交」时），第二项是在哪个仓库里取的。
     LastMessage(String, PathBuf),
     /// 取到了 `HEAD` 指向的提交（`HEAD` 变了以后），第二项是在哪个仓库里取的。
@@ -779,6 +785,8 @@ impl Slide {
 
 /// 提交视图的状态。
 pub(crate) struct CommitState {
+    /// 每次切换仓库递增，区分切回同一仓库前后的提交。
+    view_id: u64,
     /// 提交信息，可以多行。
     pub message: TextField,
     /// 提交信息折行以后有几行（绘制前按框的宽度量出来），框的高度跟着它长。
@@ -800,8 +808,8 @@ pub(crate) struct CommitState {
     pub(crate) into: Option<super::rewrite::Autosquash>,
     /// 打开「修改上一次提交」之前由用户填写的提交信息，关闭该模式时恢复。
     draft: Option<String>,
-    /// 各位置写了一半的提交信息：切换仓库、工作树时不丢。
-    drafts: HashMap<PathBuf, String>,
+    /// 暂时收起的提交草稿。各仓库、工作树以根目录为键，一并提交时的共用草稿以 `None` 为键。
+    drafts: HashMap<Option<PathBuf>, String>,
     /// 是否显示暂存区：为真时各项的状态取自暂存区，列表分出「暂存的更改」一组；为假（默认）
     /// 时是勾选式，勾选记在下面几项中，提交时才写入暂存区。
     staging: bool,
@@ -961,6 +969,8 @@ pub(crate) struct CommitState {
     unmarked_agreed: Vec<PathBuf>,
     /// 用模型生成提交信息的进度。
     pub(crate) generating: generate::Generating,
+    /// 等待写入暂存区、用户确认和提交前检查期间保留原来的目标。
+    targets: Option<actions::CommitTargets>,
     /// 提交成功以后继续推送（「提交并推送」）。
     push_after: bool,
     /// 与 `push_after` 一起：推送改为同步，先拉取上游的新提交再推送（「提交并同步」）。
@@ -972,14 +982,19 @@ pub(crate) struct CommitState {
     /// 绘制 `commit_hits` 时的状态版本（`GitState::generation`）；之后状态变了，记下的行号就
     /// 对不上了，点击不处理，等下一帧。
     pub(crate) hits_generation: u64,
+    /// 绘制其他仓库各行时的摘要版本，独立于当前仓库的状态版本。
+    pub(crate) hits_summaries: u64,
     results: (Sender<Outcome>, Receiver<Outcome>),
 }
 
 impl CommitState {
-    /// 放弃「提交以后推送」和暂存全部的进度：这次提交没有开始，或没有成功。
+    /// 本次提交中止，丢弃已经通过的检查、暂存确认和后续推送。
     ///
     /// 推送的意图只属于发起它的那一次提交；留到之后，下一次普通的提交会不经确认就推送。
-    pub(super) fn drop_push_intent(&mut self) {
+    pub(super) fn cancel_commit_attempt(&mut self) {
+        self.targets = None;
+        self.todo_passed = false;
+        self.reformat_passed = false;
         self.push_after = false;
         self.sync_after = false;
         self.stage_all = StageAll::Unasked;
@@ -1037,6 +1052,7 @@ impl CommitState {
 impl Default for CommitState {
     fn default() -> Self {
         CommitState {
+            view_id: 0,
             message: TextField::multiline(),
             message_lines: 1,
             message_motion: None,
@@ -1119,11 +1135,13 @@ impl Default for CommitState {
             unmarked_asking: false,
             unmarked_agreed: Vec::new(),
             generating: Default::default(),
+            targets: None,
             push_after: false,
             sync_after: false,
             last: None,
             last_for: None,
             hits_generation: 0,
+            hits_summaries: 0,
             results: channel(),
         }
     }

@@ -676,7 +676,7 @@ impl App {
     /// 插件声明的顺序选取，其余服务器移除。
     ///
     /// 只有一个服务器、且为不配置时就会使用的服务器时删除配置。命令无法解析（例如以相对路径
-    /// 指定程序）时留在输入框中并说明原因，配置不变；找不到程序时同样保存，提醒显示在名称下方。
+    /// 指定程序）时留在输入框中并说明原因，配置不变；找不到程序时同样保存，在名称旁标出警告。
     /// 程序的路径按格式化页所依据的目录（[`App::format_dir`]）所在的主机的写法判断。
     pub(in crate::app) fn settings_commit_lsp(
         &mut self,
@@ -703,10 +703,7 @@ impl App {
             self.request_redraw();
             return;
         }
-        self.settings.editing = None;
-        self.settings.editing_original = None;
-        self.settings.error = None;
-        self.set_focus(Focus::Settings);
+        self.settings_close_field();
         let default = self.lsp_default_command(id);
         let fallback = self.lsp_fallback(id, default);
         let resolved_primary = self.lsp_server_of(id, 0).map(|server| server.line.clone());
@@ -934,7 +931,7 @@ fn configured(commands: Option<&Vec<LspCommand>>, slot: usize) -> Option<&String
     commands?.get(slot).map(|entry| &entry.line)
 }
 
-/// 返回检查结果 `check` 在名称下方的说明和提醒。
+/// 返回检查结果 `check` 的说明和警告。
 ///
 /// 说明为自定义命令 `custom` 本身，或找到的程序及其版本；查询版本失败时附错误输出的第一行，
 /// 提醒为「无法运行」。找不到程序时没有说明，提醒为原因。

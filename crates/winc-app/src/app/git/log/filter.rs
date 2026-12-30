@@ -32,6 +32,11 @@ impl LogPill {
         LogPill::Path,
     ];
 
+    /// 合并日志的筛选下拉和标题栏都带上仓库名，区分不同仓库的同名分支。
+    pub(crate) fn branch_label(repository: &str, reference: &str) -> String {
+        format!("{} · {repository}", Self::Branch.label(reference))
+    }
+
     /// 候选项的文字。引用类型由图标区分，完整名称和路径规格只用于查询。
     pub(crate) fn label(self, item: &str) -> &str {
         match self {

@@ -390,6 +390,82 @@ fn favorite_branches_round_trip_per_repository() {
 }
 
 #[test]
+fn log_trunk_branches_round_trip_per_repository() {
+    let mut state = State::default();
+    state
+        .log_trunk_branches
+        .insert(PathBuf::from("/work/repo-a"), (false, "dev".to_owned()));
+    state.log_trunk_branches.insert(
+        PathBuf::from("/work/repo-b"),
+        (true, "origin/main".to_owned()),
+    );
+    let parsed = State::parse(&state.to_json());
+    assert_eq!(parsed.log_trunk_branches, state.log_trunk_branches);
+}
+
+#[test]
+fn search_session_round_trip_and_rebases_mask_root() {
+    let mut state = State::default();
+    let search = SearchSession {
+        include: "*.c, *.h".to_owned(),
+        exclude: "build".to_owned(),
+        mask_root: Some(PathBuf::from("/work/real/sub")),
+        mask_off: true,
+        include_ignored: true,
+        open_only: true,
+        details_open: true,
+    };
+    state.set_session(Session {
+        folder: PathBuf::from("/work/real"),
+        search: Some(search.clone()),
+        ..Session::default()
+    });
+    let json = state.to_json();
+    let mut parsed = State::parse(&json);
+    assert_eq!(
+        parsed.session_for(Path::new("/work/real")).unwrap().search,
+        Some(search)
+    );
+
+    parsed.rename_folder(Path::new("/work/real"), Path::new("/work/link"));
+    assert_eq!(
+        parsed
+            .session_for(Path::new("/work/link"))
+            .unwrap()
+            .search
+            .as_ref()
+            .and_then(|s| s.mask_root.as_deref()),
+        Some(Path::new("/work/link/sub"))
+    );
+
+    let mut empty = State::default();
+    empty.set_session(Session {
+        folder: PathBuf::from("/work/empty"),
+        search: Some(SearchSession::default()),
+        ..Session::default()
+    });
+    let empty_json = empty.to_json();
+    assert!(!empty_json.contains("\"search\""));
+
+    let dangling = r#"{
+        "sessions": [{
+            "folder": "/work/dangling",
+            "search": { "maskRoot": "/work/dangling/sub", "maskOff": true, "ignored": true }
+        }]
+    }"#;
+    let parsed_dangling = State::parse(dangling);
+    let restored = parsed_dangling
+        .session_for(Path::new("/work/dangling"))
+        .unwrap()
+        .search
+        .as_ref()
+        .unwrap();
+    assert_eq!(restored.mask_root, None);
+    assert!(!restored.mask_off);
+    assert!(restored.include_ignored);
+}
+
+#[test]
 fn registry_rename_preserves_origin_but_transfer_does_not() {
     let mut a = PluginSource {
         url: "https://github.com/acme/tool".into(),

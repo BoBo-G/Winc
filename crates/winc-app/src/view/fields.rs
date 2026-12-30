@@ -1,6 +1,8 @@
 //! 输入框的绘制：会换行的多行输入区、单行的输入条，以及插入点。
 
+use super::editor::modal_block;
 use super::*;
+use crate::app::vim::FieldCarets;
 use crate::field::single_line;
 
 mod page;
@@ -256,12 +258,17 @@ pub(super) fn draw_ui_area(
         field,
         &wrap,
         focused,
-        (Font::ui(app.fonts.ui), placeholder, None),
+        (Font::ui(app.fonts.ui), placeholder, None, None),
     )
 }
 
-/// 字体、占位文字和按输入框字节偏移取色的函数。
-pub(super) type AreaStyle<'a> = (Font, &'a str, Option<&'a dyn Fn(usize) -> Color>);
+/// 字体、占位文字、按输入框字节偏移取色的函数和 Vim 层决定的光标。
+pub(super) type AreaStyle<'a> = (
+    Font,
+    &'a str,
+    Option<&'a dyn Fn(usize) -> Color>,
+    Option<&'a FieldCarets>,
+);
 
 /// 多行等宽输入框的轻量语法高亮模式（用于 API 调试视图中的请求体、响应体与解析预览）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,7 +338,7 @@ pub(crate) fn draw_area_field_mono(
         field,
         &wrap,
         focused,
-        (font, placeholder, None),
+        (font, placeholder, None, None),
         Some(font),
         syntax,
         readonly,
@@ -347,7 +354,7 @@ fn draw_area_field_impl(
     field: &mut TextField,
     wrap: &AreaWrap<impl crate::field::Starts>,
     focused: bool,
-    (font, placeholder, colour): AreaStyle<'_>,
+    (font, placeholder, colour, modal): AreaStyle<'_>,
     mono_font: Option<Font>,
     syntax: AreaSyntax,
     readonly: bool,
@@ -426,8 +433,13 @@ fn draw_area_field_impl(
             frame.text(font, (area.x, baseline), placeholder, p.text_dim, area);
         }
         // 光标与输入文字后的位置相同，位于文字起点，不向左越出文字区域。
-        if focused && !readonly {
-            draw_field_caret(app, frame, p, area.x, band(0), area.inset(-3.0, 0.0));
+        if !readonly {
+            if let Some((_, shape)) = modal.and_then(|modal| modal.caret) {
+                let block = Rect::new(area.x, area.y, frame.measure(font, " "), AREA_LINE);
+                modal_block(app, frame, block, shape, area);
+            } else if focused {
+                draw_field_caret(app, frame, p, area.x, band(0), area.inset(-3.0, 0.0));
+            }
         }
         return (focused && !readonly).then(|| Rect::new(area.x, area.y + 2.0, 2.0, 16.0));
     }
@@ -443,7 +455,11 @@ fn draw_area_field_impl(
             frame.rect_clipped(cur, 3.0, p.current_line, area);
         }
     }
-    if from != to {
+    let extra = modal.map_or(&[][..], |modal| &modal.ranges);
+    for (from, to) in std::iter::once((from, to)).chain(extra.iter().copied()) {
+        if from == to {
+            continue;
+        }
         let color = if focused {
             p.selection
         } else {
@@ -611,8 +627,33 @@ fn draw_area_field_impl(
         }
     }
 
-    if !readonly && let Some((row, x)) = caret.filter(|_| focused && from == to) {
+    let shape = modal.and_then(|modal| modal.caret);
+    if !readonly
+        && let Some((row, x)) = caret.filter(|_| shape.is_none() && focused && from == to)
+    {
         draw_field_caret(app, frame, p, area.x + x, band(row), area.inset(-3.0, 0.0));
+    }
+    let others = modal.map_or(&[][..], |modal| &modal.others);
+    let main = shape.map(|(at, _)| at);
+    for at in main.into_iter().chain(others.iter().copied()) {
+        let Some((row, x)) = view.row_and_x(at) else {
+            continue;
+        };
+        let line = band(row);
+        let Some((_, shape)) = shape else {
+            draw_field_caret(app, frame, p, area.x + x, line, area.inset(-3.0, 0.0));
+            continue;
+        };
+        let under = (display.get(at..)).and_then(|rest| rest.graphemes(true).next());
+        let under = under.filter(|under| !under.trim().is_empty());
+        let width = frame.measure(font, under.unwrap_or(" "));
+        let block = Rect::new(area.x + x, line.y, width, line.h);
+        if modal_block(app, frame, block, shape, area)
+            && let Some(under) = under
+        {
+            let at = (block.x, ui_baseline(app, line, font.size));
+            frame.text(font, at, under, p.editor_bg, area);
+        }
     }
     let (row, x) = caret.unwrap_or(pre_end);
     (focused && !readonly).then(|| Rect::new(area.x + x, band(row).y + 2.0, 2.0, 16.0))

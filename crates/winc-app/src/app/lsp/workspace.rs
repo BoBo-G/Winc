@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use winc_core::{EditKind, LineEnding, Selection, Transaction};
+use winc_core::{Change, EditKind, LineEnding, Selection, Transaction};
 use winc_lsp::{PositionEncoding, ServerCommand, TextEdit, WorkspaceEdit};
 
 use super::*;
@@ -25,7 +25,7 @@ struct OpenEdit {
     /// 准备工作开始时的编辑版本。
     revision: u64,
     /// 根据准备时的快照换算的修改。
-    changes: Vec<winc_core::Change>,
+    changes: Vec<Change>,
 }
 
 /// 在后台读取后才可以准备的文档。
@@ -55,7 +55,7 @@ struct LoadedEdit {
     /// 已加载的内容和编码。
     opened: winc_editor::Opened,
     /// 待应用的修改。
-    changes: Vec<winc_core::Change>,
+    changes: Vec<Change>,
 }
 
 /// 后台读取的结果及处理后要执行的操作。
@@ -159,7 +159,6 @@ impl App {
         let mut unopened = Vec::new();
         let mut seen = HashSet::new();
         let owner = self.lsp_owner();
-        let elsewhere = |uri: &str| hub.owner(key, uri).is_some_and(|(o, _)| o != owner);
         for item in edit.documents {
             let given = winc_editor::shell::lsp_path(&key.root, &item.uri)?;
             let path = self.editor.document_path(&given);
@@ -183,21 +182,23 @@ impl App {
                 return None;
             }
             // 另一个窗口中打开的文件可能有未保存的修改，在本窗口中修改会产生两份不同的副本。
-            if elsewhere(&item.uri)
-                || self.open_in_other_window(&path)
-                || self.open_in_other_window(&given)
-            {
+            if self.open_in_other_window(&path) || self.open_in_other_window(&given) {
                 return None;
             }
             if !seen.insert(path.clone()) {
                 return None;
             }
-            if let Some(doc) = self
-                .editor
-                .documents
-                .iter()
-                .find(|doc| doc.path.as_ref() == Some(&path))
-            {
+            // 代码框拼成的文档可与真实文件或其他页面同名。按服务器登记的文档标识定位，
+            // 没有登记且路径与代码框重合时，无法判断编辑基于哪份文字。
+            let matches =
+                |doc: &Document| doc.path.as_ref().is_some_and(|p| *p == path || *p == given);
+            let target = match hub.owner(key, &item.uri) {
+                Some((window, _)) if window != owner => return None,
+                Some((_, id)) => Some(self.editor.document(id).filter(|doc| matches(doc))?),
+                None if self.editor.hidden.iter().any(matches) => return None,
+                None => self.editor.documents.iter().find(|doc| matches(doc)),
+            };
+            if let Some(doc) = target {
                 // 处于临时编辑中（就地重命名）的文档在结束时撤回全部修改，不接受其他编辑。
                 if doc.readonly_reason().is_some() || doc.in_provisional() {
                     return None;
@@ -273,7 +274,7 @@ impl App {
     }
 
     /// 所有已打开文档仍保持原版本时，每个文档只提交一个撤销单元。
-    fn commit_workspace(&mut self, edit: Prepared) -> bool {
+    fn commit_workspace(&mut self, mut edit: Prepared) -> bool {
         if self.editor.all_locked()
             || !edit.open.iter().all(|job| {
                 self.editor.document(job.id).is_some_and(|doc| {
@@ -284,17 +285,28 @@ impl App {
             })
             || edit.loaded.iter().any(|new| {
                 self.open_in_other_window(&new.path)
-                    || (self.editor.documents.iter())
-                        .any(|doc| doc.path.as_ref() == Some(&new.path))
+                    || (self.editor.every()).any(|doc| doc.path.as_ref() == Some(&new.path))
             })
         {
             return false;
         }
+        // 分隔符、禁用状态和代码框容量都要在第一个文档改动之前核对。
+        let mut boxes = Vec::new();
+        for job in edit.open.extract_if(.., |job| self.code_box_owner(job.id)) {
+            let changes: Vec<_> = job.changes.into_iter().flat_map(by_line).collect();
+            let doc = self.editor.document(job.id).unwrap();
+            let after = mapped_selection(doc, &changes);
+            let Some(plan) = self.plan_box_edits(job.id, &changes, after) else {
+                return false;
+            };
+            boxes.push(plan);
+        }
         let active = self.editor.active().map(|doc| doc.id);
         for job in edit.open {
-            if let Some(doc) = self.editor.document_mut(job.id) {
-                apply(doc, job.changes);
-            }
+            apply(self.editor.document_mut(job.id).unwrap(), job.changes);
+        }
+        for plan in boxes {
+            self.commit_box_edits(plan);
         }
         for job in edit.loaded {
             let mut doc = Document::from_opened(job.id, job.path, job.opened);
@@ -318,12 +330,44 @@ impl App {
     }
 }
 
+/// 把行数不变的修改拆为各行的修改，从后向前排列，省略没有变化的行。行数有变化时原样返回。
+fn by_line(change: Change) -> Vec<Change> {
+    let lines = |text: &str| text.matches('\n').count();
+    if lines(&change.removed) != lines(&change.inserted) {
+        return vec![change];
+    }
+    let mut start = change.start;
+    let mut out = Vec::new();
+    for (removed, inserted) in change.removed.split('\n').zip(change.inserted.split('\n')) {
+        if removed != inserted {
+            out.push(Change {
+                start,
+                removed: removed.to_owned(),
+                inserted: inserted.to_owned(),
+            });
+        }
+        start += removed.chars().count() + 1;
+    }
+    out.reverse();
+    out
+}
+
+/// 将文档的选区映射到修改后的文字。
+fn mapped_selection(doc: &Document, changes: &[Change]) -> Selection {
+    let before = doc.selection;
+    let mapped = winc_core::diff::map_positions(changes, &[before.anchor, before.head]);
+    Selection::new(mapped[0], mapped[1])
+}
+
 /// 应用以字符为单位的修改，让选区随原文本移动。
-pub(super) fn apply(doc: &mut Document, changes: Vec<winc_core::Change>) {
+pub(super) fn apply(doc: &mut Document, changes: Vec<Change>) {
     if !changes.is_empty() {
-        let before = doc.selection;
-        let mapped = winc_core::diff::map_positions(&changes, &[before.anchor, before.head]);
-        let after = Selection::new(mapped[0], mapped[1]);
-        doc.apply(Transaction::new(changes, before, after, EditKind::Other));
+        let after = mapped_selection(doc, &changes);
+        doc.apply(Transaction::new(
+            changes,
+            doc.selection,
+            after,
+            EditKind::Other,
+        ));
     }
 }

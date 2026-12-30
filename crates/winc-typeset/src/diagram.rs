@@ -5,13 +5,16 @@
 //! 交叉，再按邻居对齐确定横坐标。时序图、饼图见子模块。坐标单位均为逻辑像素。
 
 use cpui_render::{Color, Font, Rect, Stroke};
-use winc_preview::markdown::mermaid::{self, Diagram, Dir, Edge, Flow, Head, Line, Shape};
-use winc_preview::markdown::{Align, Inline, Run, Style};
+use winc_preview::markdown::Align;
+use winc_preview::markdown::mermaid::{
+    self, Diagram, Dir, Edge, Endpoint, Flow, Head, Line, Shape,
+};
 
 use super::math::polyline;
 use super::memo::Piece;
 use super::{Cx, Env, Flow as Laid, Item, Para};
 
+mod architecture;
 mod class;
 mod gantt;
 mod git;
@@ -23,7 +26,7 @@ mod shape;
 mod square;
 
 use rank::{Plan, Route, layout};
-use shape::{clip, closed, cylinder_ry, draw_shape, ellipse, outline, shape_size};
+use shape::{closed, cylinder_ry, draw_shape, ellipse, outline, shape_size};
 use square::{Ports, square_routes};
 
 /// 流程图宽于可用宽度时，节点与连线文字的折行宽度相对原宽度的比例。
@@ -214,7 +217,10 @@ impl Cx<'_, '_> {
             if wrap > NARROW_WRAP
                 && matches!(
                     diagram,
-                    Diagram::Flow(_) | Diagram::Class(_) | Diagram::Er(_)
+                    Diagram::Flow(_)
+                        | Diagram::Class(_)
+                        | Diagram::Er(_)
+                        | Diagram::Architecture(_)
                 )
             {
                 wrap = NARROW_WRAP;
@@ -372,7 +378,11 @@ impl Cx<'_, '_> {
         items: &mut Vec<Item>,
     ) -> ((f32, f32), f32) {
         let laid = match diagram {
-            Diagram::Flow(flow) => self.flowchart(flow, size, wrap, look, items),
+            Diagram::Flow(flow) => {
+                // 只给整图留裁剪边距。独立子图用外框的实际尺寸接线，不能把边距算入占位。
+                let (w, h) = self.flowchart(flow, size, wrap, look, items);
+                bounds(items, w, h)
+            }
             Diagram::Sequence(seq) => self.sequence(seq, size, look, items),
             Diagram::Pie(pie) => self.pie(pie, size, look, items),
             Diagram::Class(class) => self.class(class, size, wrap, look, items),
@@ -380,6 +390,7 @@ impl Cx<'_, '_> {
             Diagram::Mindmap(map) => self.mindmap(map, size, look, items),
             Diagram::Git(git) => self.git(git, size, look, items),
             Diagram::Gantt(gantt) => self.gantt(gantt, size, look, items),
+            Diagram::Architecture(graph) => self.architecture(graph, size, wrap, look, items),
             Diagram::Unsupported(_) => (0.0, 0.0),
         };
         let bounds = items
@@ -413,14 +424,6 @@ impl Cx<'_, '_> {
             line: 1.35,
             align: Align::Center,
         };
-        let inline = Inline {
-            text: text.to_owned(),
-            runs: vec![Run {
-                end: text.len(),
-                style: Style::default(),
-            }],
-            ..Inline::default()
-        };
         if text.is_empty() {
             let piece = self.isolated(|_, _| Laid {
                 height: 0.0,
@@ -432,9 +435,8 @@ impl Cx<'_, '_> {
                 h: 0.0,
             };
         }
-        let (word, line, _) = self.measure(&inline, para);
-        let w = line.min(max).max(word.min(max)).ceil();
-        let piece = self.isolated(|cx, out| cx.flow_at(&inline, 0.0, 0.0, w, para, out));
+        let inline = mermaid::label_inline(text);
+        let (piece, w) = self.fit_label(&inline, para, max);
         let h = piece.height;
         Label { piece, w, h }
     }
@@ -527,14 +529,7 @@ impl Cx<'_, '_> {
                 continue;
             };
             if title.w > 0.0 {
-                // 标题放在框的左上角：连线多从框边的中部进出，放在角上可避免与箭头重叠；
-                // 框的宽度不足以容纳标题和两侧边距时居中。
-                let inset = s * 0.6;
-                let cx = if title.w + inset * 2.0 <= rect.w {
-                    rect.x + inset + title.w / 2.0
-                } else {
-                    rect.x + rect.w / 2.0
-                };
+                let cx = rect.x + s * 0.6 + title.w / 2.0;
                 let cy = rect.y + s * 0.2 + title.h / 2.0;
                 out.push(Item::Fill {
                     rect: Rect::new(
@@ -551,13 +546,10 @@ impl Cx<'_, '_> {
         }
     }
 
-    /// 类图、实体关系图共用的排布：按分层布局排开宽高为 `sizes` 的方框，画出分组的框、连线和
-    /// 连线文字，返回各方框的位置和图的宽高（逻辑像素）。
-    ///
-    /// `flow` 只用到连线的起止、文字和分组，节点的形状均按矩形处理；连线本身由 `draw` 画，参数
-    /// 为连线的序号和平滑后经过的点。方框由调用方在之后画出，遮住连线的端点。
+    /// 流程图、类图和实体关系图共用的分层布局。先画分组、连线和文字，再由调用方绘制节点。
+    /// `ports` 决定同侧连线的接点分布，`draw` 按连线序号绘制平滑后的路径和端点标记。
     #[allow(clippy::too_many_arguments)]
-    fn boxed(
+    fn layered(
         &mut self,
         flow: &Flow,
         sizes: &[(f32, f32)],
@@ -565,7 +557,8 @@ impl Cx<'_, '_> {
         wrap: f32,
         look: Look,
         out: &mut Vec<Item>,
-        mut draw: impl FnMut(&mut Self, usize, &[(f32, f32)], &mut Vec<Item>),
+        ports: Ports,
+        mut draw: impl FnMut(&mut Self, usize, &mut [(f32, f32)], &mut Vec<Item>),
     ) -> (Vec<Rect>, f32, f32) {
         let edge_labels: Vec<Label> = flow
             .edges
@@ -577,13 +570,16 @@ impl Cx<'_, '_> {
             .iter()
             .map(|g| self.label(&g.title, s * 0.85, look.title, s * 16.0))
             .collect();
-        let heights: Vec<f32> = titles.iter().map(|t| t.h).collect();
-        // 横线段排不开的空隙加高后重新布局一次：各点的横坐标不变，轨道的分配也不变。
-        let mut plan = layout(flow, sizes, &edge_labels, &heights, s, flow.dir, &[]);
-        let (mut squared, room) = square_routes(&plan, flow, sizes, &edge_labels, s, Ports::Spread);
+        let title_sizes: Vec<_> = titles.iter().map(|t| (t.w, t.h)).collect();
+        let arrange = |room: &[f32]| {
+            let plan = layout(flow, sizes, &edge_labels, &title_sizes, s, room);
+            let (lines, extra) = square_routes(&plan, flow, sizes, &edge_labels, s, ports);
+            (plan, lines, extra)
+        };
+        // 横线段排不开时加高相应的层间空隙，重新走线一次。
+        let (mut plan, mut lines, room) = arrange(&[]);
         if room.iter().any(|&more| more > 0.5) {
-            plan = layout(flow, sizes, &edge_labels, &heights, s, flow.dir, &room);
-            squared = square_routes(&plan, flow, sizes, &edge_labels, s, Ports::Spread).0;
+            (plan, lines, _) = arrange(&room);
         }
         let rects: Vec<Rect> = plan
             .centers
@@ -601,23 +597,27 @@ impl Cx<'_, '_> {
             (plan.along, plan.cross)
         };
         let mut labels = Vec::new();
-        for (k, edge) in flow.edges.iter().enumerate() {
-            let Some(route) = plan.routes[k].as_ref() else {
-                continue;
-            };
-            let ends = [edge.from, edge.to].map(|i| (Shape::Rect, rects[i]));
-            let (points, label_at) = match &squared[k] {
-                Some(squared) => squared.clone(),
-                None => curve(&plan, route, flow.dir, ends, edge.from == edge.to, s),
+        for (k, line) in lines.into_iter().enumerate() {
+            let edge = &flow.edges[k];
+            // 自环从节点或子图的右侧绕出，不占用层间轨道。
+            let (mut points, label_at) = match line {
+                Some(line) => line,
+                None => {
+                    let rect = match edge.from {
+                        Endpoint::Node(i) => rects[i],
+                        Endpoint::Group(i) => boxes[i].expect("连线指向的子图非空"),
+                    };
+                    (smooth(&self_loop(rect, s)), None)
+                }
             };
             if points.len() < 2 {
                 continue;
             }
-            draw(self, k, &points, out);
             if !edge.label.is_empty() {
                 let at = label_at.unwrap_or(points[points.len() / 2]);
-                labels.push((k, at, look.behind(route)));
+                labels.push((k, at, look.behind(&plan.routes[k])));
             }
+            draw(self, k, &mut points, out);
         }
         self.edge_labels(&edge_labels, labels, flow.dir, (w, h), s, out);
         self.group_titles(&boxes, &outer_first, &titles, s, look, out);
@@ -658,26 +658,14 @@ impl Cx<'_, '_> {
             .enumerate()
             .filter_map(|(gi, g)| {
                 let dir = g.dir.filter(|&d| d != f.dir)?;
-                if g.members.is_empty() {
-                    return None;
-                }
                 // 仅提取顶层子图（不被更大的子图包含）。
-                let nested = f.groups.iter().enumerate().any(|(oi, other)| {
-                    oi != gi
-                        && (other.members.len() > g.members.len()
-                            || (other.members.len() == g.members.len() && oi < gi))
-                        && g.members
-                            .iter()
-                            .all(|m| other.members.binary_search(m).is_ok())
-                });
+                let nested = (0..f.groups.len()).any(|i| f.group_contains(i, Endpoint::Group(gi)));
                 if nested {
                     return None;
                 }
-                // 存在跨子图边界的边时不独立排版，退回外层统一方向。
-                let crosses = f.edges.iter().any(|e| {
-                    g.members.binary_search(&e.from).is_ok()
-                        != g.members.binary_search(&e.to).is_ok()
-                });
+                // 外部连到子图外框时仍可独立排版。连到框内的节点或更内层子图时才跨越边界。
+                let inside = |end| f.group_contains(gi, end);
+                let crosses = f.edges.iter().any(|e| inside(e.from) != inside(e.to));
                 (!crosses).then_some((gi, dir))
             })
             .collect();
@@ -685,14 +673,17 @@ impl Cx<'_, '_> {
             return None;
         }
 
-        let remap_edges = |map: &[Option<usize>]| -> Vec<Edge> {
+        let remap_edges = |map: &[Option<usize>], frames: &[Option<Endpoint>]| -> Vec<Edge> {
+            let remap = |end| match end {
+                Endpoint::Node(i) => map[i].map(Endpoint::Node),
+                Endpoint::Group(i) => frames[i],
+            };
             f.edges
                 .iter()
                 .filter_map(|e| {
-                    let (from, to) = (map[e.from]?, map[e.to]?);
                     Some(Edge {
-                        from,
-                        to,
+                        from: remap(e.from)?,
+                        to: remap(e.to)?,
                         ..e.clone()
                     })
                 })
@@ -700,44 +691,52 @@ impl Cx<'_, '_> {
         };
 
         // 先为每个独立子图按其局部方向排版。
-        let mut owner = vec![None; f.nodes.len()];
+        let mut embedded = vec![false; f.nodes.len()];
         let mut sub_blocks: Vec<(Vec<Item>, (f32, f32))> = Vec::with_capacity(independent.len());
         let mut absorbed_groups = vec![false; f.groups.len()];
-        for (slot, &(gi, dir)) in independent.iter().enumerate() {
+        for &(gi, dir) in &independent {
             let members = &f.groups[gi].members;
             let mut remap = vec![None; f.nodes.len()];
             let mut nodes = Vec::with_capacity(members.len());
             for (new_i, &old_i) in members.iter().enumerate() {
-                owner[old_i] = Some(slot);
+                embedded[old_i] = true;
                 remap[old_i] = Some(new_i);
                 nodes.push(f.nodes[old_i].clone());
             }
-            let edges = remap_edges(&remap);
+            let mut frames = vec![None; f.groups.len()];
             let mut groups = Vec::new();
             for (oi, og) in f.groups.iter().enumerate() {
-                if !og.members.is_empty() && og.members.iter().all(|&m| remap[m].is_some()) {
+                if oi == gi || f.group_contains(gi, Endpoint::Group(oi)) {
                     absorbed_groups[oi] = true;
+                    if oi != gi {
+                        frames[oi] = Some(Endpoint::Group(groups.len()));
+                    }
                     groups.push(Group {
                         title: og.title.clone(),
                         members: og.members.iter().filter_map(|&m| remap[m]).collect(),
-                        // 当前子图外框已用 `dir` 排版，清掉避免无限递归；更内层子图保留局部方向。
-                        dir: if oi == gi { None } else { og.dir },
+                        dir: og.dir,
                     });
                 }
             }
             let sub = Flow {
                 dir,
                 nodes,
-                edges,
+                edges: remap_edges(&remap, &frames),
                 groups,
             };
             let mut items = Vec::new();
-            let size = self.flowchart(&sub, s, wrap, look, &mut items);
+            let size = self.flowchart_flat(&sub, s, wrap, look, &[], &mut items);
             sub_blocks.push((items, size));
         }
 
         // 整张图恰好只有一个独立子图且没有其他节点时直接返回结果。
-        if sub_blocks.len() == 1 && owner.iter().all(|o| o.is_some()) {
+        if sub_blocks.len() == 1
+            && embedded.iter().all(|&inside| inside)
+            && !f
+                .edges
+                .iter()
+                .any(|e| e.from == Endpoint::Group(independent[0].0))
+        {
             let (items, size) = sub_blocks.pop().unwrap();
             out.extend(items);
             return Some(size);
@@ -747,129 +746,83 @@ impl Cx<'_, '_> {
         let mut outer_remap = vec![None; f.nodes.len()];
         let mut outer_nodes = Vec::new();
         for (i, node) in f.nodes.iter().enumerate() {
-            if owner[i].is_none() {
+            if !embedded[i] {
                 outer_remap[i] = Some(outer_nodes.len());
                 outer_nodes.push(node.clone());
             }
         }
-        let mut embedded: Vec<(usize, Vec<Item>, (f32, f32))> =
-            Vec::with_capacity(sub_blocks.len());
-        for (items, size) in sub_blocks {
-            let idx = outer_nodes.len();
+        let mut frames = vec![None; f.groups.len()];
+        for (gi, _) in independent {
+            frames[gi] = Some(Endpoint::Node(outer_nodes.len()));
             outer_nodes.push(Node {
                 id: String::new(),
                 label: String::new(),
                 shape: Shape::Rect,
             });
-            embedded.push((idx, items, size));
         }
-        let outer_edges = remap_edges(&outer_remap);
-        let outer_groups = f
-            .groups
-            .iter()
-            .enumerate()
-            .filter(|&(oi, _)| !absorbed_groups[oi])
-            .map(|(_, g)| Group {
-                title: g.title.clone(),
-                members: g.members.iter().filter_map(|&m| outer_remap[m]).collect(),
-                dir: g.dir,
-            })
-            .filter(|g| !g.members.is_empty())
-            .collect();
+        let mut outer_groups = Vec::new();
+        for (oi, g) in f.groups.iter().enumerate() {
+            if absorbed_groups[oi] {
+                continue;
+            }
+            let members: Vec<_> = g.members.iter().filter_map(|&m| outer_remap[m]).collect();
+            if !members.is_empty() {
+                frames[oi] = Some(Endpoint::Group(outer_groups.len()));
+                outer_groups.push(Group {
+                    title: g.title.clone(),
+                    members,
+                    dir: g.dir,
+                });
+            }
+        }
         let outer = Flow {
             dir: f.dir,
             nodes: outer_nodes,
-            edges: outer_edges,
+            edges: remap_edges(&outer_remap, &frames),
             groups: outer_groups,
         };
-        Some(self.flowchart_flat(&outer, s, wrap, look, &embedded, out))
+        Some(self.flowchart_flat(&outer, s, wrap, look, &sub_blocks, out))
     }
 
-    /// 按单一方向排版流程图，`embedded` 为已排好的独立子图占位节点（节点序号、子图项、宽高）。
+    /// 按单一方向排版流程图，`embedded` 按节点表末尾的占位顺序给出独立子图和宽高。
     fn flowchart_flat(
         &mut self,
         f: &Flow,
         s: f32,
         wrap: f32,
         look: Look,
-        embedded: &[(usize, Vec<Item>, (f32, f32))],
+        embedded: &[(Vec<Item>, (f32, f32))],
         out: &mut Vec<Item>,
     ) -> (f32, f32) {
         let vertical = matches!(f.dir, Dir::Down | Dir::Up);
-        let labels: Vec<Label> = f
-            .nodes
+        let nodes = &f.nodes[..f.nodes.len() - embedded.len()];
+        let labels: Vec<_> = nodes
             .iter()
             .map(|n| self.label(&n.label, s, look.text, s * 14.0 * wrap))
             .collect();
-        let sizes: Vec<(f32, f32)> = f
-            .nodes
+        let sizes: Vec<_> = nodes
             .iter()
             .zip(&labels)
-            .enumerate()
-            .map(|(i, (n, l))| {
-                embedded.iter().find(|(idx, ..)| *idx == i).map_or_else(
-                    || shape_size(n.shape, l.w, l.h, s, vertical),
-                    |(_, _, sz)| *sz,
-                )
-            })
+            .map(|(n, l)| shape_size(n.shape, l.w, l.h, s, vertical))
+            .chain(embedded.iter().map(|(_, size)| *size))
             .collect();
-        let edge_labels: Vec<Label> = f
-            .edges
-            .iter()
-            .map(|e| self.label(&e.label, s * 0.85, look.soft_text, s * 10.0 * wrap.max(0.8)))
-            .collect();
-        let titles: Vec<Label> = f
-            .groups
-            .iter()
-            .map(|g| self.label(&g.title, s * 0.85, look.title, s * 16.0))
-            .collect();
-        let heights: Vec<f32> = titles.iter().map(|t| t.h).collect();
-        let mut plan = layout(f, &sizes, &edge_labels, &heights, s, f.dir, &[]);
-        let (mut squared, room) = square_routes(&plan, f, &sizes, &edge_labels, s, Ports::Shared);
-        if room.iter().any(|&more| more > 0.5) {
-            plan = layout(f, &sizes, &edge_labels, &heights, s, f.dir, &room);
-            squared = square_routes(&plan, f, &sizes, &edge_labels, s, Ports::Shared).0;
-        }
-        let place = |p: (f32, f32)| plan.place(p, f.dir);
-        let (w, h) = if vertical {
-            (plan.cross, plan.along)
-        } else {
-            (plan.along, plan.cross)
-        };
-        let rect_of = |i: usize| {
-            let (cx, cy) = place(plan.centers[i]);
-            let (nw, nh) = sizes[i];
-            Rect::new(cx - nw / 2.0, cy - nh / 2.0, nw, nh)
-        };
+        let (rects, w, h) = self.layered(
+            f,
+            &sizes,
+            s,
+            wrap,
+            look,
+            out,
+            Ports::Shared,
+            |_, k, points, out| {
+                let e = &f.edges[k];
+                Self::edge(e.line, [e.tail, e.head], points, s, look, out);
+            },
+        );
 
-        // 子图的框，外面的先画；标题等连线画完再写，不被线压住。
-        let (boxes, outer_first) = group_frames(&plan, f.dir, look, out);
-        let mut placed = Vec::new();
-        for (k, edge) in f.edges.iter().enumerate() {
-            let Some(route) = plan.routes[k].as_ref() else {
-                continue;
-            };
-            let ends = [edge.from, edge.to].map(|i| (f.nodes[i].shape, rect_of(i)));
-            let (points, label_at) = match &squared[k] {
-                Some(squared) => squared.clone(),
-                None => curve(&plan, route, f.dir, ends, edge.from == edge.to, s),
-            };
-            self.edge(edge, &points, s, look, out);
-            if !edge.label.is_empty() {
-                let at = label_at.unwrap_or(points[points.len() / 2]);
-                placed.push((k, at, look.behind(route)));
-            }
-        }
-        self.edge_labels(&edge_labels, placed, f.dir, (w, h), s, out);
-        self.group_titles(&boxes, &outer_first, &titles, s, look, out);
-
-        // 节点画在连线上面；独立子图占位节点直接贴入其已排好的图形项。
-        for (i, node) in f.nodes.iter().enumerate() {
-            let r = rect_of(i);
-            if let Some((_, sub_items, _)) = embedded.iter().find(|(idx, ..)| *idx == i) {
-                out.extend(sub_items.iter().map(|item| item.moved(r.x, r.y, 0)));
-                continue;
-            }
+        // 节点画在连线上面，独立子图按占位节点的位置放入。
+        for (i, node) in nodes.iter().enumerate() {
+            let r = rects[i];
             draw_shape(node.shape, r, look, out);
             let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
             let dy = if node.shape == Shape::Cylinder {
@@ -879,28 +832,30 @@ impl Cx<'_, '_> {
             };
             self.put_label(&labels[i], cx, cy + dy, out);
         }
-        bounds(out, w, h)
+        for ((items, _), r) in embedded.iter().zip(&rects[nodes.len()..]) {
+            out.extend(items.iter().map(|item| item.moved(r.x, r.y, 0)));
+        }
+        (w, h)
     }
 
     /// 画一条连线 `points`（已经平滑过）和两头的线头。
     fn edge(
-        &mut self,
-        edge: &Edge,
-        points: &[(f32, f32)],
+        line: Line,
+        [tail, head]: [Head; 2],
+        points: &mut [(f32, f32)],
         s: f32,
         look: Look,
         out: &mut Vec<Item>,
     ) {
-        if edge.line == Line::Hidden || points.len() < 2 {
+        if line == Line::Hidden {
             return;
         }
-        let width = match edge.line {
+        let width = match line {
             Line::Thick => EDGE_THICK,
             _ => EDGE_WIDTH,
         };
-        let mut points = points.to_vec();
         let len = s * 0.6;
-        for (head, at_end) in [(edge.head, true), (edge.tail, false)] {
+        for (head, at_end) in [(head, true), (tail, false)] {
             if head == Head::None {
                 continue;
             }
@@ -917,10 +872,10 @@ impl Cx<'_, '_> {
                 points[0] = base;
             }
         }
-        let strokes = if edge.line == Line::Dotted {
-            dashed(&points, s * 0.25, s * 0.25)
+        let strokes = if line == Line::Dotted {
+            dashed(points, s * 0.25, s * 0.25)
         } else {
-            polyline(&points)
+            polyline(points)
         };
         if !strokes.is_empty() {
             out.push(Item::path(strokes, width, look.line));
@@ -955,61 +910,27 @@ fn group_frames(
     });
     for &g in &outer_first {
         let Some(rect) = boxes[g] else { continue };
-        out.push(Item::Fill {
-            rect,
-            color: look.group_fill,
-            radius: GROUP_RADIUS,
-        });
-        out.push(Item::path(
-            outline(rect, GROUP_RADIUS),
-            1.0,
-            look.group_border,
-        ));
+        group_frame(rect, look, out);
     }
     (boxes, outer_first)
 }
 
+/// 绘制分组底色和外框。
+fn group_frame(rect: Rect, look: Look, out: &mut Vec<Item>) {
+    out.push(Item::Fill {
+        rect,
+        color: look.group_fill,
+        radius: GROUP_RADIUS,
+    });
+    out.push(Item::path(
+        outline(rect, GROUP_RADIUS),
+        1.0,
+        look.group_border,
+    ));
+}
+
 /// 屏幕上的一点（逻辑像素）。
 type Point = (f32, f32);
-
-/// 把布局排好的一条连线换成屏幕上的平滑曲线，返回曲线经过的点和连线文字的中心（布局没有为
-/// 文字留位置时为 `None`）。
-///
-/// `ends` 是起点、终点节点的形状和位置，曲线两端裁到形状的边缘；`to_self` 为真时画成从节点
-/// 右侧绕出又绕回的环。
-fn curve(
-    plan: &Plan,
-    route: &Route,
-    dir: Dir,
-    ends: [(Shape, Rect); 2],
-    to_self: bool,
-    s: f32,
-) -> (Vec<Point>, Option<Point>) {
-    let mut points: Vec<(f32, f32)> = route.points.iter().map(|&p| plan.place(p, dir)).collect();
-    if to_self {
-        points = self_loop(ends[0].1, s);
-    } else if points.len() >= 2 {
-        let n = points.len();
-        points[0] = clip(ends[0].0, ends[0].1, points[1]);
-        points[n - 1] = clip(ends[1].0, ends[1].1, points[n - 2]);
-    }
-    // 布局为连线文字预留了位置，曲线必须经过该点：在该点分成两段分别平滑，两段的接缝被文字的
-    // 底色遮住。
-    let label_at = route.label.map(|p| plan.place(p, dir));
-    let split = label_at.and_then(|p| {
-        let near = |q: &(f32, f32)| (q.0 - p.0).abs() < 0.01 && (q.1 - p.1).abs() < 0.01;
-        (1..points.len().saturating_sub(1)).find(|&i| near(&points[i]))
-    });
-    let points = match split {
-        Some(i) => {
-            let mut curve = smooth(&points[..=i]);
-            curve.extend(smooth(&points[i..]).into_iter().skip(1));
-            curve
-        }
-        None => smooth(&points),
-    };
-    (points, label_at)
-}
 
 /// 所有项的外框（不小于 `(w, h)`），左上角挪到原点，返回宽高（逻辑像素）。
 ///
@@ -1301,6 +1222,38 @@ pub(crate) fn dashed(points: &[(f32, f32)], on: f32, off: f32) -> Vec<Stroke> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subgraph_edges_connect_frames_and_keep_member_edges() {
+        let Some(Diagram::Flow(flow)) = supported(
+            "flowchart TD
+             A --> L2 --> L3
+             subgraph L2[容器]
+                 E1
+                 E2
+                 E3
+             end
+             subgraph L3[看板]
+                 D1
+                 D2 --> D3
+             end
+             E2 --> E1 --> E3 --> F
+             D2 --> F
+             L3 --> E2",
+        ) else {
+            panic!("子图和节点可共同作为连线端点");
+        };
+        let sizes = vec![(60.0, 20.0); flow.nodes.len()];
+        let plan = layout(&flow, &sizes, &[], &[(128.0, 14.0); 2], 14.0, &[]);
+        let (lines, _) = square_routes(&plan, &flow, &sizes, &[], 14.0, Ports::Shared);
+        assert!(lines.iter().all(Option::is_some));
+        let to_group = &lines[0].as_ref().unwrap().0;
+        let between = &lines[1].as_ref().unwrap().0;
+        assert_eq!(to_group.last().unwrap().1, plan.boxes[0][1]);
+        assert_eq!(between.first().unwrap().1, plan.boxes[0][3]);
+        assert_eq!(between.last().unwrap().1, plan.boxes[1][1]);
+        assert!(plan.boxes[0][3] < plan.boxes[1][1]);
+    }
 
     #[test]
     fn clip_item_keeps_visible_parts_of_tall_paths_fills_and_polygons() {

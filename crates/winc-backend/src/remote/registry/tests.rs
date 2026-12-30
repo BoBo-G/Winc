@@ -36,3 +36,20 @@ fn a_late_probe_cannot_disconnect_an_active_or_replaced_connection() {
     assert!(!is_connected(&target));
     notification.try_recv().unwrap();
 }
+
+#[test]
+fn a_probe_waiting_for_the_pipe_cannot_disconnect_the_host() {
+    let target = Target::new("queued-resume-probe").unwrap();
+    let (input, _peer) = io::pipe().unwrap();
+    let connection = register(target.clone(), Connection::attach(input, io::sink(), None))
+        .upgrade()
+        .unwrap();
+    let held = connection.link.output.lock().unwrap();
+    let id = connection.link.waiting.lock().unwrap().next;
+    probe_hosts(vec![(target.clone(), Arc::clone(&connection))]);
+    assert!(is_connected(&target));
+    assert!(!connection.link.forget(id));
+    assert!(connection.link.sent.load(Ordering::Relaxed) > 0);
+    drop(held);
+    disconnect(&target);
+}

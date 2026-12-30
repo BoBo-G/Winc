@@ -39,8 +39,8 @@ pub use remote::{
     CloneProgress, PluginTrees, Remote, TagTarget, repository_dir_name, valid_dir_name,
 };
 pub use sync::{
-    Carried, MINIMUM_VERSION, Outgoing, REVIEW_PREFIX, SyncSettings, Synced, TransferPreview,
-    review_branch,
+    Carried, MINIMUM_VERSION, Outgoing, Pushed, REVIEW_PREFIX, RejectedPush, SyncSettings, Synced,
+    TransferPreview, review_branch,
 };
 pub use web::{Forge, WebRepo};
 mod discover;
@@ -293,6 +293,9 @@ pub struct LogQuery {
     pub text: String,
     /// 只看这些分支（本地或远程，如 `origin/main`）能走到的提交，为空时按 `branch_scope` 决定范围。
     pub branches: Vec<String>,
+    /// 合并日志中选中的仓库根目录与完整引用名（如 `refs/heads/main`）。非空时只读取这些
+    /// 仓库中各自选中的引用，优先于 `branches` 和 `branch_scope`。
+    pub repository_branches: Vec<(PathBuf, String)>,
     /// 未指定具体分支时按全部分支、仅本地分支或仅远程分支筛选。
     pub branch_scope: BranchScope,
     /// 作者名字或邮箱里含有其中任一段文字（不分大小写，按字面找）；空着是全部作者。
@@ -337,6 +340,7 @@ impl LogQuery {
     pub fn filtered(&self) -> bool {
         !self.text.trim().is_empty()
             || !self.branches.is_empty()
+            || !self.repository_branches.is_empty()
             || self.branch_scope != BranchScope::All
             || !self.authors.is_empty()
             || self.pin.is_some()

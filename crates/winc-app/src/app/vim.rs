@@ -4,6 +4,7 @@
 //! 上一次修改等各窗口共用的状态保存在进程内的 [`shared`] 中，首次使用时创建。
 
 mod command;
+pub(in crate::app) mod field;
 mod host;
 mod keys;
 mod preview;
@@ -21,6 +22,7 @@ use winc_vim::{Clipboard, Input, Message, Mode, Place, Prompt, Query, Shared, Vi
 
 pub(crate) use command::VimList;
 pub(in crate::app) use command::{VimFind, named_action};
+pub(crate) use field::FieldCarets;
 use host::{Clip, Deferred, DocHost, View, visible_lines};
 use preview::{PreviewView, preview_row};
 use winit::event::KeyEvent;
@@ -87,11 +89,11 @@ pub(crate) struct VimState {
     previous: Option<DocumentId>,
     /// 已从状态文件取得大写标记的文档。
     marked: Option<DocumentId>,
-    /// 差异中只读光标所在一侧的副本。
+    /// 差异中只读光标所在一侧，或插件页面中焦点所在代码框的副本。
     side: Option<Box<side::Side>>,
-    /// 同一个差异中上一次离开的副本。
-    parked: Option<Box<side::Side>>,
-    /// 最近一次按键中 Vim 层在只读一侧滚动的行数。
+    /// 离开的副本，按离开的先后排列。
+    parked: Vec<side::Side>,
+    /// 最近一次按键中 Vim 层在副本中滚动的行数。
     side_scrolled: f64,
     /// 列表中已输入的前缀键：`g` 或 `Ctrl-W`。
     list_prefix: Option<char>,
@@ -165,13 +167,15 @@ fn us_shifted(c: char) -> char {
 ///
 /// `logical` 是按键产生的键，`plain` 是不计修饰键时产生的键，`physical` 是物理键位。`Ctrl`
 /// 组合按不含修饰键的字符识别。`latin` 为真时（普通与可视模式下的命令），产生非 ASCII 字符的键
-/// 按物理键位取美式布局的字符，使非拉丁布局下命令仍然可用。
+/// 按物理键位取美式布局的字符，使非拉丁布局下命令仍然可用。`helix` 为真时，Helix 键位中有定义的
+/// `Alt` 组合按不含 `Alt` 的字符识别，不论它产生什么字符。
 pub(crate) fn convert(
     logical: &Key,
     plain: &Key,
     physical: PhysicalKey,
     modifiers: ModifiersState,
     latin: bool,
+    helix: bool,
 ) -> Option<winc_vim::Key> {
     use winc_vim::{Code, Mods, Named};
     let mut mods = Mods::NONE;
@@ -186,6 +190,28 @@ pub(crate) fn convert(
         }
     }
     let named = |named: Named| Some(winc_vim::Key::new(Code::Named(named), mods));
+    if helix && modifiers.alt_key() && !modifiers.control_key() && !modifiers.super_key() {
+        let ascii = |key: &Key| match key {
+            Key::Character(text) => text.chars().next().filter(char::is_ascii),
+            _ => None,
+        };
+        // macOS 上 `Option` 改变产生的字符，按不含修饰键的字符识别。
+        let typed = ascii(logical).filter(|_| !cfg!(target_os = "macos"));
+        let base = || {
+            let c = ascii(plain).or_else(|| winc_keymap::us_char(physical))?;
+            Some(if modifiers.shift_key() {
+                us_shifted(c)
+            } else {
+                c
+            })
+        };
+        let key = typed
+            .or_else(base)
+            .map(|c| winc_vim::Key::new(Code::Char(c), Mods::ALT));
+        if let Some(key) = key.filter(|key| winc_vim::helix_defines(*key)) {
+            return Some(key);
+        }
+    }
     match logical {
         Key::Named(key) => match key {
             NamedKey::Escape => named(Named::Esc),
@@ -239,11 +265,11 @@ pub(crate) fn convert(
 }
 
 impl App {
-    /// 按键是否作为输入写进文字：没有开 Vim 模式，或者在插入模式中。
+    /// 补全能否接管按键。等待后续映射按键时，补全内容仍对应输入前的文档。
     pub(in crate::app) fn vim_typing(&self) -> bool {
         self.vim
             .as_ref()
-            .is_none_or(|state| state.vim.mode() == Mode::Insert)
+            .is_none_or(|state| state.vim.mode() == Mode::Insert && !state.vim.awaits_mapping())
     }
 
     /// 使 Vim 状态的有无与配置一致：开启时创建，关闭时结束未完成的撤销分组并销毁。
@@ -261,6 +287,14 @@ impl App {
             }
             self.relayout();
             self.request_redraw();
+        }
+        let helix = self.config.vim_helix == Some(true);
+        if let Some(mut state) = self.vim.take() {
+            if state.vim.is_helix() != helix {
+                self.vim_leave(&mut state);
+                state.vim.set_helix(helix);
+            }
+            self.vim = Some(state);
         }
         if enabled {
             let mut shared = shared();
@@ -301,8 +335,11 @@ impl App {
     }
 
     /// 当前焦点与文档是否适用 Vim 模式：焦点在编辑区，文档以文本显示或以可编辑的 Markdown
-    /// 预览显示，或者光标在差异中只读的一侧。
+    /// 预览显示，或者光标在差异中只读的一侧。焦点在插件页面中时，只适用于代码框。
     fn vim_applies(&self) -> bool {
+        if self.focus == Focus::PageField {
+            return self.focused_code_box().is_some();
+        }
         // 就地重命名期间按键照常输入名称，Vim 层暂不作用。
         self.focus == Focus::Editor
             && !self.lsp_renaming()
@@ -336,6 +373,11 @@ impl App {
             };
             let c = c.to_ascii_lowercase();
             let key = winc_vim::Key::ctrl(c);
+            if self.config.vim_helix == Some(true) {
+                let taken =
+                    claims(key, mac, &self.config.vim_handle_keys) && winc_vim::helix_defines(key);
+                return taken.then_some(c);
+            }
             let notation = winc_vim::notation::write(&[key]);
             // 普通或可视模式下有定义的键才会被占用。
             let defined = |entry: &winc_vim::Entry| {
@@ -428,7 +470,30 @@ impl App {
         self.vim_caret_in(state, doc)
     }
 
-    /// 当前文档的 Vim 行选择中实际光标的位置，供编辑区滚动使用。
+    /// 当前文档中 Helix 键位的选区 `s` 的光标：在选区之内的最后或最前一个字符上。没有使用 Helix
+    /// 键位或在插入模式中时返回 `None`。
+    pub(crate) fn helix_caret(&self, doc: &Document, s: Selection) -> Option<usize> {
+        let state = self.vim.as_ref()?;
+        (state.vim.is_helix() && state.vim.mode() != Mode::Insert).then(|| {
+            let head = s.head.min(doc.text().end_pos());
+            if s.head > s.anchor {
+                winc_core::movement::prev_grapheme(doc.text(), head)
+            } else {
+                head
+            }
+        })
+    }
+
+    /// 返回应当滚动到窗口之内的光标，与选区的光标一端相同时返回 `None`。
+    pub(in crate::app) fn vim_scroll_caret(&self) -> Option<usize> {
+        let helix = || {
+            let doc = self.editor.active().filter(|_| self.vim_applies())?;
+            self.helix_caret(doc, doc.selection)
+        };
+        self.vim_linewise_caret().or_else(helix)
+    }
+
+    /// 当前文档的 Vim 行选择中实际光标的位置。
     pub(in crate::app) fn vim_linewise_caret(&self) -> Option<usize> {
         let state = self.vim.as_ref().filter(|_| !self.lsp_renaming())?;
         let doc = self.editor.active()?;
@@ -459,9 +524,14 @@ impl App {
                 Some(_) if doc.selection.head > doc.selection.anchor => {
                     winc_core::movement::prev_grapheme(doc.text(), doc.selection.head.min(end))
                 }
-                _ => doc.selection.head.min(end),
+                _ => (self.helix_caret(doc, doc.selection))
+                    .unwrap_or_else(|| doc.selection.head.min(end)),
             });
-        let shape = if self.focus != Focus::Editor || !self.window.focused {
+        let home = match &state.side {
+            Some(held) if held.in_field() => Focus::PageField,
+            _ => Focus::Editor,
+        };
+        let shape = if self.focus != home || !self.window.focused {
             CaretShape::Hollow
         } else if state.vim.is_operator_pending() || replace {
             CaretShape::Underline
@@ -487,6 +557,7 @@ impl App {
             (_, Some(VisualKind::Char)) => t!("workspace-status-vim-visual"),
             (_, Some(VisualKind::Line)) => t!("workspace-status-vim-visual-line"),
             (_, Some(VisualKind::Block)) => t!("workspace-status-vim-visual-block"),
+            (Mode::Visual, None) => t!("workspace-status-vim-select"),
             _ => "",
         };
         // 插入模式中执行一条普通模式的命令期间，模式写在括号里。
@@ -531,6 +602,7 @@ impl App {
             max_scroll: self.max_scroll_line(),
             cell: self.metrics.cell,
             scroll_off: self.vim_scroll_off(),
+            mapping_timeout: self.vim_mapping_timeout(),
             numbers: self.line_numbers_shown(),
             whitespace: self.config.render_whitespace == Some(winc_config::RenderWhitespace::All),
             relative: self.vim_relative(),
@@ -564,6 +636,7 @@ impl App {
                     matched: None,
                     deferred: Vec::new(),
                     preview: None,
+                    symbols: None,
                 };
                 state.vim.reset(&mut host);
             }
@@ -585,11 +658,7 @@ impl App {
     ) -> Option<(R, Vec<Message>, Vec<Deferred>)> {
         let mut view = self.vim_view();
         let top = match &mut state.side {
-            Some(held) => {
-                let top = self.vim_side_top(held);
-                view.visible = visible_lines(&held.doc, view.rows);
-                top
-            }
+            Some(held) => self.vim_side_top(held, &mut view),
             None => 0.0,
         };
         let index = self.vim_target();
@@ -614,9 +683,13 @@ impl App {
                 row: preview_row(laid, head),
                 goal: std::cell::Cell::new(markdown.goal),
             });
-        let doc = match &mut state.side {
-            Some(held) => &mut held.doc,
-            None => self.editor.documents.get_mut(index?)?,
+        let (doc, symbols) = match &mut state.side {
+            Some(held) => (&mut held.doc, None),
+            None => {
+                let doc = self.editor.documents.get_mut(index?)?;
+                let symbols = self.lsp.symbols.of(doc.id).filter(|_| doc.lsp_attached());
+                (doc, symbols)
+            }
         };
         let mut host = DocHost {
             doc,
@@ -627,7 +700,21 @@ impl App {
             matched: None,
             deferred: Vec::new(),
             preview,
+            symbols,
         };
+        // 输入查找表达式期间文档被改写时，保留编辑器映射后的选区，不再恢复旧文本的端点。
+        if state.vim.is_helix()
+            && matches!(
+                state.vim.prompt(),
+                Some(Prompt::Search { .. } | Prompt::Filter(_))
+            )
+            && state
+                .seen
+                .is_some_and(|(_, revision)| revision != host.doc.revision)
+        {
+            state.vim.prompt_abandon();
+            state.vim.sync(&mut host);
+        }
         let result = if allow_clip {
             f(&mut state.vim, &mut shared(), &mut host)
         } else if let Some(local) = state.sandbox_shared.as_deref_mut() {
@@ -642,7 +729,7 @@ impl App {
         if let Some(goal) = goal {
             self.preview.markdown.goal = goal;
         }
-        if let Some(held) = &state.side {
+        if let Some(held) = &mut state.side {
             state.side_scrolled = self.vim_side_push(held, top);
         }
         Some((result, messages, deferred))
@@ -695,6 +782,7 @@ impl App {
                         vim.prompt_preview(shared, host, &typed);
                     });
                     let in_side = state.side.is_some();
+                    let in_field = state.side.as_deref().is_some_and(side::Side::in_field);
                     for action in result.map(|(_, _, deferred)| deferred).unwrap_or_default() {
                         if let Deferred::Highlight(query) = action
                             && !in_side
@@ -704,7 +792,7 @@ impl App {
                         }
                     }
                     state.previewed = text;
-                    self.vim_show_caret(in_side);
+                    self.vim_show_caret(in_side, in_field);
                 }
             } else {
                 // 输入条被其他操作关闭：放弃输入，光标留在当前的位置。
@@ -747,9 +835,13 @@ impl App {
         let Some(mode) = self.vim_mode() else {
             return false;
         };
+        let in_field = self.focus == Focus::PageField;
+        if in_field && self.vim_field_keeps(&event.logical_key, mode) {
+            return false;
+        }
         // 编辑区上方的改动卡片先由 `Esc` 关闭。
         let escape = event.logical_key == Key::Named(NamedKey::Escape);
-        if escape && self.git.changes.popup.is_some() {
+        if escape && !in_field && self.git.changes.popup.is_some() {
             return false;
         }
         let literal = (self.vim.as_ref()).is_some_and(|state| state.vim.awaits_text());
@@ -759,6 +851,7 @@ impl App {
             event.physical_key,
             self.pointer.modifiers,
             mode != Mode::Insert && !literal,
+            !literal && self.vim_helix_commands(),
         );
         let Some(key) = key else {
             return false;
@@ -768,7 +861,7 @@ impl App {
             return false;
         }
         // 可视模式下的 `Ctrl+C` 复制选区到系统剪贴板并回到普通模式。
-        if copies(key, mode, mac) {
+        if copies(key, mode, mac) && !self.vim_helix_commands() {
             self.vim_copy_selection();
             return true;
         }
@@ -786,6 +879,26 @@ impl App {
             self.request_redraw();
         }
         handled
+    }
+
+    /// 按键是否为 Helix 键位的命令：使用 Helix 键位、适用于当前文档且不在插入模式中。
+    pub(in crate::app) fn vim_helix_commands(&self) -> bool {
+        (self.vim_engine()).is_some_and(|vim| vim.is_helix() && vim.mode() != Mode::Insert)
+    }
+
+    /// 按键 `event` 是否为 Helix 键位中有定义的 `Alt` 组合。
+    pub(in crate::app) fn helix_takes_alt(&self, event: &KeyEvent) -> bool {
+        self.pointer.modifiers.alt_key()
+            && self.vim_helix_commands()
+            && convert(
+                &event.logical_key,
+                &event.key_without_modifiers(),
+                event.physical_key,
+                self.pointer.modifiers,
+                true,
+                true,
+            )
+            .is_some_and(|key| key.mods() == winc_vim::Mods::ALT && winc_vim::helix_defines(key))
     }
 
     /// 由片段插入进入插入模式，保留参照的文本。
@@ -919,6 +1032,8 @@ impl App {
         let replay = (result.as_ref())
             .and_then(|(_, messages, _)| self.vim_side_refused(&mut state, messages));
         state.previewed = None;
+        // Helix 键位只在输入模式期间高亮匹配。
+        state.highlight &= !state.vim.is_helix();
         // 命令行中执行的宏可以再次等待输入。
         let prompt = state.vim.prompt();
         self.vim = Some(state);
@@ -940,19 +1055,25 @@ impl App {
         let Some(mut state) = self.vim.take() else {
             return;
         };
-        let searching = matches!(state.vim.prompt(), Some(Prompt::Search { .. }));
+        let searching = matches!(
+            state.vim.prompt(),
+            Some(Prompt::Search { .. } | Prompt::Filter(_))
+        );
         self.vim_with(&mut state, |vim, _, host| vim.prompt_cancel(host));
         state.previewed = None;
         state.highlight &= !searching;
         let in_side = state.side.is_some();
+        let in_field = state.side.as_deref().is_some_and(side::Side::in_field);
         self.vim = Some(state);
-        self.vim_show_caret(in_side);
+        self.vim_show_caret(in_side, in_field);
         self.request_redraw();
     }
 
-    /// 滚动到光标：差异中只读的一侧由差异视图滚动，其余由编辑区滚动。
-    fn vim_show_caret(&mut self, in_side: bool) {
-        if in_side {
+    /// 滚动到光标：代码框由页面在绘制时滚动，差异中只读的一侧由差异视图滚动，其余由编辑区滚动。
+    fn vim_show_caret(&mut self, in_side: bool, in_field: bool) {
+        if in_field {
+            self.request_redraw();
+        } else if in_side {
             self.diff_read_caret_visible(0.0);
         } else {
             self.ensure_caret_visible();
@@ -967,6 +1088,7 @@ impl App {
             event.physical_key,
             self.pointer.modifiers,
             true,
+            false,
         );
         let mac = cfg!(target_os = "macos");
         event.logical_key != Key::Named(NamedKey::Escape)
@@ -1014,9 +1136,11 @@ impl App {
     /// 滚动到光标。
     fn vim_after(&mut self, lines_before: usize, messages: Vec<Message>, deferred: Vec<Deferred>) {
         let mut revealed = false;
-        // 差异中的滚动、折叠与格式化由差异视图自己管理。
-        let in_diff = self.diff_active();
-        let in_side = (self.vim.as_ref()).is_some_and(|state| state.side.is_some());
+        let side = self.vim.as_ref().and_then(|state| state.side.as_deref());
+        let in_side = side.is_some();
+        let field = side.is_some_and(side::Side::in_field);
+        // 差异中的滚动、折叠与格式化由差异视图自己管理，代码框没有折叠与格式化。
+        let in_diff = field || self.diff_active();
         let sending = self.code_sending_keys();
         for action in deferred {
             match action {
@@ -1025,11 +1149,12 @@ impl App {
                 | Deferred::GlobalMark(..)
                 | Deferred::Jump(..)
                     if sending => {}
+                Deferred::Reveal(line, place) if field => self.vim_field_reveal(line, place),
                 Deferred::Format(..) | Deferred::Reveal(..) | Deferred::Fold(..) if in_diff => {}
                 // 只读一侧不高亮匹配与复制的范围，大写标记只在该侧的副本中有效。
                 Deferred::Highlight(_) | Deferred::Yanked(..) | Deferred::GlobalMark(..)
                     if in_side => {}
-                Deferred::Format(first, last) => self.vim_format(first, last),
+                Deferred::Format(groups) => self.format_lines(groups),
                 Deferred::Jump(back, count) => {
                     for _ in 0..count.min(MAX_JUMP_STEPS) {
                         self.navigate(!back);
@@ -1041,6 +1166,8 @@ impl App {
                     revealed = true;
                 }
                 Deferred::Fold(command, line) => self.run_fold_at(command, Some(line)),
+                Deferred::Highlight(_)
+                    if self.vim.as_ref().is_some_and(|state| state.vim.is_helix()) => {}
                 Deferred::Highlight(query) => {
                     self.vim_set_highlight(&query);
                     if let Some(state) = &mut self.vim {
@@ -1061,7 +1188,11 @@ impl App {
         if in_side {
             let state = self.vim.as_mut();
             let lines = state.map_or(0.0, |state| std::mem::take(&mut state.side_scrolled));
-            self.diff_read_caret_visible(lines);
+            if field {
+                self.request_redraw();
+            } else {
+                self.diff_read_caret_visible(lines);
+            }
             self.reset_blink();
             return;
         }
@@ -1111,6 +1242,7 @@ impl App {
             Message::BadPattern(at) => {
                 t!("editor-vim-bad-pattern", column = (at + 1).to_string())
             }
+            Message::NoSymbols => t!("editor-vim-no-symbols").to_owned(),
             Message::NoSearch => t!("editor-vim-no-search").to_owned(),
             Message::NoMark(name) => t!("editor-vim-no-mark", name = name.to_string()),
             Message::BadCommand => t!("editor-vim-bad-command").to_owned(),
@@ -1163,22 +1295,6 @@ impl App {
         self.bars.find.filter_key = None;
     }
 
-    /// 格式化第 `first` 至 `last` 行：复用格式化选区，之后选区收回为光标。
-    fn vim_format(&mut self, first: usize, last: usize) {
-        let Some(doc) = self.editor.active_mut() else {
-            return;
-        };
-        let original = doc.selection;
-        let text = doc.text();
-        let last = last.min(text.line_count().saturating_sub(1));
-        let (from, to) = (text.line_start(first.min(last)), text.line_end(last));
-        doc.selection = Selection::new(from, to);
-        self.format_selection();
-        if let Some(doc) = self.editor.active_mut() {
-            doc.selection = original;
-        }
-    }
-
     /// 纵向滚动到第 `line` 行位于窗口的 `place`；窗口顶部被固定显示的行占用的部分不算。
     fn vim_reveal(&mut self, line: usize, place: Place) {
         if self.vim_in_preview() {
@@ -1209,7 +1325,7 @@ impl App {
         }
         let visible = self.visible_lines();
         let max = self.max_scroll_line();
-        let caret = self.vim_linewise_caret();
+        let caret = self.vim_scroll_caret();
         let margin = margin.min(visible.saturating_sub(1) / 2) as f64;
         let Some(doc) = self.editor.active_mut() else {
             return;
@@ -1259,8 +1375,9 @@ impl App {
         }
     }
 
-    /// 插入模式中的输入不经按键到达（输入法、粘贴）时，把对应的按键 `keys` 加入进行中的宏记录。
+    /// 输入法或粘贴绕过按键映射，先写入此前键入的字符，再把 `keys` 加入进行中的宏记录。
     pub(in crate::app) fn vim_record(&mut self, keys: impl IntoIterator<Item = winc_vim::Key>) {
+        self.vim_commit_insert_prefix();
         if self.vim_mode() == Some(Mode::Insert)
             && let Some(state) = &mut self.vim
         {
@@ -1271,7 +1388,12 @@ impl App {
     /// 把插入模式中的粘贴加入进行中的宏记录：回放时原样粘贴当时的剪贴板内容，与普通模式的粘贴
     /// 相同。`whole_line` 为真时粘贴在当前行上方，光标回到原来的字符处继续插入。
     pub(in crate::app) fn vim_record_paste(&mut self, whole_line: bool) {
-        let keys = if whole_line { "<Esc>\"+Pgi" } else { "<C-r>+" };
+        let helix = self.vim.as_ref().is_some_and(|state| state.vim.is_helix());
+        let keys = if whole_line && !helix {
+            "<Esc>\"+Pgi"
+        } else {
+            "<C-r>+"
+        };
         self.vim_record(winc_vim::notation::parse(keys));
     }
 
@@ -1287,7 +1409,12 @@ impl App {
             Mode::Insert => return None,
             mode => mode == Mode::Visual,
         };
+        let helix = self.vim_helix_commands();
         let keys = match action {
+            Action::Copy if helix => "\"+y",
+            Action::Cut if helix => "\"+d",
+            Action::Paste if helix => "\"+P",
+            Action::Redo if helix => "U",
             Action::Copy if visual => "\"+y",
             Action::Copy => "\"+yy",
             Action::Cut if visual => "\"+d",

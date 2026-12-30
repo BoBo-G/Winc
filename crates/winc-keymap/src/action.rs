@@ -560,6 +560,8 @@ pub enum Action {
     /// 发送 `.http` 文件中光标所在的请求（见 `App::send_http_request`）。
     SendHttpRequest,
     ClearTerminal,
+    /// 打开当前终端最近访问过的目录列表并切换工作目录。
+    TerminalRecentDirs,
     /// 复制终端的选区。
     TerminalCopy,
     /// 把剪贴板粘贴到终端（见 `App::terminal_paste`）。

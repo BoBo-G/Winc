@@ -1,4 +1,4 @@
-//! 现场里用户对仓库列表的改动：手动添加的仓库和从列表中移除的仓库，以及在状态文件中的读写。
+//! 读写现场中的仓库列表改动，以及各仓库的收藏分支和日志主干分支。
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -55,4 +55,84 @@ pub(super) fn repositories_json(repositories: &SessionRepositories) -> Option<Js
         fields.push(("removed", paths(&repositories.removed)));
     }
     Some(Json::object(fields))
+}
+
+/// 序列化分支标识：本地为 `"local:<name>"`，远程为 `"remote:<name>"`。
+fn branch_json((remote, name): &(bool, String)) -> Json {
+    let prefix = if *remote { "remote:" } else { "local:" };
+    Json::String(format!("{prefix}{name}"))
+}
+
+/// 按收藏顺序写入每个仓库的分支，跳过没有收藏的仓库。
+pub(super) fn favorite_branches_json(
+    branches: &BTreeMap<PathBuf, Vec<(bool, String)>>,
+) -> Option<Json> {
+    let repos: BTreeMap<_, _> = branches
+        .iter()
+        .filter(|(_, items)| !items.is_empty())
+        .map(|(repo, items)| {
+            let entries = items.iter().map(branch_json).collect();
+            (repo.to_string_lossy().into_owned(), Json::Array(entries))
+        })
+        .collect();
+    (!repos.is_empty()).then_some(Json::Object(repos))
+}
+
+/// 只写入固定了日志主干分支的仓库。
+pub(super) fn log_trunk_branches_json(
+    branches: &BTreeMap<PathBuf, (bool, String)>,
+) -> Option<Json> {
+    let repos: BTreeMap<_, _> = branches
+        .iter()
+        .filter(|(_, (_, name))| !name.is_empty())
+        .map(|(repo, branch)| (repo.to_string_lossy().into_owned(), branch_json(branch)))
+        .collect();
+    (!repos.is_empty()).then_some(Json::Object(repos))
+}
+
+/// 解析 `"local:<name>"` 或 `"remote:<name>"` 分支标识；为空或格式不符时返回 `None`。
+fn parse_branch_key(text: &str) -> Option<(bool, String)> {
+    let (remote, name) = if let Some(name) = text.strip_prefix("remote:") {
+        (true, name)
+    } else {
+        (false, text.strip_prefix("local:")?)
+    };
+    (!name.is_empty()).then(|| (remote, name.to_owned()))
+}
+
+/// 读取 `favoriteBranches`：每个仓库根目录对应一个字符串数组（`"local:<name>"` 或 `"remote:<name>"`）。
+pub(super) fn favorite_branches(json: Option<&Json>) -> BTreeMap<PathBuf, Vec<(bool, String)>> {
+    let Some(Json::Object(repos)) = json else {
+        return BTreeMap::new();
+    };
+    repos
+        .iter()
+        .filter_map(|(repo, value)| {
+            let items = value.as_array()?;
+            let mut entries = Vec::new();
+            for item in items {
+                let Some(key) = item.as_str().and_then(parse_branch_key) else {
+                    continue;
+                };
+                if !entries.contains(&key) {
+                    entries.push(key);
+                }
+            }
+            (!repo.is_empty() && !entries.is_empty()).then(|| (PathBuf::from(repo), entries))
+        })
+        .collect()
+}
+
+/// 读取 `logTrunkBranches`：每个仓库根目录对应一个分支标识（`"local:<name>"` 或 `"remote:<name>"`）。
+pub(super) fn log_trunk_branches(json: Option<&Json>) -> BTreeMap<PathBuf, (bool, String)> {
+    let Some(Json::Object(repos)) = json else {
+        return BTreeMap::new();
+    };
+    repos
+        .iter()
+        .filter_map(|(repo, value)| {
+            let key = value.as_str().and_then(parse_branch_key)?;
+            (!repo.is_empty()).then(|| (PathBuf::from(repo), key))
+        })
+        .collect()
 }

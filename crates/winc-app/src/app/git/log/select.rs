@@ -14,6 +14,11 @@ pub(crate) enum LogChoice {
         root: PathBuf,
         checked: bool,
     },
+    /// 仓库序号和完整引用名用来匹配，列表名称只用于显示和搜索。
+    Reference {
+        key: (usize, String),
+        name: String,
+    },
     CustomPath(String),
     Me(String),
     Scope(BranchScope),
@@ -22,9 +27,18 @@ pub(crate) enum LogChoice {
 }
 
 impl LogChoice {
+    fn reference(repository: &str, key: (usize, String)) -> Self {
+        Self::Reference {
+            name: LogPill::branch_label(repository, &key.1),
+            key,
+        }
+    }
+
     pub(crate) fn label(&self, pill: LogPill) -> &str {
         match self {
-            Self::Repository { name, .. } | Self::CustomPath(name) => name,
+            Self::Repository { name, .. }
+            | Self::Reference { name, .. }
+            | Self::CustomPath(name) => name,
             Self::Me(_) => t!("menu-log-author-me"),
             Self::AllRepositories => t!("git-log-repositories-all"),
             Self::Scope(BranchScope::All) => t!("git-log-all-branches"),
@@ -40,11 +54,12 @@ pub(crate) struct LogChoices {
     pub(crate) pill: LogPill,
     pub(crate) items: Vec<LogChoice>,
     selected: Vec<String>,
+    references: Vec<(usize, String)>,
     scope: BranchScope,
     pub(crate) loading: bool,
     pub(in crate::app) reveal_at: Option<Instant>,
     doc: DocumentId,
-    roots: Arc<[PathBuf]>,
+    pub(crate) roots: Arc<[PathBuf]>,
     path: Option<PathBuf>,
     lines: Option<(usize, usize)>,
     cancel: Cancel,
@@ -61,12 +76,15 @@ impl LogChoices {
                 .iter()
                 .any(|item| matches!(item, LogChoice::Repository { checked: true, .. }))
         } else {
-            !self.selected.is_empty() || self.scope != BranchScope::All
+            !self.selected.is_empty()
+                || !self.references.is_empty()
+                || self.scope != BranchScope::All
         }
     }
 
     pub(in crate::app) fn clear(&mut self) {
         self.selected.clear();
+        self.references.clear();
         if self.pill == LogPill::Repo {
             self.check_repositories(false);
         }
@@ -90,12 +108,14 @@ impl LogChoices {
                     .any(|item| matches!(item, LogChoice::Repository { checked: false, .. }))
             }),
             LogChoice::Scope(scope) => {
-                (self.selected.is_empty() && self.scope == *scope).then_some(true)
+                (self.selected.is_empty() && self.references.is_empty() && self.scope == *scope)
+                    .then_some(true)
             }
             LogChoice::Favorites(refs) => (self.selected.len() == refs.len()
                 && refs.iter().all(|r| self.selected.contains(r)))
             .then_some(true),
             LogChoice::Repository { checked, .. } => checked.then_some(true),
+            LogChoice::Reference { key, .. } => self.references.contains(key).then_some(true),
             LogChoice::Value(value) | LogChoice::Me(value) => {
                 self.selected.contains(value).then_some(true)
             }
@@ -110,11 +130,11 @@ impl Drop for LogChoices {
     }
 }
 
-pub(super) fn toggle_value(values: &mut Vec<String>, value: &str) {
+pub(super) fn toggle_value<T: Clone + PartialEq>(values: &mut Vec<T>, value: &T) {
     if let Some(at) = values.iter().position(|s| s == value) {
         values.remove(at);
     } else {
-        values.push(value.to_owned());
+        values.push(value.clone());
     }
 }
 
@@ -126,6 +146,26 @@ fn branch_refs<'a>(
         .iter()
         .map(|b| b.full_ref())
         .chain(tags.iter().map(|tag| format!("refs/tags/{tag}")))
+}
+
+/// 在后台读取一个仓库的筛选候选，分支和标签保留完整引用名。
+fn candidates(
+    git: &Git,
+    root: &Path,
+    pill: LogPill,
+    cancel: &Cancel,
+) -> Result<Vec<String>, String> {
+    match pill {
+        LogPill::Branch => {
+            Ok(branch_refs(&git.branches(root, cancel)?, &git.tags(root, cancel)?).collect())
+        }
+        LogPill::Author => git.log_authors(root, cancel),
+        _ => Ok(git
+            .log_paths(root, cancel)?
+            .into_iter()
+            .map(filter::log_path_spec)
+            .collect()),
+    }
 }
 
 impl App {
@@ -140,26 +180,15 @@ impl App {
         }
         let mut items = Vec::new();
         let mut scope = BranchScope::All;
-        let current = view.repositories.is_empty() && self.git.root == view.root;
+        let mut titles: Vec<String> = Vec::new();
+        let mut references = Vec::new();
+        let multiple = roots.len() > 1;
         let selected = match pill {
             LogPill::Repo => {
-                let repositories = &self.git.repositories;
-                let names: Vec<_> = (0..repositories.len())
-                    .map(|i| self.git_repository_name(i))
-                    .collect();
-                let mut counts = HashMap::new();
-                for name in &names {
-                    *counts.entry(name.as_str()).or_insert(0) += 1;
-                }
                 items.push(LogChoice::AllRepositories);
-                for (name, root) in names.iter().zip(repositories) {
-                    let label = if counts[name.as_str()] > 1 {
-                        root.display().to_string()
-                    } else {
-                        name.clone()
-                    };
+                for root in &self.git.repositories {
                     items.push(LogChoice::Repository {
-                        name: label,
+                        name: self.log_repository_title(root),
                         root: root.clone(),
                         checked: roots.contains(root),
                     });
@@ -172,7 +201,7 @@ impl App {
                     [BranchScope::All, BranchScope::Local, BranchScope::Remote]
                         .map(LogChoice::Scope),
                 );
-                if current {
+                if !multiple && self.git.root == view.root {
                     let favorites: Vec<_> = self
                         .git
                         .branches
@@ -185,6 +214,16 @@ impl App {
                     }
                 }
                 items.push(LogChoice::Value("HEAD".to_owned()));
+                if multiple {
+                    titles.extend(roots.iter().map(|root| self.log_repository_title(root)));
+                    for (root, reference) in &view.query.repository_branches {
+                        if let Some(i) = roots.iter().position(|r| r == root) {
+                            let key = (i, reference.clone());
+                            items.push(LogChoice::reference(&titles[i], key.clone()));
+                            references.push(key);
+                        }
+                    }
+                }
                 view.query.branches.clone()
             }
             LogPill::Author => {
@@ -212,21 +251,40 @@ impl App {
                     .map(LogChoice::Value),
             );
         }
+        let seen_refs: HashSet<_> = references.iter().cloned().collect();
+        let mut choice = move |i: usize, value: String| {
+            if let Some(title) = titles.get(i) {
+                let key = (i, value);
+                return (!seen_refs.contains(&key)).then(|| LogChoice::reference(title, key));
+            }
+            // 单仓的候选本身不重复，大目录无需再复制整棵树的路径。
+            let fresh = if multiple {
+                seen.insert(value.clone())
+            } else {
+                !seen.contains(&value)
+            };
+            fresh.then_some(LogChoice::Value(value))
+        };
         // 只有当前仓库的引用受可靠监视、且没有待刷新的变化时，才复用分支面板的数据。
-        let cached = pill == LogPill::Branch
-            && current
-            && self.git_watched()
-            && self.git.running.is_none()
-            && !self.git.refs_wanted
-            && !self.git.branches.is_empty();
-        if cached {
-            items.extend(
-                branch_refs(&self.git.branches, &self.git.tags)
-                    .filter(|s| !seen.contains(s))
-                    .map(LogChoice::Value),
-            );
+        let cached = self.git.root.as_ref().filter(|_| {
+            pill == LogPill::Branch
+                && self.git_watched()
+                && self.git.running.is_none()
+                && !self.git.refs_wanted
+                && !self.git.branches.is_empty()
+        });
+        let mut pending = Vec::new();
+        if pill != LogPill::Repo {
+            for (i, root) in roots.iter().enumerate() {
+                if Some(root) == cached {
+                    let refs = branch_refs(&self.git.branches, &self.git.tags);
+                    items.extend(refs.filter_map(|name| choice(i, name)));
+                } else {
+                    pending.push(i);
+                }
+            }
         }
-        let loading = pill != LogPill::Repo && !cached;
+        let loading = !pending.is_empty();
         let list = LogChoices {
             pill,
             doc: doc.id,
@@ -237,6 +295,7 @@ impl App {
             items,
             scope,
             selected,
+            references,
             loading,
             reveal_at: loading.then(|| Instant::now() + CHOICES_DELAY),
         };
@@ -246,43 +305,45 @@ impl App {
         }
         let sender = self.git.log.results.0.clone();
         self.spawn_git(UserEvent::GitLog, move |tool| {
-            let result = tool.map_err(|e| unusable(&e)).and_then(|git| {
-                let mut items = Vec::new();
-                for root in roots.iter() {
-                    match pill {
-                        LogPill::Branch => items.extend(branch_refs(
-                            &git.branches(root, &cancel)?,
-                            &git.tags(root, &cancel)?,
-                        )),
-                        LogPill::Author => items.extend(git.log_authors(root, &cancel)?),
-                        _ => items.extend(
-                            git.log_paths(root, &cancel)?
-                                .into_iter()
-                                .map(filter::log_path_spec),
-                        ),
+            let mut items = Vec::new();
+            let mut error = None;
+            match tool {
+                Err(e) => error = Some(unusable(&e)),
+                Ok(git) => {
+                    for i in pending {
+                        if cancel.is_cancelled() {
+                            return;
+                        }
+                        let root = &roots[i];
+                        match candidates(&git, root, pill, &cancel) {
+                            Ok(values) => {
+                                items.extend(values.into_iter().filter_map(|v| choice(i, v)))
+                            }
+                            // 保留其余仓库的候选，只提示第一次失败。
+                            Err(e) => {
+                                error.get_or_insert_with(|| format!("{}: {e}", root.display()));
+                            }
+                        }
                     }
                 }
-                // 单仓的候选本身不重复，大目录无需再复制整棵树的路径。
-                if roots.len() > 1 {
-                    items.retain(|s| seen.insert(s.clone()));
-                } else if !seen.is_empty() {
-                    items.retain(|s| !seen.contains(s));
-                }
-                Ok(items)
+            }
+            let _ = sender.send(Loaded::Choices {
+                cancel,
+                items,
+                error,
             });
-            let _ = sender.send(Loaded::Choices { cancel, result });
         });
     }
 
-    pub(super) fn log_choices_arrived(&mut self, result: Result<Vec<String>, String>) {
+    pub(super) fn log_choices_arrived(&mut self, items: Vec<LogChoice>, error: Option<String>) {
         let Some(list) = &mut self.overlays.picker.log_choices else {
             return;
         };
         list.loading = false;
         list.reveal_at = None;
-        match result {
-            Ok(items) => list.items.extend(items.into_iter().map(LogChoice::Value)),
-            Err(error) => self.flash(error),
+        list.items.extend(items);
+        if let Some(error) = error {
+            self.flash(error);
         }
         // 只补候选，保留等待读取时键入的查询和键盘选中的行。
         let picker = &self.overlays.picker;
@@ -354,18 +415,25 @@ impl App {
             LogChoice::AllRepositories => list.check_repositories(!checked),
             LogChoice::Repository { checked, .. } => *checked = !*checked,
             LogChoice::Scope(scope) => {
-                list.selected.clear();
+                let scope = *scope;
+                list.clear();
                 if !checked {
-                    list.scope = *scope;
+                    list.scope = scope;
                 }
             }
             LogChoice::Favorites(refs) => {
                 list.selected.clear();
+                list.references.clear();
                 if !checked {
                     list.selected.clone_from(refs);
                 }
             }
+            LogChoice::Reference { key, .. } => {
+                list.selected.clear();
+                toggle_value(&mut list.references, key);
+            }
             LogChoice::Value(value) | LogChoice::Me(value) => {
+                list.references.clear();
                 toggle_value(&mut list.selected, value);
             }
             LogChoice::CustomPath(value) => {
@@ -423,6 +491,11 @@ impl App {
             LogPill::Branch => {
                 q.branch_scope = list.scope;
                 q.branches = selected;
+                q.repository_branches = list
+                    .references
+                    .drain(..)
+                    .map(|(i, reference)| (list.roots[i].clone(), reference))
+                    .collect();
             }
             LogPill::Author => q.authors = selected,
             LogPill::Path => q.paths = selected,

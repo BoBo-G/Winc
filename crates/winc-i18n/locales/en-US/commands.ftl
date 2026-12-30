@@ -367,6 +367,7 @@ cmd-toggle-breakpoint = Toggle Breakpoint
 cmd-show-debug-panel = Show Debug Panel
 cmd-send-http-request = Send Request
 cmd-clear-terminal = Terminal: Clear
+cmd-terminal-recent-dirs = Terminal: Go to Recent Directory
 cmd-terminal-copy = Terminal: Copy
 cmd-terminal-paste = Terminal: Paste
 cmd-new-terminal = New Terminal
@@ -541,7 +542,7 @@ cmd-cli-plugin-import-converted =
 ## Keyboard Shortcuts page: command scopes and groups
 
 cmd-when-editor = Editor
-cmd-when-markdown = Markdown preview
+cmd-when-markdown = Markdown editing
 cmd-when-editor-or-find = Editor, Find Bar
 cmd-when-replace-input = Replace Field
 cmd-when-panel = Search View

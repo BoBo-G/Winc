@@ -9,7 +9,7 @@ use super::issue::{
     Expected, Issue, Reason, optional_bool, optional_choice, optional_string, optional_text,
     quoted, required, strings, text_field, unknown_keys,
 };
-use super::keys::{DEBUGGER_FIELDS, ENV_FORMATS, INTERPRETER_FIELDS};
+use super::keys::{DEBUGGER_FIELDS, ENV_FORMATS, INTERPRETER_FIELDS, PLATFORM_VALUE_KEYS};
 use super::scope::{Scope, ToolKind};
 use super::{
     Permission, Platform, Platforms, SystemList, SystemText, Tool, When, command, language_field,
@@ -20,7 +20,7 @@ use super::{
 const MAX_PATHS: usize = 32;
 
 /// 调试适配器条目中命令以外的声明。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Debugger {
     /// 调试配置中 `type` 的值。
     pub name: String,
@@ -32,6 +32,8 @@ pub struct Debugger {
     pub arguments: BTreeMap<String, Json>,
     /// 启动和附加请求都有的参数。
     pub common: BTreeMap<String, Json>,
+    /// 使程序读写终端的启动参数，键为系统名称或 `default`，其中的 `${terminal}` 是终端的设备路径。
+    terminal: BTreeMap<String, BTreeMap<String, Json>>,
     /// 环境变量写成 `名=值` 的数组，否则写成对象。
     pub env_list: bool,
     /// 没有调试配置时调试当前文件的 `program` 参数，没有时不能直接调试文件。
@@ -46,6 +48,23 @@ pub struct Debugger {
     pub native: bool,
     /// 安装适配器的命令，只作为提示显示。
     pub install: Option<SystemText>,
+}
+
+impl Debugger {
+    /// 由用户命令启动的标准输入输出适配器，不附加插件的默认参数、环境变量或安装提示。
+    pub fn stdio(name: &str, command: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            commands: vec![command.to_owned()].into(),
+            ..Self::default()
+        }
+    }
+
+    /// 返回在系统 `platform` 上使程序读写终端的启动参数：该系统自己的，没有时为 `default` 的。
+    pub fn terminal_on(&self, platform: Option<Platform>) -> Option<&BTreeMap<String, Json>> {
+        let own = platform.and_then(|platform| self.terminal.get(platform.key()));
+        own.or_else(|| self.terminal.get("default"))
+    }
 }
 
 /// 从项目中查找的解释器，找到时由它运行调试适配器。
@@ -202,6 +221,22 @@ fn object(item: &Json, key: &'static str) -> Result<BTreeMap<String, Json>, Issu
     }
 }
 
+/// 读取可选的 `terminalArguments`，键为系统名称或 `default`，值为各自的启动参数。
+fn terminal_arguments(item: &Json) -> Result<BTreeMap<String, BTreeMap<String, Json>>, Issue> {
+    let systems = object(item, "terminalArguments")?.into_iter();
+    let read = |(key, value): (String, Json)| match value {
+        _ if !PLATFORM_VALUE_KEYS.contains(&key.as_str()) => {
+            Err(Issue::from(Reason::BadPlatformKey(key.clone()))
+                .at(&key)
+                .on_key())
+        }
+        Json::Object(arguments) => Ok((key, arguments)),
+        _ => Err(Issue::from(Reason::Type(Expected::Object)).at(&key)),
+    };
+    let systems: Result<_, Issue> = systems.map(read).collect();
+    systems.map_err(|issue| issue.at("terminalArguments"))
+}
+
 /// 解析一个调试适配器条目，每种语言返回一项，各项的其余内容相同。
 pub(super) fn parse(
     item: &Json,
@@ -234,6 +269,7 @@ pub(super) fn parse(
         port: optional_bool(item, "port")?.unwrap_or(false),
         arguments: object(item, "arguments")?,
         common: object(item, "commonArguments")?,
+        terminal: terminal_arguments(item)?,
         env_list: optional_choice(item, "envFormat", ENV_FORMATS)? == Some("list"),
         program: (!program.is_empty()).then_some(program),
         interpreter: interpreter.transpose()?,

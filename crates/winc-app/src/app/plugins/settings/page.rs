@@ -22,6 +22,7 @@ impl App {
                 .plugin_value(selected)
                 .is_some_and(|row| row.visible),
             Setting::LspCommand(id, slot) => !self.settings.listed.lsp.contains(&(id, slot)),
+            Setting::DebugLanguage(id) => !self.settings.listed.debug_languages.contains(&id),
             Setting::DebugAdapter(name) => !self.settings.listed.debug_adapters.contains(&name),
             Setting::PluginRememberedEmpty(index)
             | Setting::PluginRememberedValue(index, _)
@@ -38,8 +39,10 @@ impl App {
         }
         if missing && selected.page() != SettingsPage::Plugins {
             self.settings.selected = if selected.page() == SettingsPage::Debug {
-                (self.settings.listed.debug_adapters.first())
-                    .map_or(selected, |name| Setting::DebugAdapter(name))
+                match selected {
+                    Setting::DebugAdapter(_) => Setting::AddDebugAdapter,
+                    _ => Setting::AddDebugLanguage,
+                }
             } else {
                 Setting::LspAutoStart
             };

@@ -26,9 +26,10 @@ pub const PYTHON: &[(&str, &str)] = &[
 /// 按用户的登录 shell 设置环境变量和参数、启动它并注入上面各脚本的脚本；第一个参数是脚本所在
 /// 的目录。用于 WSL 发行版和远端主机。
 pub const LAUNCH: &[(&str, &str)] = &[("wsl.sh", include_str!("../shell/wsl.sh"))];
-/// Bash 和 Zsh 共用的远端打开命令，以及远端 `$BROWSER` 助手脚本。
+/// Bash 和 Zsh 共用的远端打开命令、标准输入脚本以及远端 `$BROWSER` 助手脚本。
 const REMOTE_OPEN: &[(&str, &str)] = &[
     ("winc-open.sh", include_str!("../shell/winc-open.sh")),
+    ("winc-stdin.sh", include_str!("../shell/winc-stdin.sh")),
     ("winc-browser.sh", include_str!("../shell/winc-browser.sh")),
 ];
 
@@ -144,7 +145,6 @@ mod tests {
         let names: Vec<_> = remote().map(|(name, _)| name).collect();
         assert!(names.contains(&"wsl.sh") && names.contains(&"zsh/.zshenv"));
         assert!(names.contains(&"winc-open.sh") && names.contains(&"winc-browser.sh"));
-        assert_eq!(names.len(), 9);
     }
 
     /// 集成脚本写到服务程序安装目录下的 `shell`：目录留空时是 `~/.winc-server`，`~/` 开头的

@@ -313,7 +313,7 @@ impl App {
             repos,
         } = preview;
         let (branch, tracked) = match &source {
-            PushSource::Branch(name) => self.tracking(Some(name)),
+            PushSource::Current(name) | PushSource::Branch(name) => self.tracking(Some(name)),
             PushSource::Head | PushSource::Commit(_) => self.tracking(None),
         };
         let (remote, target) = match (&intent, destination, tracked) {

@@ -11,6 +11,8 @@ homepage.workspace = true
 [dependencies]
 # 路径在消息中的写法（`host_path`）。
 winc-backend.workspace = true
+# 监视数量不足时跳过的目录（全局搜索的忽略规则）。
+winc-search.workspace = true
 
 [target.'cfg(not(windows))'.dependencies]
 notify.workspace = true

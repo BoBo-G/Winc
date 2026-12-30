@@ -74,23 +74,31 @@ impl App {
             Some(row) if !new => self.select_log_row(row),
             _ => {
                 self.git.log.restarted(id);
-                if let Some(view) = self.log_document_mut(id).and_then(|d| d.log.as_deref_mut()) {
-                    view.restart(Some(root), Vec::new());
-                    view.query.pin = pin.then(|| oid.to_owned());
-                    view.details = Some(Details {
-                        oid: oid.to_owned(),
-                        ..Details::default()
-                    });
+                let Some(view) = self.log_document_mut(id).and_then(|d| d.log.as_deref_mut())
+                else {
+                    return;
+                };
+                // 合并日志中跳到筛选范围外的提交时保留仓库列表，按来源和提交号一起定位。
+                let repositories = std::mem::take(&mut view.repositories);
+                let repository = repositories.contains(&root).then(|| Arc::new(root.clone()));
+                view.restart(Some(root), Vec::new());
+                if repository.is_some() {
+                    view.repositories = repositories;
                 }
+                view.query.pin = pin.then(|| oid.to_owned());
+                let details = Details {
+                    repository,
+                    oid: oid.to_owned(),
+                    ..Details::default()
+                };
+                let key = details.key();
+                view.details = Some(details);
                 self.git.log.filter.set_text("");
                 self.git.log.seek = Some((
                     id,
                     arrive::SeekTarget::Commit {
                         limit: usize::MAX,
-                        key: CommitKey {
-                            repository: None,
-                            oid: oid.to_owned(),
-                        },
+                        key,
                     },
                 ));
                 if let Some(doc) = self.log_document_mut(id) {
@@ -188,10 +196,84 @@ impl App {
             .any(|b| b != "HEAD" && Some(b.as_str()) != current_branch)
     }
 
+    /// 根据当前视图范围与分支筛选，计算需要固定在提交图车道 0 的主干提交标识。
+    fn resolve_log_trunk(&self, view: &LogView) -> Option<String> {
+        if view.query.graphless()
+            || view.query.skips_commits()
+            || view.query.since_days.is_some()
+            || view.query.path.is_some()
+            || !view.query.paths.is_empty()
+        {
+            return None;
+        }
+        let (root, qualified) = if view.repositories.is_empty() {
+            (view.root.as_deref()?, false)
+        } else if view.repositories.len() == 1 {
+            (view.repositories[0].as_path(), true)
+        } else {
+            return None;
+        };
+        let &(remote, ref name) = self.log_trunk_for(Some(root))?;
+        let branch = self
+            .log_refs(Some(root))
+            .0
+            .iter()
+            .find(|b| b.remote == remote && b.name == *name)?;
+        if branch.oid.is_empty() {
+            return None;
+        }
+        let matches_ref =
+            |r: &str| r == branch.full_ref() || r == branch.name || (branch.current && r == "HEAD");
+        let shown = if !view.query.repository_branches.is_empty() {
+            view.query.repository_branches.len() > 1
+                && view
+                    .query
+                    .repository_branches
+                    .iter()
+                    .any(|(p, r)| p == root && matches_ref(r))
+        } else if !view.query.branches.is_empty() {
+            view.query.branches.len() > 1 && view.query.branches.iter().any(|r| matches_ref(r))
+        } else {
+            match view.query.branch_scope {
+                BranchScope::All => true,
+                BranchScope::Local => !remote,
+                BranchScope::Remote => remote,
+            }
+        };
+        if !shown {
+            return None;
+        }
+        Some(if qualified {
+            format!("0:{}", branch.oid)
+        } else {
+            branch.oid.clone()
+        })
+    }
+
+    /// 将当前固定主干提交同步到所有已打开的日志视图（必要时就地重算提交图）。
+    pub(in crate::app) fn sync_log_trunks(&mut self) {
+        let updates: Vec<(DocumentId, Option<String>)> = self
+            .log_documents()
+            .filter_map(|doc| {
+                let view = doc.log.as_deref()?;
+                Some((doc.id, self.resolve_log_trunk(view)))
+            })
+            .collect();
+        for (id, trunk) in updates {
+            if let Some(view) = self.log_document_mut(id).and_then(|d| d.log.as_deref_mut()) {
+                view.set_trunk(trunk);
+            }
+        }
+    }
+
     /// 在后台读取文档 `id` 的下一批提交。
     ///
     /// 正在读取或已全部读取时不做任何操作。
     pub(crate) fn load_log(&mut self, id: DocumentId) {
+        let trunk = self
+            .log_document(id)
+            .and_then(|d| d.log.as_deref())
+            .and_then(|view| self.resolve_log_trunk(view));
         let Some(view) = self
             .git
             .panel
@@ -200,6 +282,7 @@ impl App {
         else {
             return;
         };
+        view.set_trunk(trunk);
         if view.complete || view.is_loading() {
             return;
         }
@@ -372,6 +455,7 @@ impl App {
         if let Some(id) = self.log_doc().map(|d| d.id) {
             self.git.log.refreshing = Some(id);
             self.reload_log(id);
+            self.refresh_log_ref_trees();
         }
         // 列表上方的未提交更改、分支筛选与侧栏工作树来自仓库状态，因此同时刷新仓库状态。
         self.git_refresh();
@@ -420,12 +504,52 @@ impl App {
 
     /// 若当前可见的日志此前在隐藏期间被标脏，此时立即按需重拉。
     pub(in crate::app) fn flush_dirty_log(&mut self) {
+        if self.git.log.ref_trees.deferred
+            && self.log_visible_doc().is_some()
+            && self
+                .log_view()
+                .is_some_and(|view| !view.repositories.is_empty())
+        {
+            self.refresh_log_ref_trees();
+        }
         if self.git.log.dirty.is_empty() {
             return;
         }
         if let Some(id) = self.log_visible_doc()
             && self.git.log.dirty.remove(&id)
         {
+            if let Some(view) = self.log_view()
+                && view
+                    .repositories
+                    .iter()
+                    .any(|path| !self.git.repositories.contains(path))
+            {
+                let mut remaining: Vec<_> = view
+                    .repositories
+                    .iter()
+                    .filter(|r| self.git.repositories.contains(r))
+                    .cloned()
+                    .collect();
+                if remaining.is_empty() {
+                    remaining.extend(
+                        self.git
+                            .root
+                            .iter()
+                            .filter(|r| self.git.repositories.contains(r))
+                            .cloned(),
+                    );
+                }
+                if !remaining.is_empty() {
+                    self.set_log_repositories(remaining);
+                    return;
+                }
+                if let Some(view) = self.log_view_mut() {
+                    view.restart(None, Vec::new());
+                    view.complete = true;
+                    view.error = Some(t!("git-not-a-repository").to_owned());
+                }
+                return;
+            }
             self.reload_log(id);
         }
     }
@@ -438,10 +562,18 @@ impl App {
         let Some(root) = self.git.root.clone() else {
             return;
         };
-        self.git.log.invalidate_repo_cache(&root);
+        self.reload_logs_for(&root);
+    }
+
+    pub(super) fn reload_logs_for(&mut self, root: &Path) {
+        self.git.log.invalidate_repo_cache(root);
         let ids: Vec<DocumentId> = self
             .log_documents()
-            .filter(|d| d.log.as_deref().is_some_and(|v| v.roots().contains(&root)))
+            .filter(|d| {
+                d.log
+                    .as_deref()
+                    .is_some_and(|v| v.roots().iter().any(|r| r == root))
+            })
             .map(|d| d.id)
             .collect();
         let visible = self.log_visible_doc();

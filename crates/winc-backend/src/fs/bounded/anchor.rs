@@ -154,7 +154,7 @@ impl Anchor {
 
 /// 比较路径前缀；Windows 上统一普通盘符/UNC 与 verbatim 前缀并忽略普通段大小写（WSL 保持大小写敏感）。
 #[cfg(windows)]
-fn normalized_components(path: &Path) -> Vec<String> {
+pub(super) fn normalized_components(path: &Path) -> Vec<String> {
     use std::path::Prefix;
     let mut out = Vec::new();
     let mut case_sensitive = false;

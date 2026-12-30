@@ -106,7 +106,7 @@ pub(crate) fn distinct_start(parent: &str, others: &[&str]) -> usize {
 ///
 /// 目录名命中的排在上级目录命中的前面；命中位置相同时，连续出现的排在分散出现的前面（见
 /// [`rate`]）。
-fn folder_rank(needle: &[char], name: &str, parent: &str) -> Option<u8> {
+pub(in crate::app) fn folder_rank(needle: &[char], name: &str, parent: &str) -> Option<u8> {
     let tier = |score: u32| u8::from(score >= 1000);
     rate(needle, name)
         .map(tier)

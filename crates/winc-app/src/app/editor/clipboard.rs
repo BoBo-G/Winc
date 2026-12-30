@@ -70,22 +70,19 @@ pub(crate) struct Clipboard {
     /// 最近一次由编辑区写入带高亮 HTML 副本时的纯文本，用于在 Markdown 粘贴时避免误把代码 HTML
     /// 改写为富文本结构。
     editor_html: Option<String>,
-    /// 剪贴板的写入序号：写入文字、文件或发出图片的凭据时加 1，PRIMARY 选区不计。各窗口共用
-    /// 一个（[`Self::share_writes`]），用于判断后台准备的图片是否已被较新的写入取代。
+    /// 剪贴板的写入序号：写入文字、文件或发出凭据时加 1，PRIMARY 选区不计。各窗口共用
+    /// 一个（[`Self::share_writes`]），用于判断后台准备的内容是否已被较新的写入取代。
     writes: Arc<AtomicU64>,
 }
 
-/// 在后台线程写入一张图片的凭据，发出时占用一个新的写入序号。
-///
-/// 准备图片期间又有写入（复制了文字、文件或另一张图片）时序号改变，图片不再写入，以免覆盖较新
-/// 的内容。
-pub(crate) struct ImageTicket {
+/// 后台准备剪贴板内容时占用的写入序号。准备期间又有写入时凭据失效，以免覆盖较新的内容。
+pub(crate) struct ClipboardTicket {
     writes: Arc<AtomicU64>,
     /// 凭据占用的写入序号。
     at: u64,
 }
 
-/// [`ImageTicket::write`] 的结果。
+/// [`ClipboardTicket::write`] 的结果。
 pub(crate) enum ImageWrite {
     /// 已写入系统剪贴板。
     #[cfg_attr(any(test, target_os = "macos"), allow(dead_code))]
@@ -99,10 +96,15 @@ pub(crate) enum ImageWrite {
     Failed,
 }
 
-impl ImageTicket {
+impl ClipboardTicket {
     /// 凭据占用的写入序号，交给 [`Clipboard::is_current`] 核对。
     pub(crate) fn at(&self) -> u64 {
         self.at
+    }
+
+    /// 后台任务尚未被任一窗口中较新的写入取代。
+    pub(in crate::app) fn is_current(&self) -> bool {
+        self.writes.load(Ordering::Acquire) == self.at
     }
 
     /// 把 `pixels` 写入系统剪贴板，应在后台线程调用：耗时与像素数成正比。
@@ -110,7 +112,7 @@ impl ImageTicket {
     /// macOS 上剪贴板只在界面线程访问，测试中不访问系统剪贴板：两者只编码为 PNG，返回
     /// [`ImageWrite::Png`]。Windows 上由 arboard 写入 PNG 和位图两种格式，Linux 上只写入 PNG。
     pub(crate) fn write(self, pixels: Pixels) -> ImageWrite {
-        if self.writes.load(Ordering::Acquire) != self.at {
+        if !self.is_current() {
             return ImageWrite::Stale;
         }
         let (width, height) = (pixels.width as usize, pixels.height as usize);
@@ -139,9 +141,9 @@ impl ImageTicket {
 }
 
 impl Clipboard {
-    /// 记下一次写入：之前发出的 [`ImageTicket`] 随之失效。
-    fn wrote(&mut self) {
-        self.writes.fetch_add(1, Ordering::AcqRel);
+    /// 记下一次写入：之前发出的 [`ClipboardTicket`] 随之失效。
+    fn wrote(&mut self) -> u64 {
+        self.writes.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
     }
 
     /// 改用各窗口共用的写入序号 `writes`：在一个窗口中复制的内容同样使其他窗口的凭据失效。
@@ -149,16 +151,16 @@ impl Clipboard {
         self.writes = writes;
     }
 
-    /// 发出在后台线程写入图片的凭据，占用一个新的写入序号：之前发出的凭据随之失效。
+    /// 为异步复制占用一个新的写入序号，之前发出的凭据随之失效。
     ///
     /// Linux 上剪贴板的内容由进程内最后一个 arboard 实例提供：先创建本窗口的实例，后台线程中
     /// 的实例用完释放后内容仍然保留。
-    pub(in crate::app) fn image_ticket(&mut self) -> ImageTicket {
+    pub(in crate::app) fn write_ticket(&mut self) -> ClipboardTicket {
         #[cfg(not(test))]
         self.system();
-        let at = self.writes.fetch_add(1, Ordering::AcqRel) + 1;
+        let at = self.wrote();
         let writes = Arc::clone(&self.writes);
-        ImageTicket { writes, at }
+        ClipboardTicket { writes, at }
     }
 
     /// 序号为 `at` 的凭据发出之后是否没有新的写入。
@@ -278,10 +280,11 @@ impl Clipboard {
         };
         #[cfg(not(test))]
         let source = 'write: {
-            // Cutefish 的 XWayland 桥接会请求 arboard 无法应答的 UTF-8 别名。
-            // 编辑器复制优先保证纯文本可读，显式富文本复制仍由系统后端处理。
+            // 显式复制富文本时保留 HTML 和纯文本两种格式。
             #[cfg(target_os = "linux")]
-            if (html.is_none() || mark_editor_html) && crate::wayland::copy_cutefish_text(&text) {
+            if (html.is_none() || mark_editor_html)
+                && crate::wayland::copy_text(&text, mark_editor_html)
+            {
                 break 'write None;
             }
             let Some(system) = self.system() else {

@@ -230,6 +230,13 @@ fn vscode_theme_preview_cancel_save_copy_and_replace() {
     assert!(warnings.is_empty());
     let saved = &loaded.list(true)[loaded.index_of(true, "vscode-evening").unwrap()];
     assert_eq!(*saved.palette, *app.palette);
+    assert_eq!(
+        saved.palette.token_style(winc_syntax::TokenKind::String),
+        winc_theme::TokenStyle {
+            italic: true,
+            bold: false
+        }
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 

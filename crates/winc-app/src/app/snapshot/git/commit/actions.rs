@@ -2,17 +2,6 @@
 
 use super::*;
 
-/// 返回 `git -C repo args` 的标准输出（去掉末尾的换行）。
-fn git_output(repo: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout).trim_end().to_owned()
-}
-
 /// 放弃已勾选的更改：整个勾上的文件回滚，只勾上一处改动的文件只放弃这一处，没有勾上的文件不动。
 #[test]
 fn discarding_the_checked_changes_keeps_the_unchecked_ones() {

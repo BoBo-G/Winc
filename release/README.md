@@ -226,3 +226,23 @@ The single publication job requires all six verified target artifacts. It refuse
 duplicate or unexpected assets, multiple drafts for the tag, and replacing an already published
 Release. Retrying a draft replaces the same expected asset names. Publishing remains a manual
 action after reviewing the draft, release notes and checksums.
+
+### Optional macOS startup check
+
+On a Mac matching the target architecture, use a local, signed and notarized release image
+before distribution. Export `APPLE_TEAM_ID` for the expected signing team and set `DMG` to the
+image path. Run from the repository root in a desktop session.
+
+```bash
+cargo xtask samples
+bash release/macos/verify.sh --arch "$(uname -m)" --startup target/samples/large.rs 30 "$DMG"
+```
+
+After the signature, ticket and Gatekeeper checks, each run copies the app from the read-only
+image, launches the copy with the sample, reopens it and verifies the copy before cleanup.
+`first_present_ms` measures launch to the first frame with the full document ready.
+`copy_ms` measures the copy, and `copy_to_first_present_ms` includes both steps in the same run.
+Report first launches and reopens separately. The system may retain cached data across runs.
+
+Keep quarantine attributes intact. Test first opening a downloaded image through Finder
+separately, including any system prompts. Without `--startup`, verification never launches Winc.

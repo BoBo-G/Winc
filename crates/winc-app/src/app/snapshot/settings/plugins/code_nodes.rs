@@ -33,6 +33,68 @@ fn sent_messages(app: &mut App) -> Vec<Json> {
         .collect()
 }
 
+/// 容器滚到顶部后加载历史并移除首行，保留下一条消息的位置，回到底部后继续跟随。
+#[test]
+fn follow_end_keeps_the_first_retained_message_when_history_is_prepended() {
+    let (mut app, dir) = page_app("plugin-page-history");
+    let doc = app.editor.active().unwrap().id;
+    let id: Arc<str> = "chat".into();
+    let messages = |rows: std::ops::Range<usize>| {
+        rows.map(|i| {
+            let fields = [("id", text(&i.to_string())), ("text", text("message"))];
+            node("text", &fields)
+        })
+    };
+    let render = |app: &mut App, children, at_end: bool| {
+        let chat = node(
+            "box",
+            &[
+                ("id", text(&id)),
+                ("anchor", text("end")),
+                ("maxHeight", Json::Number(100.0)),
+                ("children", Json::Array(children)),
+            ],
+        );
+        render_nodes(app, vec![chat]);
+        paint(app);
+        let messages = sent_messages(app);
+        let event = messages
+            .iter()
+            .find(|m| m.get("method").and_then(Json::as_str) == Some("winc/scrolled"))
+            .unwrap();
+        let params = event.get("params").unwrap();
+        assert_eq!(params.get("nearEnd"), Some(&Json::Bool(true)));
+        let inner = &params.get("containers").unwrap().as_array().unwrap()[0];
+        assert_eq!(inner.get("id"), Some(&text(&id)));
+        assert_eq!(inner.get("nearEnd"), Some(&Json::Bool(at_end)));
+        assert_eq!(inner.get("atEnd"), Some(&Json::Bool(at_end)));
+        let (revision, view, ..) = app.page_hit_stamp(doc);
+        app.preview
+            .pages
+            .bars(doc, revision, view)
+            .find(|b| b.end)
+            .unwrap()
+            .max
+    };
+
+    let old = render(&mut app, messages(10..30).collect(), true);
+    app.plugin_page_mut(doc)
+        .unwrap()
+        .view
+        .set_offset(&id, 0.0, old, true);
+    let history = messages(0..10).chain(messages(11..30));
+    let max = render(&mut app, history.collect(), false);
+    let view = &mut app.plugin_page_mut(doc).unwrap().view;
+    assert!((max - view.offset(&id, max, true) - old).abs() < 1.0);
+    view.set_offset(&id, max, max, true);
+    render(
+        &mut app,
+        messages(0..10).chain(messages(11..40)).collect(),
+        true,
+    );
+    delete_for_test(&dir).unwrap();
+}
+
 /// 超出输入框数或节点数的替换保留原树及尚未送出的文字。
 #[test]
 fn page_update_rejects_truncated_children_atomically() {
@@ -379,7 +441,7 @@ fn pasting_an_image_into_an_accepting_input_sends_it_to_the_plugin() {
     assert_eq!(events[0].get("method"), Some(&text("winc/paste")));
     assert_eq!(
         app.notices.top().unwrap().text,
-        t!("plugin-page-image-too-large")
+        t!("plugin-page-image-too-large", pixels = 33_177_600)
     );
 
     // 文件不含图片时，旧操作不能把文字插入后来获得焦点的输入框。
@@ -612,5 +674,111 @@ fn page_clicks_follow_the_pressed_control_across_updates() {
             assert_eq!(method, expected, "case {at}, redrawn {redrawn}");
         }
     }
+    delete_for_test(&dir).unwrap();
+}
+
+/// Vim 模式下代码框中的修改、键入、撤销与点重复都写回代码框并发给插件，离开后回到同一代码框仍
+/// 可撤销，超过长度上限的修改不改动文字。普通输入框照常键入，关闭 Vim 模式后代码框也照常键入。
+#[test]
+fn vim_edits_in_a_code_box_reach_the_plugin() {
+    use winc_vim::Mode;
+    let (mut app, dir) = page_app("plugin-page-vim");
+    app.config.vim_enabled = Some(true);
+    app.vim_apply_config();
+    let doc = app.editor.active().unwrap().id;
+    let code = |id: &str, body: &str| {
+        let editable = ("editable", Json::Bool(true));
+        node("code", &[("id", text(id)), editable, ("text", text(body))])
+    };
+    let name = node("input", &[("id", text("name"))]);
+    render_nodes(
+        &mut app,
+        vec![code("a", "你 one\ntwo"), code("b", "x"), name],
+    );
+    let enter = |app: &mut App, id: &str| {
+        app.focus_page_field(doc, id.into());
+        paint(app);
+    };
+    let keys = |app: &mut App, keys: &str| {
+        for key in winc_vim::notation::parse(keys) {
+            app.vim_sync();
+            if !app.vim_press(key) && app.vim_mode() != Some(Mode::Normal) {
+                app.insert_field_text(&key.as_char().unwrap().to_string());
+            }
+        }
+        app.vim_sync();
+        app.focused_page_field().unwrap().field.text().to_owned()
+    };
+    enter(&mut app, "a");
+    app.focused_page_field().unwrap().field.set_caret(0, false);
+    assert_eq!(keys(&mut app, "wcwab<Esc>j0."), "你 ab\nab");
+    app.flush_page_inputs();
+    let sent = app.code_fake_sent("acme.a");
+    assert!(sent.last().unwrap().contains("你 ab\\nab"));
+    enter(&mut app, "b");
+    assert_eq!(keys(&mut app, "x"), "");
+    // 插入模式中的系统撤销与普通模式的 u 共用历史，不能把刚恢复的字符再次删除。
+    assert_eq!(keys(&mut app, "ui"), "x");
+    app.run_action(winc_keymap::Action::Undo);
+    assert_eq!(app.focused_page_field().unwrap().field.text(), "x");
+    app.run_action(winc_keymap::Action::Redo);
+    assert_eq!(keys(&mut app, "<Esc>"), "");
+    enter(&mut app, "a");
+    assert_eq!(keys(&mut app, "u"), "你 ab\ntwo");
+    assert_eq!(keys(&mut app, "yy99999p"), "你 ab\ntwo");
+    assert_eq!(keys(&mut app, "u"), "你 one\ntwo");
+    enter(&mut app, "name");
+    assert_eq!(keys(&mut app, "dd"), "dd");
+    app.config.vim_enabled = Some(false);
+    app.vim_apply_config();
+    enter(&mut app, "b");
+    assert_eq!(keys(&mut app, "dd"), "dd");
+    delete_for_test(&dir).unwrap();
+}
+
+/// 多处修改之间的屏蔽行保留原文，删除框间分隔符时整组修改都不写入。
+#[test]
+fn edits_of_joined_code_boxes_return_to_their_box() {
+    let (mut app, dir) = page_app("code-box-edits");
+    app.config.lsp_enabled = Some(true);
+    let doc = app.editor.active().unwrap().id;
+    let cell = |id: &str, body: &str| {
+        let spec = Json::object([
+            ("path", text("a.ipynb.py")),
+            ("skipLines", Json::Array(vec![text("%")])),
+        ]);
+        let fields = [
+            ("id", text(id)),
+            ("editable", Json::Bool(true)),
+            ("language", text("python")),
+            ("text", text(body)),
+            ("document", spec),
+        ];
+        node("code", &fields)
+    };
+    render_nodes(&mut app, vec![cell("a", "x = 1"), cell("b", "x\n%时间\nx")]);
+    app.focus_page_field(doc, "a".into());
+    app.sync_code_boxes();
+    let change = |start, removed: &str, inserted: &str| winc_core::Change {
+        start,
+        removed: removed.to_owned(),
+        inserted: inserted.to_owned(),
+    };
+    let edits = vec![change(12, "x", "value"), change(6, "x", "value")];
+    app.insert_code_snippet("%time xy\n", Some(0..0), edits)
+        .unwrap();
+    // 追加修改试图删除两框间的换行，主修改也必须舍弃。
+    let cross = change(13, "1\n", "");
+    assert!(
+        app.insert_code_snippet("y", Some(15..20), vec![cross])
+            .is_none()
+    );
+    let inputs = &app.plugin_page(doc).unwrap().inputs;
+    assert_eq!(inputs[0].field.text(), "%time xy\nx = 1");
+    assert_eq!(inputs[1].field.text(), "value\n%时间\nvalue");
+    assert_eq!(
+        app.editor.hidden[0].text().rope().unwrap(),
+        "        \nx = 1\nvalue\n   \nvalue"
+    );
     delete_for_test(&dir).unwrap();
 }

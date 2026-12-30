@@ -11,8 +11,8 @@ use winc_config::plugin::authoring::{MANIFEST_FILE, SCHEMA_URL};
 
 use super::install::{PluginOperation, io_problem};
 use super::*;
-use crate::app::git::clone::home_dir;
 use crate::app::git::form::{FormDialog, FormKind, FormPlan};
+use crate::app::workspace::picker::home_dir;
 use winc_layout::DialogPart;
 
 mod code;

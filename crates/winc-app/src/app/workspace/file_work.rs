@@ -28,14 +28,21 @@ type Then = Box<dyn FnOnce(&mut App, Outcome)>;
 /// 尚未完成的操作：它改动的路径（为 `None` 时可能是本机的任何路径），以及完成后的处理。
 type Pending = (Option<Vec<PathBuf>>, Then);
 
+/// 推迟的保存：文档、是否静默、是否原样写出，以及已核对另存目标的远端会话。
+type DeferredSave = (
+    DocumentId,
+    bool,
+    bool,
+    Option<winc_backend::remote::Session>,
+);
+
 /// 正在后台执行的文件操作。
 pub(in crate::app) struct FileWork {
     /// 下一个操作的编号。
     next: u64,
     /// 尚未完成的操作，按编号取用。
     pending: HashMap<u64, Pending>,
-    /// 操作完成之前被推迟的后台保存：文档、保存后是否不提示，以及是否原样写出。
-    pub(in crate::app) deferred: Vec<(DocumentId, bool, bool)>,
+    pub(in crate::app) deferred: Vec<DeferredSave>,
     results: (mpsc::Sender<Done>, mpsc::Receiver<Done>),
 }
 
@@ -102,19 +109,38 @@ impl App {
             }
         }
         if self.disk.file_work.pending.is_empty() {
-            for (id, quiet, as_is) in std::mem::take(&mut self.disk.file_work.deferred) {
-                // 自动保存不写回期间已从磁盘上删除的文档。
-                let deleted = (self.editor.document(id)).is_some_and(|d| d.deleted_on_disk());
-                if !(quiet && deleted) {
-                    self.write_document_as(id, None, quiet, true, as_is);
+            for (id, quiet, as_is, session) in std::mem::take(&mut self.disk.file_work.deferred) {
+                if quiet {
+                    self.resume_auto_save(id);
+                } else {
+                    self.write_document_in(id, None, false, true, as_is, session);
                 }
             }
         }
     }
 
+    /// 文档的保存是否在等待文件操作更新路径。
+    pub(in crate::app) fn save_deferred(&self, id: DocumentId) -> bool {
+        self.disk
+            .file_work
+            .deferred
+            .iter()
+            .any(|&(doc, ..)| doc == id)
+    }
+
     /// 是否有尚未完成的后台文件操作。
     pub(in crate::app) fn file_work_pending(&self) -> bool {
         !self.disk.file_work.pending.is_empty()
+    }
+
+    /// 等待改名、移动或删除结果期间，文档的路径还没有更新。
+    pub(in crate::app) fn path_changing(&self, id: DocumentId) -> bool {
+        self.file_work_pending()
+            && self
+                .editor
+                .document(id)
+                .and_then(|doc| doc.path.as_deref())
+                .is_some_and(|path| self.file_work_affects(path))
     }
 
     /// 尚未完成的后台文件操作是否可能影响文档的路径 `path`。远端的文档总是受影响。

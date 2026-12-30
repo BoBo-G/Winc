@@ -387,6 +387,7 @@ fn provisional_edits_leave_no_undo_or_redo_entries() {
     assert_eq!(rope.to_string(), "");
     history.redo(&mut rope).unwrap();
     type_at(&mut rope, &mut history, 3, "d");
+    let redo_version = history.version();
     history.undo(&mut rope).unwrap();
     // 撤销栈中是 `abc`，重做栈中是 `d`；临时键入紧接在 `abc` 之后，也不并入该撤销单元。
     let (version, dirty) = (history.version(), history.is_dirty());
@@ -395,6 +396,7 @@ fn provisional_edits_leave_no_undo_or_redo_entries() {
     type_at(&mut rope, &mut history, 3, "x");
     type_at(&mut rope, &mut history, 4, "y");
     assert_eq!(rope.to_string(), "abcxy");
+    assert!(history.holds(redo_version));
     // 撤销不越过开始时的位置。
     history.undo(&mut rope).unwrap();
     assert!(history.undo(&mut rope).is_none());

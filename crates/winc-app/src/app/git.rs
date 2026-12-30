@@ -204,16 +204,8 @@ pub struct PushRepoEntry {
 
 /// 判断仓库 `root` 的当前分支是否已设置上游跟踪分支。
 pub(in crate::app::git) fn repo_has_upstream(git: &winc_editor::git::Git, root: &Path) -> bool {
-    git.operate(
-        root,
-        &[
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ],
-    )
-    .is_ok()
+    git.resolve_revision(root, "@{upstream}", &Cancel::default())
+        .is_ok()
 }
 
 impl PushRepoEntry {
@@ -221,15 +213,8 @@ impl PushRepoEntry {
     ///
     /// 处于分离头指针或没有可用远程仓库时返回 `None`。
     pub fn read(git: &winc_editor::git::Git, root: &Path, color_index: usize) -> Option<Self> {
-        let branch = git
-            .operate(root, &["symbolic-ref", "--short", "HEAD"])
-            .ok()?
-            .trim()
-            .to_owned();
-        if branch.is_empty() {
-            return None;
-        }
-        let dest = git.push_destination(root, None)?;
+        let branch = git.current_branch(root, &Cancel::default())?;
+        let dest = git.push_destination_for(root, &branch, None)?;
         let publish = !repo_has_upstream(git, root);
         let intent = if publish {
             commit::PushIntent::Publish(dest.0.clone())
@@ -237,8 +222,9 @@ impl PushRepoEntry {
             commit::PushIntent::Push
         };
         let outgoing = PushPreview::outgoing(&intent, Some(&dest));
+        let head = format!("refs/heads/{branch}");
         let commits = git
-            .outgoing(root, outgoing, "HEAD", commit::PUSH_PREVIEW)
+            .outgoing(root, outgoing, &head, commit::PUSH_PREVIEW)
             .unwrap_or_default();
         let checked = commits.total > 0 || publish;
         Some(Self {
@@ -291,11 +277,21 @@ impl PushPreview {
         mut intent: commit::PushIntent,
         source: commit::PushSource,
     ) -> Result<Self, String> {
+        use commit::PushSource;
+        let source = match source {
+            PushSource::Head => git
+                .current_branch(root, &Cancel::default())
+                .map_or(PushSource::Head, PushSource::Current),
+            other => other,
+        };
+        let publish = match &intent {
+            commit::PushIntent::Publish(remote) => Some(remote.as_str()),
+            _ => None,
+        };
         let destination = match &source {
-            commit::PushSource::Branch(name) => {
-                let publish = matches!(intent, commit::PushIntent::Publish(_));
-                let (remote, target) = git.branch_destination(root, name, publish)?;
-                if publish {
+            PushSource::Branch(name) => {
+                let (remote, target) = git.branch_destination(root, name, publish.is_some())?;
+                if publish.is_some() {
                     intent = commit::PushIntent::Publish(remote.clone());
                 }
                 let target = target
@@ -304,29 +300,30 @@ impl PushPreview {
                     .unwrap_or(target);
                 Some((remote, target))
             }
-            _ => git.push_destination(
-                root,
-                match &intent {
-                    commit::PushIntent::Publish(remote) => Some(remote),
-                    _ => None,
-                },
-            ),
+            PushSource::Current(branch) => git.push_destination_for(root, branch, publish),
+            PushSource::Head => None,
+            PushSource::Commit(_) => git.push_destination(root, publish),
         };
         // 发布到的同名分支已存在时按它的位置计算，强制推送据此检查远程分支有没有变化。
         let published = match (&intent, &destination) {
-            (commit::PushIntent::Publish(remote), None) => git
-                .current_branch(root, &Cancel::default())
-                .filter(|branch| {
-                    let tip = git.tracking_tip(root, remote, branch);
-                    tip.is_ok_and(|tip| !tip.is_empty())
-                })
-                .map(|branch| (remote.clone(), branch)),
+            (commit::PushIntent::Publish(remote), None) => {
+                let branch = match &source {
+                    PushSource::Current(branch) => Some(branch.clone()),
+                    _ => git.current_branch(root, &Cancel::default()),
+                };
+                branch
+                    .filter(|name| {
+                        git.tracking_tip(root, remote, name)
+                            .is_ok_and(|tip| !tip.is_empty())
+                    })
+                    .map(|name| (remote.clone(), name))
+            }
             _ => None,
         };
         let outgoing = Self::outgoing(&intent, destination.as_ref().or(published.as_ref()));
         // 预览失败仍保留已解析的目标，不能把评审引用回退到普通上游分支。
         let commits = match git.outgoing(root, outgoing, &source.rev(), commit::PUSH_PREVIEW) {
-            Err(e) if matches!(source, commit::PushSource::Commit(_)) => return Err(e),
+            Err(e) if matches!(source, PushSource::Commit(_)) => return Err(e),
             result => result.unwrap_or_default(),
         };
         Ok(Self {
@@ -402,8 +399,8 @@ pub(crate) struct GitState {
     summaries_running: Option<Cancel>,
     /// 正在运行的读取尚未读到的仓库，读取结束后为 `None`。
     summaries_queue: Arc<Mutex<Option<VecDeque<PathBuf>>>>,
-    /// 监视通知要求重读其他仓库的时刻和仓库集合。
-    summaries_due: Option<(Instant, HashSet<PathBuf>)>,
+    /// 合并后的其他仓库刷新请求：到期时刻、受影响的仓库、是否包括引用变化。
+    summaries_due: Option<(Instant, HashSet<PathBuf>, bool)>,
     /// 上次读取全部仓库之后，仓库列表不变时各仓库的状态是否仍可能已变化。
     summaries_stale: bool,
     /// 当前仓库的状态刷新后是否重读其他仓库：变化可能不只发生在当前仓库时为 `true`。
@@ -864,14 +861,19 @@ impl App {
             self.schedule_git_refresh();
         }
         // 其他仓库里的文件变了：重新读取这些仓库的状态，文件树里的标记随之更新。
+        let refs = rescan || (git && !git_index_only);
         if self.window.handle.is_none() {
+            if refs {
+                self.update_log_ref_trees(&others);
+            }
             self.git_reread_summaries(others);
         } else if !others.is_empty() {
-            self.git
+            let (_, changed, refresh_refs) = self
+                .git
                 .summaries_due
-                .get_or_insert_with(|| (Instant::now() + WATCH_COALESCE, HashSet::new()))
-                .1
-                .extend(others);
+                .get_or_insert_with(|| (Instant::now() + WATCH_COALESCE, HashSet::new(), false));
+            changed.extend(others);
+            *refresh_refs |= refs;
         }
     }
 
@@ -901,17 +903,6 @@ impl App {
                 self.trigger_git_refresh();
             }
             self.git_reread_summaries(others);
-        }
-    }
-
-    /// 安排一次合并节流后的后台刷新；无窗口环境（单元测试）直接同步触发，避免测试等待定时器。
-    pub(super) fn schedule_git_refresh(&mut self) {
-        if self.window.handle.is_none() {
-            self.git_refresh_status();
-            return;
-        }
-        if self.git.refresh_due.is_none() || self.git.running.is_some() {
-            self.git.refresh_due = Some(Instant::now() + WATCH_COALESCE);
         }
     }
 
@@ -1134,10 +1125,13 @@ impl App {
                     }
                     self.carry_checks_in();
                     self.carry_commit_rows(old, rows);
+                    let mut refs_updated = false;
                     if let Some(refs) = outcome.refs {
+                        refs_updated = true;
                         let before =
                             std::mem::replace(&mut self.git.branches, Arc::new(refs.branches));
                         self.prune_favorite_branches();
+                        self.prune_log_trunk_branch();
                         self.git.stashes = refs.stashes;
                         self.git.tags = refs.tags;
                         self.git.recent_branches = refs.recent_branches;
@@ -1217,6 +1211,9 @@ impl App {
                             self.git.log_reload_due = Some(Instant::now() + LOG_RELOAD_COALESCE);
                         }
                         self.git.commit.history.outdate();
+                    }
+                    if refs_updated && self.git.log_reload_due.is_none() {
+                        self.sync_log_trunks();
                     }
                 }
                 Err(e) => {

@@ -487,6 +487,7 @@ impl App {
     ///
     /// 暂存区视图中按选中的一行所在的组，分别显示暂存的更改和未暂存的更改（见 [`DiffKind`]）。
     pub(in crate::app) fn git_preview_changes(&mut self, path: &Path) {
+        self.make_room_for_editor();
         let kind = self.commit_diff_kind(path);
         // 合并差异视图（`git.combinedDiff`）：滚到这个文件那一段，焦点留在列表里。
         if self.config.git_combined_diff == Some(true) {

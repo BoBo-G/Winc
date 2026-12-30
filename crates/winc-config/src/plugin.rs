@@ -45,7 +45,7 @@ mod when;
 
 pub use arguments::{Flag, MAX_FLAG_ITEMS};
 pub use categories::Category;
-pub use command::{Command, CommandOutput, CommandSave, CommandStdin, MAX_CONFIRM_CHARS};
+pub use command::{Command, CommandOutput, CommandSave, CommandStdin, MAX_CONFIRM_CHARS, Split};
 pub use constraints::{Constraints, TextPattern, Violation, check_global_path};
 pub use debugger::{Debugger, Interpreter};
 pub use dialogs::{

@@ -6,7 +6,7 @@
 
 use winc_core::Lines;
 
-use super::{Shared, Vim, Visual, VisualKind};
+use super::{Shared, Vim, Visual, VisualKind, helix::Filter};
 use crate::command::{Mode, Motion};
 use crate::host::{Host, Message, Query};
 use crate::key::{Key, Named};
@@ -23,7 +23,7 @@ const MAX_HISTORY: usize = 100;
 /// 一次查找中依次检查的匹配数上限（处）；超过时按找不到处理。
 ///
 /// 取自调参：限制次数很大或同一行上匹配极多时的耗时。
-const MAX_MATCHES: usize = 10_000;
+pub(super) const MAX_MATCHES: usize = 10_000;
 
 /// 查找之后光标相对匹配的偏移。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -59,6 +59,8 @@ pub enum Prompt {
     },
     /// 命令行；预填的文本见 [`Vim::prompt_prefill`]。
     Command,
+    /// Helix 键位按匹配改动选区的模式。
+    Filter(Filter),
 }
 
 /// 等待输入期间保存的状态。
@@ -166,24 +168,35 @@ fn key<H: Host>(host: &H, found: (usize, usize), by_end: bool) -> usize {
     }
 }
 
-/// 返回起点不小于 `from`（`forward` 为真）或小于 `from` 的最近一处匹配；起点不在字素边界上，
-/// 或以字面字符结尾而终点不在字素边界上的匹配不算（组合字符属于其前的字符）。
+/// 返回起点不小于 `from`（`forward` 为真）或小于 `from` 的最近一处匹配。起点不在字素边界上，
+/// 以字面字符结尾而终点不在字素边界上（组合字符属于其前的字符），或 `accept` 返回假的匹配不算。
+pub(super) fn find_where<H: Host>(
+    host: &mut H,
+    query: &Query,
+    from: usize,
+    forward: bool,
+    accept: impl Fn(&H, (usize, usize)) -> bool,
+) -> Option<(usize, usize)> {
+    let mut from = from;
+    for _ in 0..MAX_MATCHES {
+        let found = host.find(query, from, forward)?;
+        let boundary = |pos: usize| winc_core::movement::snap_to_grapheme(host.text(), pos) == pos;
+        if boundary(found.0) && (!query.ends_literal || boundary(found.1)) && accept(host, found) {
+            return Some(found);
+        }
+        from = if forward { found.0 + 1 } else { found.0 };
+    }
+    None
+}
+
+/// 返回起点不小于 `from`（`forward` 为真）或小于 `from` 的最近一处匹配，条件见 [`find_where`]。
 fn find<H: Host>(
     host: &mut H,
     query: &Query,
     from: usize,
     forward: bool,
 ) -> Option<(usize, usize)> {
-    let mut from = from;
-    for _ in 0..MAX_MATCHES {
-        let found = host.find(query, from, forward)?;
-        let boundary = |pos: usize| winc_core::movement::snap_to_grapheme(host.text(), pos) == pos;
-        if boundary(found.0) && (!query.ends_literal || boundary(found.1)) {
-            return Some(found);
-        }
-        from = if forward { found.0 + 1 } else { found.0 };
-    }
-    None
+    find_where(host, query, from, forward, |_, _| true)
 }
 
 /// 返回位置在 `at` 之后（`forward` 为真）或之前最近的一处匹配；`wrap` 为真时到达文本的一端
@@ -198,22 +211,16 @@ fn step<H: Host>(
 ) -> Option<(usize, usize)> {
     let end = host.text().end_pos();
     if forward {
-        let mut from = if by_end {
+        let from = if by_end {
             let text = host.text();
             text.line_start(text::line_of(text, at))
         } else {
             at + 1
         };
-        for _ in 0..MAX_MATCHES {
-            let Some(found) = find(host, query, from, true) else {
-                break;
-            };
-            if key(host, found, by_end) > at {
-                return Some(found);
-            }
-            from = found.0 + 1;
-        }
-        return wrap.then(|| find(host, query, 0, true)).flatten();
+        return find_where(host, query, from, true, |host, found| {
+            key(host, found, by_end) > at
+        })
+        .or_else(|| wrap.then(|| find(host, query, 0, true)).flatten());
     }
     if let Some(found) = find(host, query, at, false) {
         if !by_end || key(host, found, true) < at {
@@ -256,7 +263,7 @@ impl Shared {
     }
 
     /// 把 `text` 记入查找历史；已有相同的一条时移到最后。
-    fn remember_search(&mut self, text: &str) {
+    pub(super) fn remember_search(&mut self, text: &str) {
         if text.is_empty() {
             return;
         }
@@ -331,6 +338,9 @@ impl Vim {
         if self.cmdline {
             return Some(Prompt::Command);
         }
+        if let Some(asking) = &self.helix.asking {
+            return Some(asking.prompt);
+        }
         self.prompt.map(|pending| Prompt::Search {
             forward: pending.forward,
         })
@@ -402,12 +412,15 @@ impl Vim {
 
     /// 输入过程中调用：把光标移到 `text` 的第一处匹配上；没有匹配时回到输入开始时的位置。
     pub fn prompt_preview(&mut self, shared: &Shared, host: &mut impl Host, text: &str) {
-        let Some(pending) = self.prompt else {
-            return;
-        };
         if !shared.options.incsearch {
             return;
         }
+        if self.helix.on {
+            return self.helix_preview(host, text);
+        }
+        let Some(pending) = self.prompt else {
+            return;
+        };
         let separator = if pending.forward { '/' } else { '?' };
         let (pattern, _) = split(text, separator);
         let found = (!pattern.is_empty())
@@ -435,8 +448,11 @@ impl Vim {
 
     /// 放弃输入：光标回到输入开始时的位置，命令不执行。
     pub fn prompt_cancel(&mut self, host: &mut impl Host) {
-        if self.prompt.is_some() || self.cmdline {
+        if self.prompt().is_some() {
             self.record_line(None);
+        }
+        if let Some(asking) = self.helix.asking.take() {
+            self.helix_restore(host, &asking);
         }
         self.cmdline = false;
         self.line.clear();
@@ -448,6 +464,7 @@ impl Vim {
     /// 放弃输入，光标留在当前的位置；输入框被其他操作关闭时调用。
     pub fn prompt_abandon(&mut self) {
         self.prompt = None;
+        self.helix.asking = None;
         self.cmdline = false;
         self.line.clear();
     }
@@ -500,6 +517,9 @@ impl Vim {
             self.command_line(shared, host, text);
             self.resume_if_done(host);
             return;
+        }
+        if self.helix.on {
+            return self.helix_submit(shared, host, text);
         }
         let Some(pending) = self.prompt.take() else {
             return;
@@ -703,22 +723,15 @@ impl Vim {
     ) -> Option<(usize, usize)> {
         let (query, _) = shared.query(host)?;
         let end = host.text().end_pos();
-        let mut found = None;
+        let mut found;
         if forward {
             let at = if extending { cursor + 1 } else { cursor };
             let text = host.text();
-            let mut from = text.line_start(text::line_of(text, at));
-            for _ in 0..MAX_MATCHES {
-                let Some(next) = find(host, &query, from, true) else {
-                    break;
-                };
-                if key(host, next, true) >= at {
-                    found = Some(next);
-                    break;
-                }
-                from = next.0 + 1;
-            }
-            found = found.or_else(|| find(host, &query, 0, true));
+            let from = text.line_start(text::line_of(text, at));
+            found = find_where(host, &query, from, true, |host, found| {
+                key(host, found, true) >= at
+            })
+            .or_else(|| find(host, &query, 0, true));
         } else {
             let at = if extending { cursor } else { cursor + 1 };
             found = host

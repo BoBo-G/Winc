@@ -175,8 +175,13 @@ fn used_before(config: &Config, state: &State, recent: impl Fn(&str) -> bool) ->
                 .any(|id| set(id) || !off(id) && (served || auto && recent(id)));
         let debug = config.debug_enabled == Some(true)
             && official.debugger.is_some_and(|debugger| {
-                debugger.languages.iter().any(|id| recent(id))
-                    || !debugger.native && adapters.contains(debugger.name)
+                debugger.languages.iter().any(|id| {
+                    recent(id)
+                        && config
+                            .debug_languages
+                            .get(*id)
+                            .is_none_or(|name| name == debugger.name)
+                }) || !debugger.native && adapters.contains(debugger.name)
             });
         lsp || debug
     };

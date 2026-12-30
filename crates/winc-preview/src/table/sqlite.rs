@@ -8,8 +8,10 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::Write as _;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use winc_backend::fs::{self, Metadata};
 use winc_i18n::t;
 
 use super::{ColumnHeader, MAX_COLUMNS, MAX_FILE, MAX_ROWS, Rows, Sheet, Table};
@@ -22,6 +24,8 @@ use ddl::parse_create_table;
 const MAGIC: &[u8; 16] = b"SQLite format 3\0";
 /// WAL 文件头长度（字节）。
 const WAL_HEADER_LEN: usize = 32;
+/// SQLite 3 的 WAL 文件格式版本。
+const WAL_VERSION: u32 = 3_007_000;
 /// WAL 每帧的帧头长度（字节）。
 const WAL_FRAME_HEADER_LEN: usize = 24;
 /// WAL 魔数：校验和按小端 32 位字计算。
@@ -57,7 +61,8 @@ struct Pager<'a> {
 
 impl<'a> Pager<'a> {
     fn open(db: &'a [u8], wal: Option<&'a [u8]>) -> Result<Self, String> {
-        if db.is_empty() && wal.is_none_or(<[u8]>::is_empty) {
+        let wal = wal.filter(|w| !w.is_empty());
+        if db.is_empty() && wal.is_none() {
             return Err(t!("preview-sqlite-no-tables").to_owned());
         }
         let page_size = if db.len() >= 100 {
@@ -65,15 +70,16 @@ impl<'a> Pager<'a> {
                 return Err(invalid());
             }
             decode_page_size(u16_be(db, 16)?)?
-        } else if let Some(wal) = wal.filter(|w| w.len() >= WAL_HEADER_LEN) {
-            let size = u32_be(wal, 8)? as usize;
-            validate_page_size(size)?
+        } else if let Some(wal) = wal {
+            u32_be(wal, 8)
+                .and_then(|size| validate_page_size(size as usize))
+                .map_err(|_| invalid_wal())?
         } else {
             return Err(invalid());
         };
 
         let (wal_pages, wal_db_pages) = match wal {
-            Some(wal) => parse_wal(wal, page_size),
+            Some(wal) => parse_wal(wal, page_size)?,
             None => (HashMap::new(), 0),
         };
 
@@ -187,19 +193,94 @@ impl<'a> Pager<'a> {
     }
 }
 
-/// 从磁盘路径 `path` 读取 SQLite 3 数据库（自动尝试读取同目录 `<path>-wal`）。
+/// 读取数据库与同目录的 `-wal` 日志。已提交的内容可能只存在于日志中，无法读取时停止预览。
 pub(super) fn load(path: &Path) -> Result<Table, String> {
-    let metadata = winc_backend::fs::metadata(path).map_err(|e| e.to_string())?;
-    if metadata.len > MAX_FILE {
+    // 同一别名重连后即使文件信息恰好相同，也不能沿用旧连接的内容。
+    let at = winc_backend::locate(path);
+    let connection = || {
+        at.as_ref()
+            .and_then(|at| winc_backend::remote::connection_state(&at.target))
+            .map(|(id, _)| id)
+    };
+    let session = connection();
+    let before = versions(path)?;
+    if before.main.len > MAX_FILE {
         return Err(t!("preview-table-too-large").to_owned());
     }
-    let db = winc_backend::fs::read(path).map_err(|e| e.to_string())?;
-    let wal_path = sidecar_path(path, "-wal");
-    let wal = winc_backend::fs::metadata(&wal_path)
-        .ok()
-        .filter(|m| m.len > 0 && m.len <= MAX_FILE)
-        .and_then(|_| winc_backend::fs::read(&wal_path).ok());
+    if before.log.is_some_and(|m| m.len > MAX_FILE) {
+        return Err(t!("preview-sqlite-wal-too-large", limit = MAX_FILE >> 20));
+    }
+    let db = read_file(&before.path, before.main).map_err(|e| e.to_string())?;
+    let wal = match before.log {
+        None => None,
+        Some(m) if m.is_file() && m.len == 0 => None,
+        Some(m) => Some(read_file(&sidecar_path(&before.path, "-wal"), m).map_err(wal_error)?),
+    };
+    // 预览不持有 SQLite 读锁。读取期间可能发生提交、日志回写或轮换，丢弃可检测到的混合版本。
+    if versions(path)? != before || connection() != session {
+        return Err(t!("preview-sqlite-changed").to_owned());
+    }
     read_with_wal(&db, wal.as_deref())
+}
+
+/// 即使主库的两个名字指向同一 inode，旁边的日志也可能不同。
+#[derive(Debug, PartialEq, Eq)]
+struct Versions {
+    path: PathBuf,
+    main: Metadata,
+    log: Option<Metadata>,
+}
+
+/// 远端使用服务端解析的真实路径，不在本机解释远端的相对链接或绝对路径。
+fn resolve_main(path: &Path) -> io::Result<(PathBuf, Metadata)> {
+    if winc_backend::is_remote(path) {
+        let file = fs::open_for_ranges(path)?;
+        let real = file.remote_source().ok_or(io::ErrorKind::InvalidData)?;
+        Ok((real, file.metadata))
+    } else {
+        let real = fs::resolve_nested(path)?;
+        winc_backend::ensure_local(&real)?;
+        let main = fs::metadata(&real)?;
+        Ok((real, main))
+    }
+}
+
+/// 普通文件仍一次查询两个路径。只有日志目录项确实不存在时才允许缺省。
+fn versions(path: &Path) -> Result<Versions, String> {
+    let mut wal_path = sidecar_path(path, "-wal");
+    let [db, mut wal]: [_; 2] = fs::symlink_metadata_many(&[path, &wal_path])
+        .try_into()
+        .map_err(|_| t!("preview-sqlite-changed").to_owned())?;
+    let main = db.map_err(|e| e.to_string())?;
+    let (path, main) = if main.is_symlink() {
+        let (real, main) = resolve_main(path).map_err(|e| e.to_string())?;
+        wal_path = sidecar_path(&real, "-wal");
+        wal = fs::symlink_metadata(&wal_path);
+        (real, main)
+    } else {
+        (path.to_owned(), main)
+    };
+    let log = match wal {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Ok(m) if m.is_symlink() => Some(fs::metadata(wal_path).map_err(wal_error)?),
+        found => Some(found.map_err(wal_error)?),
+    };
+    Ok(Versions { path, main, log })
+}
+
+fn wal_error(error: io::Error) -> String {
+    t!("preview-sqlite-wal-unreadable", error = error.to_string())
+}
+
+/// 只读取预先检查过的字节数。文件继续增长时，内存占用仍受原长度限制。
+fn read_file(path: &Path, expected: Metadata) -> io::Result<Vec<u8>> {
+    let mut file = fs::open(path, 0)?;
+    if file.metadata != expected {
+        return Err(io::Error::other(t!("preview-sqlite-changed")));
+    }
+    let mut bytes = vec![0; expected.len as usize];
+    file.reader()?.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// 从内存中的 SQLite 3 数据库字节和可选 WAL 日志字节读取各张表。
@@ -222,36 +303,27 @@ fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// 解析 WAL 文件，返回已提交帧的最新页映射 `(page_no -> offset)` 以及最后一次提交后的总页数。
-fn parse_wal(wal: &[u8], page_size: usize) -> (HashMap<u32, usize>, u32) {
+fn invalid_wal() -> String {
+    t!("preview-sqlite-wal-invalid").to_owned()
+}
+
+/// 非空日志的头必须可信。尾部可能尚未写完或来自上一轮日志，只取最后一次有效提交。
+fn parse_wal(wal: &[u8], page_size: usize) -> Result<(HashMap<u32, usize>, u32), String> {
     if wal.len() < WAL_HEADER_LEN {
-        return (HashMap::new(), 0);
+        return Err(invalid_wal());
     }
-    let Ok(magic) = u32_be(wal, 0) else {
-        return (HashMap::new(), 0);
-    };
-    let big_endian = match magic {
+    let big_endian = match u32_be(wal, 0)? {
         WAL_MAGIC_LE => false,
         WAL_MAGIC_BE => true,
-        _ => return (HashMap::new(), 0),
+        _ => return Err(invalid_wal()),
     };
-    let Ok(wal_page_size) = u32_be(wal, 8) else {
-        return (HashMap::new(), 0);
-    };
-    if wal_page_size as usize != page_size {
-        return (HashMap::new(), 0);
+    if u32_be(wal, 4)? != WAL_VERSION || u32_be(wal, 8)? as usize != page_size {
+        return Err(invalid_wal());
     }
-    let (Ok(salt1), Ok(salt2), Ok(hs0), Ok(hs1)) = (
-        u32_be(wal, 16),
-        u32_be(wal, 20),
-        u32_be(wal, 24),
-        u32_be(wal, 28),
-    ) else {
-        return (HashMap::new(), 0);
-    };
+    let (salt1, salt2) = (u32_be(wal, 16)?, u32_be(wal, 20)?);
     let mut cksum = wal_checksum(&wal[0..24], (0, 0), big_endian);
-    if cksum != (hs0, hs1) {
-        return (HashMap::new(), 0);
+    if cksum != (u32_be(wal, 24)?, u32_be(wal, 28)?) {
+        return Err(invalid_wal());
     }
 
     let frame_size = WAL_FRAME_HEADER_LEN + page_size;
@@ -289,7 +361,7 @@ fn parse_wal(wal: &[u8], page_size: usize) -> (HashMap<u32, usize>, u32) {
         offset += frame_size;
     }
 
-    (committed, db_pages)
+    Ok((committed, db_pages))
 }
 
 fn wal_checksum(data: &[u8], (mut s0, mut s1): (u32, u32), big_endian: bool) -> (u32, u32) {
@@ -904,6 +976,168 @@ mod tests {
             wal.extend_from_slice(page_bytes);
         }
         wal
+    }
+
+    fn value_page(value: i64) -> Vec<u8> {
+        let record = encode_record(&[TestVal::Int(value)]);
+        build_leaf_page(512, 0, 0x0D, &[table_cell(1, &record)])
+    }
+
+    fn old_database() -> Vec<u8> {
+        let schema = encode_record(&[
+            TestVal::Text("table"),
+            TestVal::Text("items"),
+            TestVal::Text("items"),
+            TestVal::Int(2),
+            TestVal::Text("CREATE TABLE items (value INTEGER)"),
+        ]);
+        let mut db = build_leaf_page(512, 100, 0x0D, &[table_cell(1, &schema)]);
+        write_db_header(&mut db, 512, 2);
+        db.extend(value_page(0));
+        db
+    }
+
+    #[test]
+    fn an_invalid_wal_header_cannot_fall_back_to_the_old_database() {
+        let db = old_database();
+        let wal = build_wal(512, &[(2, 2, &value_page(9))]);
+        for len in [1, 16, WAL_HEADER_LEN - 1] {
+            assert_eq!(
+                read_with_wal(&db, Some(&wal[..len])).unwrap_err(),
+                invalid_wal()
+            );
+        }
+        for offset in [0, 4, 8, 24] {
+            let mut broken = wal.clone();
+            broken[offset] ^= 1;
+            if offset < 24 {
+                let (a, b) = wal_checksum(&broken[..24], (0, 0), false);
+                broken[24..28].copy_from_slice(&a.to_be_bytes());
+                broken[28..32].copy_from_slice(&b.to_be_bytes());
+            }
+            assert_eq!(
+                read_with_wal(&db, Some(&broken)).unwrap_err(),
+                invalid_wal()
+            );
+        }
+    }
+
+    #[test]
+    fn empty_logs_and_incomplete_trailing_frames_keep_the_last_commit() {
+        let db = old_database();
+        let wal = build_wal(512, &[(2, 2, &value_page(9)), (2, 2, &value_page(11))]);
+        let value = |bytes: &[u8]| {
+            read_with_wal(&db, Some(bytes)).unwrap().sheets[0]
+                .cell(0, 0)
+                .to_owned()
+        };
+        assert_eq!(value(&[]), "0");
+        assert_eq!(value(&wal[..WAL_HEADER_LEN]), "0");
+        assert_eq!(value(&wal[..wal.len() - 1]), "9");
+        let mut damaged = wal;
+        *damaged.last_mut().unwrap() ^= 1;
+        assert_eq!(value(&damaged), "9");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_and_remote_database_links_use_the_targets_wal() {
+        use std::fs;
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        use winc_backend::{Target, remote, virtual_path};
+
+        let dir = std::env::temp_dir().join(format!("winc-preview-link-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let real = dir.join("data.db");
+        let link = dir.join("alias.db");
+        fs::write(&real, old_database()).unwrap();
+        symlink("data.db", &link).unwrap();
+        fs::write(
+            sidecar_path(&real, "-wal"),
+            build_wal(512, &[(2, 2, &value_page(9))]),
+        )
+        .unwrap();
+        // 别名旁即使有格式正确的日志，也不属于被打开的数据库。
+        fs::write(
+            sidecar_path(&link, "-wal"),
+            build_wal(512, &[(2, 2, &value_page(7))]),
+        )
+        .unwrap();
+        let target = Target::new("preview-sqlite-link").unwrap();
+        let (requests, output) = io::pipe().unwrap();
+        let (input, replies) = io::pipe().unwrap();
+        std::thread::spawn(move || {
+            let _ = remote::serve(requests, replies);
+        });
+        remote::register(
+            target.clone(),
+            remote::Connection::over(input, output).unwrap(),
+        );
+        let remote_path = |path: &Path| virtual_path(&target, path.as_os_str().as_bytes());
+        // 常规小库和日志仍只需两次批量检查和两次打开。
+        let sent = remote::requests(&target);
+        assert_eq!(load(&remote_path(&real)).unwrap().sheets[0].cell(0, 0), "9");
+        assert_eq!(remote::requests(&target) - sent, 4);
+        let paths = [link.clone(), remote_path(&link)];
+        for path in &paths {
+            assert_eq!(load(path).unwrap().sheets[0].cell(0, 0), "9");
+        }
+
+        // 主库和日志均使用硬链接，前后文件信息完全相同，也必须发现别名已改指其他路径。
+        let other = dir.join("other.db");
+        fs::hard_link(&real, &other).unwrap();
+        fs::hard_link(sidecar_path(&real, "-wal"), sidecar_path(&other, "-wal")).unwrap();
+        let before = paths.each_ref().map(|path| versions(path).unwrap());
+        fs::remove_file(&link).unwrap();
+        symlink("other.db", &link).unwrap();
+        for (path, old) in paths.iter().zip(before) {
+            let now = versions(path).unwrap();
+            assert_eq!((now.main, now.log), (old.main, old.log));
+            assert_ne!(now, old);
+        }
+
+        fs::write(sidecar_path(&other, "-wal"), [0; 16]).unwrap();
+        for path in &paths {
+            assert_eq!(load(path).unwrap_err(), invalid_wal());
+        }
+        remote::disconnect(&target);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 主库保留旧值，只有 WAL 包含最新提交。日志过大或无法读取时不能显示主库中的值。
+    #[test]
+    fn a_present_wal_must_not_be_silently_skipped() {
+        use std::fs;
+
+        let dir = std::env::temp_dir().join(format!("winc-preview-wal-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("data.db");
+        let wal = sidecar_path(&path, "-wal");
+        fs::write(&path, old_database()).unwrap();
+        let value = || load(&path).unwrap().sheets[0].cell(0, 0).to_owned();
+        assert_eq!(value(), "0");
+        fs::write(&wal, []).unwrap();
+        assert_eq!(value(), "0");
+        fs::write(&wal, build_wal(512, &[(2, 2, &value_page(4095))])).unwrap();
+        assert_eq!(value(), "4095");
+
+        let file = fs::File::options().write(true).open(&wal).unwrap();
+        file.set_len(MAX_FILE + 1).unwrap();
+        drop(file);
+        assert_eq!(
+            load(&path).unwrap_err(),
+            t!("preview-sqlite-wal-too-large", limit = MAX_FILE >> 20)
+        );
+        fs::remove_file(&wal).unwrap();
+        fs::create_dir(&wal).unwrap();
+        assert!(load(&path).unwrap_err().contains("WAL"));
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&wal).unwrap();
+            std::os::unix::fs::symlink("missing", &wal).unwrap();
+            assert!(load(&path).unwrap_err().contains("WAL"));
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

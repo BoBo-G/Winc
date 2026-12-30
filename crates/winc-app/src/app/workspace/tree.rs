@@ -3,12 +3,27 @@
 //! 拖动项目见 `tree_drag.rs`，工具栏按钮的收起动画见 `tool_fold.rs`；滚动时固定在顶部的各级目录
 //! 由 [`StickyRow`] 描述。
 
+use winc_backend::remote::Session as RemoteSession;
+use winc_editor::Workspace;
 use winc_editor::editorconfig::{self, FileConfig};
-use winc_editor::{EXPAND_DIRS, Workspace};
 use winc_i18n::t;
 
 use super::*;
 use winc_layout::tree_row_slot;
+
+/// 后台目录读好后要执行的操作。行号会随目录内容变化，按路径找到要操作的行。
+pub(super) enum AfterFetch {
+    Expand { path: PathBuf, recursive: bool },
+    ExpandAll,
+    Reveal(PathBuf),
+}
+
+/// 新建文件或目录后的路径。拖入远端另存时，保留新文件所属的会话和版本。
+type CreatedEntry = (
+    PathBuf,
+    Option<(RemoteSession, winc_backend::fs::Metadata)>,
+    FileConfig,
+);
 
 /// 文件树中正在输入名字的那一行：新建文件或目录，或给已有的项改名。
 pub struct NameInput {
@@ -164,7 +179,7 @@ impl App {
         let Some(session) = self.current_session() else {
             return;
         };
-        let sections = session.sections.clone();
+        let (sections, panel) = (session.sections.clone(), session.panel.clone());
         let (hidden, outline_open) = (session.sidebar_hidden, session.outline_open);
         if hidden {
             self.panels.sidebar.visible = false;
@@ -172,6 +187,7 @@ impl App {
         }
         self.panels.outline.restore(outline_open);
         self.panels.sections.restore(&sections);
+        self.restore_panel_session(panel);
     }
 
     /// 焦点是否在侧栏里（文件树、搜索面板、提交视图或插件的侧栏页面）。
@@ -212,14 +228,17 @@ impl App {
         if entry.kind != EntryKind::Dir || entry.expanded == expanding {
             return;
         }
+        self.panels.tree.scans.cancel_expand_all();
         // 还没有读过的目录先在后台读好再展开：它可能很大，或在很慢的磁盘上。
         if let Some(fetch) = ws.fetch_to_expand(index, false).filter(|_| expanding) {
             let path = entry.path.clone();
-            return self.fetch_dirs_then(fetch, move |app, _| {
-                if let Some(row) = app.collapsed_row(&path) {
-                    app.change_dir(row, true, |ws| ws.toggle(row));
-                }
-            });
+            return self.fetch_dirs_then(
+                fetch,
+                AfterFetch::Expand {
+                    path,
+                    recursive: false,
+                },
+            );
         }
         self.change_dir(index, expanding, |ws| ws.toggle(index));
     }
@@ -246,6 +265,7 @@ impl App {
         if entry.kind != EntryKind::Dir {
             return;
         }
+        self.panels.tree.scans.cancel_expand_all();
         if entry.expanded {
             return self.change_dir(index, false, |ws| ws.collapse_recursively(index));
         }
@@ -255,15 +275,40 @@ impl App {
         let Some(fetch) = workspace.and_then(|ws| ws.fetch_to_expand(index, true)) else {
             return;
         };
-        self.fetch_dirs_then(fetch, move |app, expansion| {
-            let Some(row) = app.collapsed_row(&path) else {
-                return;
-            };
-            app.change_dir(row, true, |ws| ws.expand_dirs(row, expansion.dirs));
-            if expansion.limited {
-                app.flash(t!("workspace-tree-expand-limit", count = EXPAND_DIRS));
+        self.fetch_dirs_then(
+            fetch,
+            AfterFetch::Expand {
+                path,
+                recursive: true,
+            },
+        );
+    }
+
+    /// 只执行发起读取时指定的动作，不在结果返回时再次切换展开状态。
+    pub(super) fn finish_dir_fetch(
+        &mut self,
+        action: AfterFetch,
+        expansion: winc_editor::Expansion,
+    ) {
+        match action {
+            AfterFetch::Expand { path, recursive } => {
+                let Some(row) = self.collapsed_row(&path) else {
+                    return;
+                };
+                self.change_dir(row, true, |ws| {
+                    if recursive {
+                        ws.expand_dirs(row, expansion.dirs);
+                    } else {
+                        ws.toggle(row);
+                    }
+                });
             }
-        });
+            AfterFetch::ExpandAll => self.set_all_dirs(Some(expansion.dirs)),
+            AfterFetch::Reveal(path) => self.reveal_now(&path),
+        }
+        if expansion.limited {
+            self.flash(t!("workspace-tree-expand-limit"));
+        }
     }
 
     /// 用 `change` 展开（`expanding` 为真）或收起第 `index` 行的目录，播放子行露出或收起的动画。
@@ -313,6 +358,7 @@ impl App {
 
     /// 让文件树按当前视图状态显示或隐藏以 `.` 开头的隐藏文件与目录。
     pub(in crate::app) fn apply_hidden_files(&mut self) {
+        self.panels.tree.scans.cancel_expansions();
         let hide = self.state.hide_hidden_files;
         if let Some(ws) = &mut self.editor.workspace {
             ws.set_hide_hidden(hide);
@@ -813,20 +859,10 @@ impl App {
 
     /// 同 [`Self::reveal_path`]，选中之后在目录 `new_file` 中新建文件。
     fn reveal_path_then(&mut self, path: &Path, new_file: Option<PathBuf>) {
-        let reveal = self.next_reveal();
-        if let Some(dir) = new_file {
-            self.new_file_once_revealed(dir);
-        }
+        self.panels.tree.scans.begin_reveal(new_file);
         let workspace = self.editor.workspace.as_ref();
         match workspace.and_then(|ws| ws.fetch_to_reveal(path)) {
-            Some(fetch) => {
-                let path = path.to_path_buf();
-                self.fetch_dirs_then(fetch, move |app, _| {
-                    if app.is_latest_reveal(reveal) {
-                        app.reveal_now(&path);
-                    }
-                });
-            }
+            Some(fetch) => self.fetch_dirs_then(fetch, AfterFetch::Reveal(path.to_path_buf())),
             None => self.reveal_now(path),
         }
     }
@@ -1110,19 +1146,26 @@ impl App {
             Some(_) => EntryKind::File,
             None => entry.kind,
         };
-        let saves = entry.save.is_some();
+        let remote_save = (entry.save.is_some() && winc_backend::is_remote(&dir))
+            .then(|| RemoteSession::for_path(&dir));
         let create = move || {
+            if let Some(session) = remote_save {
+                let session = session?;
+                let path = winc_editor::new_entry_path(&root, &dir, &name)?;
+                let found = session
+                    .create_empty_file(&path)
+                    .map_err(|e| match e.kind() {
+                        std::io::ErrorKind::AlreadyExists => {
+                            std::io::Error::new(e.kind(), t!("workspace-tree-name-taken"))
+                        }
+                        _ => e,
+                    })?;
+                let config = editorconfig::lookup(&path);
+                return Ok((path, Some((session, found)), config));
+            }
             let contents = contents.as_deref().unwrap_or(&[]);
             let path = winc_editor::create_at(&root, &dir, &name, kind, contents)?;
-            // 远端的文件由后台的保存写入文档的内容，保存之前要核对文件的信息并取得适用的设置。
-            let (found, config) = match saves && winc_backend::is_remote(&path) {
-                true => (
-                    winc_backend::fs::metadata(&path).ok(),
-                    editorconfig::lookup(&path),
-                ),
-                false => Default::default(),
-            };
-            Ok((path, found, config))
+            Ok((path, None, FileConfig::default()))
         };
         let at = entry.dir.clone();
         self.file_work(&at, create, move |app, created| {
@@ -1135,7 +1178,7 @@ impl App {
         &mut self,
         mut entry: NameInput,
         input: &str,
-        created: std::io::Result<(PathBuf, Option<winc_backend::fs::Metadata>, FileConfig)>,
+        created: std::io::Result<CreatedEntry>,
     ) {
         match created {
             Ok((path, found, config)) => {
@@ -1160,9 +1203,11 @@ impl App {
                 let activate = self.panels.name_input.is_none() && self.bars.goto_input.is_none();
                 if let Some(id) = entry.save {
                     // 新建的空文件由文档的内容写入：新建时已确认名字没有被占用。
-                    let saved = match winc_backend::is_remote(&path) {
-                        true => self.save_to_remote(id, path.clone(), found.as_ref(), config),
-                        false => self.save_document(id, Some(path.clone())),
+                    let saved = match found {
+                        Some((session, metadata)) => {
+                            self.save_to_remote(id, path.clone(), session, Some(&metadata), config)
+                        }
+                        None => self.save_document(id, Some(path.clone())),
                     };
                     if saved
                         && activate
@@ -1208,6 +1253,38 @@ impl App {
         );
     }
 
+    /// 收起和展开共用一个位置。后台正在展开时仍可点击收起，空树保留默认按钮。
+    pub(crate) fn tree_tool(&self, tool: TreeTool) -> TreeTool {
+        if tool == TreeTool::CollapseAll
+            && !self.panels.tree.scans.expanding_all()
+            && self
+                .editor
+                .workspace
+                .as_ref()
+                .is_some_and(Workspace::all_collapsed)
+        {
+            TreeTool::ExpandAll
+        } else {
+            tool
+        }
+    }
+
+    /// 一次更新全部目录，`None` 表示收起。旧动画和链接目录的监视与新行同步。
+    fn set_all_dirs(&mut self, expand: Option<Vec<PathBuf>>) {
+        let Some(ws) = &mut self.editor.workspace else {
+            return;
+        };
+        match expand {
+            Some(dirs) => ws.expand_all(dirs),
+            None => ws.collapse_all(),
+        }
+        self.panels.tree.motion = None;
+        self.panels.tree.scroll = 0.0;
+        self.panels.tree.scroll_x = 0.0;
+        self.watch_extra_folders();
+        self.request_redraw();
+    }
+
     /// 执行文件树工具栏上的工具 `tool`。
     pub(in crate::app) fn run_tree_tool(&mut self, tool: TreeTool) {
         match tool {
@@ -1218,12 +1295,18 @@ impl App {
                 self.picker_invalidate();
             }
             TreeTool::CollapseAll => {
-                if let Some(ws) = &mut self.editor.workspace {
-                    ws.collapse_all();
-                    self.panels.tree.motion = None;
-                    self.panels.tree.scroll = 0.0;
-                    self.panels.tree.scroll_x = 0.0;
-                }
+                self.panels.tree.scans.cancel_fetches();
+                self.set_all_dirs(None);
+            }
+            TreeTool::ExpandAll => {
+                self.panels.tree.scans.cancel_expansions();
+                let Some(ws) = &self.editor.workspace else {
+                    return;
+                };
+                let Some(fetch) = ws.fetch_to_expand_all() else {
+                    return self.set_all_dirs(Some(Vec::new()));
+                };
+                self.fetch_dirs_then(fetch, AfterFetch::ExpandAll);
             }
             TreeTool::Locate => self.locate_active_in_tree(),
         }

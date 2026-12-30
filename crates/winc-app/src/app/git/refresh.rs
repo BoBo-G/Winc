@@ -53,6 +53,17 @@ impl App {
         self.git.recheck_due
     }
 
+    /// 安排一次合并节流后的后台刷新；无窗口环境（单元测试）直接同步触发，避免测试等待定时器。
+    pub(in crate::app) fn schedule_git_refresh(&mut self) {
+        if self.window.handle.is_none() {
+            self.git_refresh_status();
+            return;
+        }
+        if self.git.refresh_due.is_none() || self.git.running.is_some() {
+            self.git.refresh_due = Some(Instant::now() + super::WATCH_COALESCE);
+        }
+    }
+
     /// 驱动文件监视合并刷新（`refresh_due`）与后台日志重拉合并（`log_reload_due`）。
     ///
     /// 当用户正在执行分支切换/合并/变基（`git.branch.running`）或暂存操作时，推迟后台刷新，
@@ -77,17 +88,20 @@ impl App {
                 next = Some(due);
             }
         }
-        if let Some((due, _)) = &self.git.summaries_due {
+        if let Some((due, ..)) = &self.git.summaries_due {
             if now < *due {
                 next = Some(next.map_or(*due, |n| n.min(*due)));
-            } else if let Some((_, changed)) = self.git.summaries_due.take() {
-                let others = self
+            } else if let Some((_, changed, refs)) = self.git.summaries_due.take() {
+                let others: Vec<_> = self
                     .git
                     .repositories
                     .iter()
                     .filter(|r| Some(*r) != self.git.root.as_ref() && changed.contains(*r))
                     .cloned()
                     .collect();
+                if refs {
+                    self.update_log_ref_trees(&others);
+                }
                 self.git_reread_summaries(others);
             }
         }
@@ -161,6 +175,7 @@ impl App {
                 unwatched.push(repo.clone());
             }
         }
+        self.update_log_ref_trees(&unwatched);
         self.git_reread_summaries(unwatched);
     }
 }

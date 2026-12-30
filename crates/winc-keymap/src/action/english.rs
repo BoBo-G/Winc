@@ -366,6 +366,7 @@ impl Action {
             ShowDebugPanel => "Show Debug Panel",
             SendHttpRequest => "Rest Client: Send Request",
             ClearTerminal => "Terminal: Clear",
+            TerminalRecentDirs => "Terminal: Go to Recent Directory",
             TerminalCopy => "Terminal: Copy",
             TerminalPaste => "Terminal: Paste",
             NewTerminal => "New Terminal",

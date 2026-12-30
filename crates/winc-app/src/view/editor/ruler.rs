@@ -1,6 +1,8 @@
 //! 滚动条上的标注，以及选中文字在文件中和屏幕上的其他出现。
 
 use super::*;
+use std::collections::hash_map::Entry;
+use winc_editor::panes::PaneId;
 use winc_layout::hscrollbar_thumb;
 
 /// 绘制编辑区的滚动条，同时是概览标尺。
@@ -20,19 +22,18 @@ pub(super) fn draw_editor_scrollbar(app: &mut App, frame: &mut Frame<'_>, index:
     let occurrences = match renamed {
         _ if show_matches => None,
         Some(marks) => Some(Arc::clone(&marks.lines)),
-        None => occurrence_lines(app, index),
+        None => document_occurrences(app, index),
     };
 
     let palette = std::sync::Arc::clone(&app.palette);
 
     let (p, layout) = (&*palette, app.layout);
     let doc = &app.editor.documents[index];
-    let scroll = (doc.scroll_line * f64::from(app.fonts.line_height)) as f32;
     let owner = doc.id.0;
     let total = doc.row_count();
-    let content = editor_content_height(total, layout.editor.h, app.fonts.line_height);
+    let content = app.content_height();
     let track = layout.editor;
-    let ruler = Ruler::new(track, total);
+    let ruler = Ruler::new(track, total, layout.scrollbar_extra);
 
     // Git 改动：标记高度与改动所占的行数成比例，鼠标所指的一处向左加宽 1 逻辑像素。
     // 三栏合并中改动由连接带表示，不再标出与 `HEAD` 的差别。
@@ -84,21 +85,7 @@ pub(super) fn draw_editor_scrollbar(app: &mut App, frame: &mut Frame<'_>, index:
 
     // 滑块半透明，绘制在标记之上：标记密集时仍可辨认滑块的位置。
     let caret = doc.row_of(doc.text().line_of(doc.selection.head));
-    let look = draw_scrollbar(
-        app,
-        frame,
-        ScrollArea::Editor,
-        owner,
-        track,
-        scroll,
-        content,
-    );
-
-    // 光标所在行的标记只是滑块位置的参照，随滑块一起隐藏；其余标记一直显示。
-    if look.opacity > 0.0 {
-        let color = p.ruler_caret.alpha(p.ruler_caret.a * look.opacity);
-        ruler.line(frame, caret, color);
-    }
+    draw_ruler_thumb(app, frame, index, &ruler, track, content, Some(caret));
 
     let max_x = app.text_max_scroll_x();
     let track = app.text_hscroll_track();
@@ -116,6 +103,35 @@ pub(super) fn draw_editor_scrollbar(app: &mut App, frame: &mut Frame<'_>, index:
     }
 }
 
+/// 在概览标记上绘制编辑区的滑块和主光标横线。横线随滑块淡出，其余标记一直显示。
+pub(in crate::view) fn draw_ruler_thumb(
+    app: &mut App,
+    frame: &mut Frame<'_>,
+    index: usize,
+    ruler: &Ruler,
+    track: Rect,
+    content: f32,
+    caret: Option<usize>,
+) {
+    let doc = &app.editor.documents[index];
+    let scroll = app.editor_scroll_pixels(doc.scroll_line);
+    let look = draw_scrollbar(
+        app,
+        frame,
+        ScrollArea::Editor,
+        doc.id.0,
+        track,
+        scroll,
+        content,
+    );
+    if let Some(row) = caret
+        && look.opacity > 0.0
+    {
+        let color = app.palette.ruler_caret;
+        ruler.line(frame, row, color.alpha(color.a * look.opacity));
+    }
+}
+
 /// 返回 `lines`（升序的行号）所在的显示行，跨度不足 `step` 的一组只保留首尾两行。
 ///
 /// `step` 为标尺上 1 逻辑像素对应的显示行数，组内标记必然相连，保留两端即可确定合并后的范围。
@@ -124,80 +140,90 @@ pub(in crate::view) fn sampled_rows<'a>(
     lines: &'a [usize],
     step: usize,
 ) -> impl Iterator<Item = usize> + 'a {
-    let mut i = 0;
-    std::iter::from_fn(move || {
-        let &line = lines.get(i)?;
+    sample_lines(lines, move |line| {
         let row = doc.row_of(line);
         let mut next = doc.line_of_row(row + step.max(1));
         if next <= line {
             next = doc.folds().visible_from(line + 1);
         }
+        (row, next)
+    })
+}
+
+/// `position` 返回标记所在的显示行和下一像素起始的文本行。在密集的标记中跳过同一像素的中间行。
+pub(in crate::view) fn sample_lines(
+    lines: &[usize],
+    mut position: impl FnMut(usize) -> (usize, usize),
+) -> impl Iterator<Item = usize> {
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        let (row, next) = position(*lines.get(i)?);
         i += lines[i + 1..].partition_point(|&l| l < next).max(1);
         Some(row)
     })
 }
 
-/// 滚动条标注的缓存：键为（文档、版本号、查找的词、是否整词），值为该词出现的行号（从 0 起）；
-/// 没有可标注的结果时为 `None`。
-pub(crate) type RulerCache = (
-    (winc_editor::DocumentId, u64, Vec<char>, bool),
-    Option<Arc<[usize]>>,
-);
+/// 每个窗格只保留最近一次选区标注的行号。没有重复出现时 `lines` 为 `None`。
+pub(crate) struct RulerCache {
+    /// 共用原文的树根，以实例区分同一标签中不同的差异侧和文件，大小受 `RULER_SCAN_MAX` 限制。
+    text: ropey::Rope,
+    needle: Vec<char>,
+    lines: Option<Arc<[usize]>>,
+}
 
-/// 返回选中的文本在整个文件中出现的行号（从 0 起）；没有选区、只出现一次时返回 `None`。
-///
-/// 只依据选区，不依据光标所在的词：按光标所在的词标记时，整列标记随光标移动频繁变化，
-/// 光标停在 `self`、`return` 等常见词上时整列布满标记。
-///
-/// 结果按窗格缓存，键为（文档、版本号、查找内容），选区不变时滚动不重新计算。每次修改都需要
-/// 重新搜索整个文件，因此文件超过 [`RULER_SCAN_MAX`] 时不查找。
-fn occurrence_lines(app: &mut App, index: usize) -> Option<Arc<[usize]>> {
+/// 只依据选区，不依据光标所在的词，避免光标在常见词之间移动时整列标记频繁变化。
+fn document_occurrences(app: &mut App, index: usize) -> Option<Arc<[usize]>> {
     let doc = &app.editor.documents[index];
-    if doc
-        .text()
-        .rope()
-        .is_none_or(|rope| rope.len_bytes() > RULER_SCAN_MAX)
-    {
-        return None;
-    }
     if doc.selection.is_empty() {
         return None;
     }
-    let occurrences = Occurrences::of(doc)?;
-    let key = (
-        doc.id,
-        doc.revision,
-        occurrences.needle.clone(),
-        occurrences.whole_word,
-    );
-    let pane = app.editor.panes.focused;
-    if let Some((cached, lines)) = app.caches.ruler_cache.get(&pane)
-        && *cached == key
-    {
-        return lines.clone();
+    occurrence_lines(
+        app.caches.ruler_cache.entry(app.editor.panes.focused),
+        doc.text().rope()?,
+        Occurrences::of(doc)?,
+    )
+}
+
+/// 返回选中文字在 `text` 中出现的行号，只依赖文本和选区，折叠、换行或滚动时不重新搜索。
+pub(in crate::view) fn occurrence_lines(
+    cache: Entry<'_, PaneId, RulerCache>,
+    text: &ropey::Rope,
+    occurrences: Occurrences,
+) -> Option<Arc<[usize]>> {
+    if text.len_bytes() > RULER_SCAN_MAX {
+        return None;
+    }
+    if let Entry::Occupied(entry) = &cache {
+        let cached = entry.get();
+        if cached.text.is_instance(text) && cached.needle == occurrences.needle {
+            return cached.lines.clone();
+        }
     }
 
     let mut lines = Vec::new();
-    let mut count = 0;
-    let mut chars = Vec::new();
+    let mut repeated = false;
     let needle: String = occurrences.needle.iter().collect();
-    doc.text()
-        .visit_lines(0, MAX_LINE_BYTES, |line, _, content| {
-            // 不含查找内容的行无需解码为字符。
-            if !content.contains(&needle) {
-                return ControlFlow::Continue(());
-            }
-            chars.clear();
-            chars.extend(content.chars().take(MAX_LINE_CHARS));
-            let found = occurrences.find(&chars).count();
-            if found > 0 {
-                count += found;
-                lines.push(line);
-            }
-            ControlFlow::Continue(())
-        });
-    let lines: Option<Arc<[usize]>> = (count >= 2).then(|| lines.into());
-    app.caches.ruler_cache.insert(pane, (key, lines.clone()));
+    text.visit_lines(0, MAX_LINE_BYTES, |line, _, content| {
+        // 标尺只查选区的字面文本。与正文取相同的字符上限，不逐行转成字符数组。
+        let content = if content.len() > MAX_LINE_CHARS
+            && let Some((end, _)) = content.char_indices().nth(MAX_LINE_CHARS)
+        {
+            &content[..end]
+        } else {
+            content
+        };
+        if let Some((_, tail)) = content.split_once(&needle) {
+            repeated = !lines.is_empty() || tail.contains(&needle);
+            lines.push(line);
+        }
+        ControlFlow::Continue(())
+    });
+    let lines: Option<Arc<[usize]>> = repeated.then(|| lines.into());
+    cache.insert_entry(RulerCache {
+        text: text.clone(),
+        needle: occurrences.needle,
+        lines: lines.clone(),
+    });
     lines
 }
 

@@ -28,11 +28,22 @@ fn a_project_file_opens_its_folders_and_records_changes() {
     let docs = canonical(sample_folder("project-docs"));
     let extra = canonical(sample_folder("project-extra"));
     let file = main.join("team.winc-project");
-    let text = "{\n    // 团队项目\n    \"folders\": [\n        { \"path\": \".\" },\n        { \"path\": \"../project-docs\", \"name\": \"文档\" }\n    ],\n    \"settings\": {}\n}\n";
+    // 重复的主目录在窗口中只显示一次，载入项目时不能改写文件。
+    let text = r#"{
+    // 团队项目
+    "folders": [
+        { "path": "." },
+        { "path": "." },
+        { "path": "../project-docs", "name": "文档" }
+    ],
+    "settings": {}
+}
+"#;
     std::fs::write(&file, text).unwrap();
 
-    let mut app = blank_app(false);
+    let mut app = app_with(&main, false);
     app.open_from_outside(&file);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     assert_eq!(app.editor.root(), Some(main.as_path()));
     assert_eq!(app.extra_folders(), std::slice::from_ref(&docs));
     let workspace = app.editor.workspace.as_ref().unwrap();

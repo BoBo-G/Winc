@@ -19,12 +19,20 @@ pub struct DirFetch {
     expanded: HashSet<PathBuf>,
     /// 是否继续读唯一的子目录：展开时它们合并显示为一行。
     chain: bool,
-    /// 视图层是否隐藏以 `.` 开头的隐藏文件与目录（用于紧凑目录预读判断）。
+    /// 视图层是否隐藏以 `.` 开头的文件与目录。
     hide_hidden: bool,
-    /// 递归展开时最多找的目录数和目录项数；`None` 为不递归。
-    limits: Option<(usize, usize)>,
+    /// 要递归展开的范围；定位和普通展开只读指定目录。
+    recursive: Option<Recursive>,
     /// 读目录的方式。
     listing: Listing,
+}
+
+#[derive(Debug)]
+enum Recursive {
+    /// 单个目录，附目录数和目录项数上限。
+    Folder(usize, usize),
+    /// 全部工作区文件夹，共用展开上限。
+    Workspace,
 }
 
 /// 后台读好的目录内容，见 [`DirFetch::run`]，交给 [`Workspace::adopt`]。
@@ -64,13 +72,17 @@ impl DirFetch {
             listing,
         };
         let mut queue = self.dirs;
-        if let Some((dirs, entries)) = self.limits {
-            for dir in queue.clone() {
-                let (found, limited) = descend(&dir, dirs, entries);
-                fetched.limited |= limited;
-                queue.extend(found.iter().cloned());
-                fetched.expand.extend(found);
+        match self.recursive {
+            Some(Recursive::Folder(dirs, entries)) => {
+                (fetched.expand, fetched.limited) = descend(&queue[0], dirs, entries);
+                // 目录本身被忽略时仍读取这一层。
+                queue.extend(fetched.expand.iter().cloned());
             }
+            Some(Recursive::Workspace) => {
+                (fetched.expand, fetched.limited) = descend_workspace(&queue, self.hide_hidden);
+                queue.clone_from(&fetched.expand);
+            }
+            None => {}
         }
 
         // 一轮读完队列中的目录，读到的子目录中要显示的放进下一轮。远端的各个目录互不依赖，
@@ -105,6 +117,29 @@ impl DirFetch {
     }
 }
 
+/// 工作区的各根目录在同一台主机上，一次遍历共用目录和目录项上限。
+fn descend_workspace(folders: &[PathBuf], hide_hidden: bool) -> (Vec<PathBuf>, bool) {
+    let root = &folders[0];
+    let Some(at) = winc_backend::locate(root) else {
+        return winc_search::descend_folders(
+            folders.iter().map(PathBuf::as_path),
+            hide_hidden,
+            EXPAND_DIRS,
+            EXPAND_ENTRIES,
+        );
+    };
+    let descent = host::WorkspaceDescent {
+        folders: folders
+            .iter()
+            .filter_map(|dir| Some((winc_backend::locate(dir)?.path, host::Exclusion::of(dir))))
+            .collect(),
+        hide_hidden,
+        dirs: EXPAND_DIRS,
+        entries: EXPAND_ENTRIES,
+    };
+    remote_dirs(root, &at.target, host::WORKSPACE_DIRS, descent.encode())
+}
+
 /// 返回递归展开 `path` 时要展开的各级目录（含它自己），以及是否因超过上限只找了一部分；规则见
 /// [`winc_search::descend`]。远端的目录由远端的服务进程一次找出；没能找出时返回空，只展开这一行。
 fn descend(path: &Path, dirs: usize, entries: usize) -> (Vec<PathBuf>, bool) {
@@ -117,12 +152,22 @@ fn descend(path: &Path, dirs: usize, entries: usize) -> (Vec<PathBuf>, bool) {
         entries,
         exclude: host::Exclusion::of(path),
     };
-    let exec = Exec::this_server().arg(host::DIRS).stdin(descent.encode());
+    remote_dirs(path, &at.target, host::DIRS, descent.encode())
+}
+
+/// 在远端执行目录遍历，把找到的路径换回当前连接的虚拟路径。
+fn remote_dirs(
+    path: &Path,
+    target: &winc_backend::Target,
+    command: &str,
+    input: Vec<u8>,
+) -> (Vec<PathBuf>, bool) {
+    let exec = Exec::this_server().arg(command).stdin(input);
     let found = winc_backend::remote::spawn(path, &exec)
         .and_then(|running| host::read_dirs(&mut std::io::BufReader::new(running)));
     match found {
         Ok((found, limited)) => {
-            let found = (found.iter()).map(|dir| winc_backend::virtual_path(&at.target, dir));
+            let found = (found.iter()).map(|dir| winc_backend::virtual_path(target, dir));
             (found.collect(), limited)
         }
         Err(_) => (Vec::new(), false),
@@ -155,7 +200,20 @@ impl Workspace {
             expanded: self.expanded.clone(),
             chain: self.compact,
             hide_hidden: self.hide_hidden,
-            limits,
+            recursive: limits.map(|(dirs, entries)| Recursive::Folder(dirs, entries)),
+            listing: self.listing,
+        })
+    }
+
+    /// 后台找出整棵树可展开的目录。过滤时只需恢复匹配项的展开状态，不扫描工作区。
+    pub fn fetch_to_expand_all(&self) -> Option<DirFetch> {
+        self.filter.is_empty().then(|| DirFetch {
+            root: self.root.clone(),
+            dirs: self.folders().map(Path::to_path_buf).collect(),
+            expanded: HashSet::new(),
+            chain: false,
+            hide_hidden: self.hide_hidden,
+            recursive: Some(Recursive::Workspace),
             listing: self.listing,
         })
     }
@@ -180,7 +238,7 @@ impl Workspace {
             expanded: self.expanded.clone(),
             chain: false,
             hide_hidden: false,
-            limits: None,
+            recursive: None,
             listing: self.listing,
         })
     }

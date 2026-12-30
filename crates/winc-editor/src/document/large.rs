@@ -21,6 +21,7 @@ use winc_core::text::{EditBuffer, Line, Lines};
 use winc_i18n::t;
 
 use crate::document::encoding::{self, Encoding, UTF8_BOM};
+use crate::document::loaded::FileVersion;
 use crate::document::progress::ReadProgress;
 pub(crate) use winc_search::{LINE_CAP, complete_prefix, visible_len};
 
@@ -35,16 +36,13 @@ const CHECKPOINT_MIN_BYTES: u64 = 4 << 10;
 const CHUNK: usize = 128 << 10;
 /// 建索引时每次读取的字节数（字节，1 MiB）。
 const SCAN_CHUNK: usize = 1 << 20;
-/// 建索引时每段至少包含的字节数（字节，32 MiB）。
+/// 每增加一个索引线程需要的文件字节数（字节，32 MiB）。
 ///
 /// 线程数为 `size / SEGMENT_MIN`，限制在 1 到 [`MAX_WORKERS`]（且不超过 CPU 核数）之间，
 /// 因此小文件只用一个线程。
 const SEGMENT_MIN: u64 = 32 << 20;
-/// 建索引最多使用的线程数（个）。
-///
-/// 扫描是顺序读取，耗时趋近磁盘的读取带宽，再增加线程也不会缩短建索引的时间，反而加大分段结果
-/// 合并的开销。该值取自调参，实际线程数同时受 CPU 核数与 `SEGMENT_MIN` 限制。
-const MAX_WORKERS: usize = 8;
+/// 单个索引含调用者。池内可用帮手数按排队和空闲情况动态调整。
+const MAX_WORKERS: usize = crate::background::MAX_THREADS;
 /// 从检查点向后查找时每次读取的字节数（字节，16 KiB）。
 ///
 /// 相邻检查点通常相距不超过 [`CHECKPOINT_BYTES`]，一般读取数次即可到达目标位置。
@@ -84,6 +82,23 @@ struct Piece {
     orig_char: u64,
     /// 片段起点在原文件中的行号（从 0 起），用途同 `orig_char`。
     orig_line: u64,
+}
+
+impl Piece {
+    /// 正常编辑和从增量备份恢复必须用同一套字节、字符和换行计数。
+    fn append_to(added: &mut String, text: &str) -> Self {
+        let start = added.len() as u64;
+        added.push_str(text);
+        Self {
+            source: Source::Added,
+            start,
+            bytes: text.len() as u64,
+            chars: text.chars().count() as u64,
+            newlines: memchr::memchr_iter(b'\n', text.as_bytes()).count() as u64,
+            orig_char: 0,
+            orig_line: 0,
+        }
+    }
 }
 
 /// 文本中的一个位置：第 `piece` 个片段（从 0 起）内的第 `offset` 个字节。
@@ -142,9 +157,14 @@ impl LargeText {
         Self::open_with(file.into(), line_cap, None)
     }
 
-    /// 与 [`LargeText::open`] 相同，扫描过的字节计入 `progress`。
-    pub(crate) fn open_counting(file: Handle, progress: Option<&ReadProgress>) -> io::Result<Self> {
-        Self::open_with(file, LINE_CAP, progress)
+    /// 本机自动识别的文本可以复用探测编码时读出的字节，先交付首屏。
+    pub(super) fn open_local(
+        mut opened: winc_backend::fs::Opened,
+        progress: Option<&ReadProgress>,
+        preview: bool,
+    ) -> io::Result<Self> {
+        let first = preview.then(|| (opened.metadata, std::mem::take(&mut opened.head)));
+        Self::index_file(opened.into_handle(), LINE_CAP, progress, first)
     }
 
     /// 打开远端的大文件 `remote`：在本机的副本 `copy`（内容已与 `remote` 相同）上建索引和按需
@@ -158,8 +178,9 @@ impl LargeText {
         remote: Handle,
         copy: std::fs::File,
         modified: Option<Stamp>,
+        progress: Option<&ReadProgress>,
     ) -> io::Result<Self> {
-        let mut text = Self::open_with(Handle::from(copy.try_clone()?), LINE_CAP, None)?;
+        let mut text = Self::open_with(Handle::from(copy.try_clone()?), LINE_CAP, progress)?;
         text.original.mirror = Some(Mirror::new(remote, copy));
         text.original.mtime = modified;
         Ok(text)
@@ -170,12 +191,30 @@ impl LargeText {
         line_cap: usize,
         progress: Option<&ReadProgress>,
     ) -> io::Result<Self> {
-        let size = file.metadata()?.len;
+        Self::index_file(file, line_cap, progress, None)
+    }
+
+    fn index_file(
+        file: Handle,
+        line_cap: usize,
+        progress: Option<&ReadProgress>,
+        first: Option<(Metadata, Vec<u8>)>,
+    ) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        if let Some((before, _)) = &first {
+            verify_index_source(before, &metadata)?;
+        }
         let cores = std::thread::available_parallelism()
             .map_or(1, |n| n.get())
             .min(MAX_WORKERS);
-        let workers = (size / SEGMENT_MIN).clamp(1, cores as u64);
-        let original = Original::open(file, workers, progress)?;
+        let workers = (metadata.len / SEGMENT_MIN).clamp(1, cores as u64);
+        let original = Original::open(
+            file,
+            metadata,
+            workers,
+            progress,
+            first.map(|(_, head)| head),
+        )?;
 
         let pieces = if original.len > 0 {
             vec![Piece {
@@ -210,10 +249,11 @@ impl LargeText {
         self.original.utf8
     }
 
-    /// 需要转码时在 UTF-8 副本上按需读取，自动识别与搜索共用同一规则。
+    /// 需要转码时在 UTF-8 副本上按需读取。`detected` 表示沿用上次自动识别的编码。
     pub(super) fn decode_file(
         self,
         chosen: Option<Encoding>,
+        detected: bool,
         progress: Option<&ReadProgress>,
     ) -> io::Result<(Self, Encoding)> {
         let source = &self.original;
@@ -224,7 +264,8 @@ impl LargeText {
         // 副本与原文件一样大小，放在缓存目录：系统的临时目录可能在内存中。
         let dir = winc_config::files::cache_dir()
             .map_or_else(std::env::temp_dir, |dir| dir.join("decoded"));
-        let decoded_file = encoding::decode_file(&source.file, source.size, chosen, &dir, &check)?;
+        let decoded_file =
+            encoding::decode_file(&source.file, source.size, chosen, detected, &dir, &check)?;
         let Some(copy) = decoded_file.copy else {
             return Ok((self, decoded_file.encoding));
         };
@@ -243,10 +284,14 @@ impl LargeText {
         Ok((decoded, decoded_file.encoding))
     }
 
+    /// 流式改写的临时文件目录，优先使用本机缓存盘。
+    pub(crate) fn formatted_dir() -> std::path::PathBuf {
+        winc_config::files::cache_dir().map_or_else(std::env::temp_dir, |dir| dir.join("formatted"))
+    }
+
     /// 创建用于大文件流式改写的匿名临时写入器（位于缓存目录 `formatted` 下）。
     pub(crate) fn open_formatted_scratch() -> io::Result<io::BufWriter<std::fs::File>> {
-        let dir = winc_config::files::cache_dir()
-            .map_or_else(std::env::temp_dir, |dir| dir.join("formatted"));
+        let dir = Self::formatted_dir();
         let copy = winc_backend::local::scratch_file(&dir)?;
         Ok(io::BufWriter::with_capacity(CHUNK, copy))
     }
@@ -256,12 +301,16 @@ impl LargeText {
         &self,
         mut writer: io::BufWriter<std::fs::File>,
     ) -> io::Result<Self> {
-        use std::io::Seek;
-
         writer.flush()?;
-        let mut file = writer
+        let file = writer
             .into_inner()
             .map_err(io::IntoInnerError::into_error)?;
+        self.finish_formatted_file(file)
+    }
+
+    pub(crate) fn finish_formatted_file(&self, mut file: std::fs::File) -> io::Result<Self> {
+        use std::io::Seek;
+
         file.rewind()?;
         let mut formatted = Self::open_with(file.into(), self.line_cap, None)?;
         formatted.decoded_from = match &self.decoded_from {
@@ -410,11 +459,10 @@ impl LargeText {
         compact: bool,
         cancel: &crate::tools::format::Cancel,
     ) -> Result<Option<(Self, u64)>, crate::tools::format::FormatError> {
-        use crate::tools::format::FormatError;
         use crate::tools::format::json::{JsonFormatOptions, JsonStreamFormatter};
+        use crate::tools::format::{FormatError, budget};
 
-        let writer =
-            Self::open_formatted_scratch().map_err(|e| FormatError::Failed(e.to_string()))?;
+        let writer = budget::scratch(cancel)?;
         let mut formatter = JsonStreamFormatter::new(
             writer,
             JsonFormatOptions {
@@ -423,15 +471,22 @@ impl LargeText {
                 compact,
             },
         );
-        self.stream_checked(cancel, |chunk| formatter.push(chunk))?;
-
-        let (writer, summary) = formatter.finish()?;
+        let result = self
+            .stream_checked(cancel, |chunk| formatter.push(chunk))
+            .and_then(|()| formatter.finish());
+        if cancel.is_cancelled() {
+            return Err(FormatError::Cancelled);
+        }
+        let (writer, summary) = result?;
         if !summary.changed {
             return Ok(None);
         }
         let formatted = self
-            .finish_formatted(writer)
+            .finish_formatted_file(budget::finish(writer)?)
             .map_err(|e| FormatError::Failed(e.to_string()))?;
+        if cancel.is_cancelled() {
+            return Err(FormatError::Cancelled);
+        }
         Ok(Some((formatted, summary.lines)))
     }
 
@@ -752,33 +807,6 @@ impl LargeText {
         self.original.longest_line > self.line_cap as u64
     }
 
-    /// 原文件在打开之后是否被其他程序原地修改过，且不只是在末尾追加内容。
-    ///
-    /// 片段引用原文件中的字节，原文件变化后再保存会写出错误的内容。只在末尾追加（例如日志）
-    /// 时，片段引用的部分没有变化，仍然可以写出；追加的内容不在文档中，保存后被文档的内容覆盖。
-    /// 远端的原文：片段引用的是本机的副本，只有本进程能写，总是返回 `false`；远端的文件被修改
-    /// 由文档的磁盘同步发现。
-    pub fn original_changed(&self) -> bool {
-        if self.original.mirror.is_some() {
-            return false;
-        }
-        let (file, size, mtime) = match self.decoded_from.as_deref() {
-            Some(raw) => (&raw.file, raw.size, raw.mtime),
-            None => (&self.original.file, self.original.size, self.original.mtime),
-        };
-        let Ok(metadata) = file.metadata() else {
-            return true;
-        };
-        if metadata.len == size && metadata.modified == mtime {
-            return false;
-        }
-        metadata.len <= size
-            || match self.decoded_from.as_deref() {
-                Some(raw) => !tail_intact(&raw.file, 0, raw.size, &raw.tail),
-                None => !self.original.tail_intact(),
-            }
-    }
-
     /// 原文件只在末尾增长（如日志持续写入）时，只扫描新增的部分并接到索引之后。
     ///
     /// 返回新增的字符数，以及读取新增部分之前原文件的信息。
@@ -793,7 +821,7 @@ impl LargeText {
             [p] => p.source == Source::Original && p.start == 0 && p.bytes == self.original.len,
             _ => false,
         };
-        if !only_original || !self.added.is_empty() {
+        if !only_original || !self.added.is_empty() || !self.original.utf8 {
             return None;
         }
         let metadata = self.original.source().metadata().ok()?;
@@ -819,63 +847,56 @@ impl LargeText {
             .file
             .read_full(size - tail_len as u64, &mut tail[..tail_len])
             .ok()?;
+        if n != tail_len {
+            return None;
+        }
         let new_len = size - o.base - (n - complete_prefix(&tail[..n])) as u64;
         if new_len <= o.len {
             return None;
         }
 
-        // 从最后一行的行首开始扫描，使最后一行的长度和检查点都能与原索引衔接。
-        let (line_byte, line_char) = o.locate_line(o.newlines);
-        let start = Checkpoint {
-            line: o.newlines,
-            byte: line_byte,
-            char: line_char,
-        };
-        let stride = CheckpointStride::for_len(new_len);
-        let mut segment = scan_segment(&o.file, o.base, line_byte, new_len, stride, None).ok()?;
-        if !segment.utf8 || segment.end < new_len {
+        let segment = o.scan_tail(new_len).ok()?;
+        if !segment.utf8 || segment.end != new_len {
             return None;
         }
 
-        let added_chars = line_char + segment.chars - o.chars;
+        let added_chars = segment.chars.checked_sub(o.chars)?;
         let original = &mut self.original;
-        // 接入新内容后内容末尾已经变化，重新记录末尾的 4 KiB；开头不变，不必重新记录。
+        // 只能接纳可完整读取的版本。保存后缩小的文件增长时也要补齐恢复校验所用的开头。
         let check = new_len.min(4 << 10) as usize;
         let mut tail = vec![0; check];
         if original
             .file
             .read_full(original.base + new_len - check as u64, &mut tail)
-            .is_ok()
+            .ok()?
+            != check
         {
-            original.tail = Arc::new(tail);
+            return None;
         }
-        let checkpoints = Arc::make_mut(&mut original.checkpoints);
-        let marks = Arc::make_mut(&mut original.marks);
-        checkpoints.retain(|c| c.byte < line_byte);
-        marks.retain(|m| m.byte < line_byte);
-        segment.checkpoints[0] = Checkpoint {
-            line: 0,
-            byte: line_byte,
-            char: 0,
-        };
-        let shift = |c: &Checkpoint| Checkpoint {
-            line: start.line + c.line,
-            byte: c.byte,
-            char: start.char + c.char,
-        };
-        checkpoints.extend(segment.checkpoints.iter().map(shift));
-        marks.extend(segment.marks.iter().map(shift));
-        original.len = segment.end;
-        original.chars = start.char + segment.chars;
-        original.newlines = start.line + segment.newlines;
-        original.longest_line = original.longest_line.max(segment.longest_line);
-        // 原内容没有任何换行时，换行风格取决于新增的部分。
-        if start.line == 0 {
+        if original.head.len() < check {
+            let mut head = vec![0; check];
+            if original.file.read_full(original.base, &mut head).ok()? != check {
+                return None;
+            }
+            original.head = head;
+        }
+        original.tail = Arc::new(tail);
+        extend_index(&mut original.checkpoints, segment.checkpoints);
+        extend_index(&mut original.marks, segment.marks);
+        if original.newlines == 0 {
             original.crlf = segment.first_crlf.unwrap_or(false);
         }
+        original.len = segment.end;
+        original.chars = segment.chars;
+        original.newlines = segment.newlines;
+        original.last_line_start = segment.line_start;
+        original.longest_line = original.longest_line.max(segment.longest_line);
         // 记录的大小只到已接入的位置：尚未写完的字符留到下一次接入。
         original.size = original.base + segment.end;
         original.mtime = metadata.modified;
+        if original.version.is_some() {
+            original.version = Some((&metadata).into());
+        }
 
         self.pieces = Arc::new(vec![Piece {
             source: Source::Original,
@@ -1089,6 +1110,10 @@ impl LargeText {
 
     /// 返回片段 `p` 中第 `c` 个字符的（片段内字节偏移，之前的换行数）。
     fn cut_point(&self, p: &Piece, c: u64) -> (u64, u64) {
+        // 连续键入后光标恰在原文片段开头，无需再从检查点换算一次。
+        if c == 0 {
+            return (0, 0);
+        }
         match p.source {
             Source::Original => {
                 let (byte, line) = self.original.locate_char(p.orig_char + c);
@@ -1359,17 +1384,7 @@ impl LargeText {
 
     /// 把 `text` 写入新增缓冲，返回指向这段文字的片段。
     fn add(&mut self, text: &str) -> Piece {
-        let piece = Piece {
-            source: Source::Added,
-            start: self.added.len() as u64,
-            bytes: text.len() as u64,
-            chars: text.chars().count() as u64,
-            newlines: memchr::memchr_iter(b'\n', text.as_bytes()).count() as u64,
-            orig_char: 0,
-            orig_line: 0,
-        };
-        Arc::make_mut(&mut self.added).push_str(text);
-        piece
+        Piece::append_to(Arc::make_mut(&mut self.added), text)
     }
 
     fn delete(&mut self, from: u64, to: u64) {
@@ -1423,6 +1438,8 @@ fn write_repeated(
     }
     Ok(())
 }
+
+pub(crate) mod recovery;
 
 #[cfg(test)]
 mod tests;

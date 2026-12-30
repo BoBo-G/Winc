@@ -228,38 +228,56 @@ impl Wayland {
     }
 }
 
-/// 在 Cutefish 的 Wayland 会话中直接提供 UTF-8 文本，绕过 X11 选择目标的别名转换。
-/// 系统没有安装 wl-clipboard 或合成器未响应时，调用方继续使用常规剪贴板后端。
+/// GNOME 和 Cutefish 的 `XWayland` 桥接会请求 arboard 无法应答的 UTF-8 别名。
+/// 纯文本由系统的 wl-copy 直接提供。Cutefish 上带源码高亮的复制也优先保证文本可读。
 #[cfg(all(target_os = "linux", not(test)))]
-pub(crate) fn copy_cutefish_text(text: &str) -> bool {
+pub(crate) fn copy_text(text: &str, highlighted: bool) -> bool {
+    enum Desktop {
+        Gnome,
+        Cutefish,
+    }
+    static DESKTOP: OnceLock<Option<Desktop>> = OnceLock::new();
+    let desktop = DESKTOP.get_or_init(|| {
+        std::env::var_os("WAYLAND_DISPLAY").filter(|s| !s.is_empty())?;
+        for key in ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP"] {
+            let Ok(value) = std::env::var(key) else {
+                continue;
+            };
+            for name in value.split(':') {
+                if name.eq_ignore_ascii_case("gnome") {
+                    return Some(Desktop::Gnome);
+                }
+                if name.eq_ignore_ascii_case("cutefish") {
+                    return Some(Desktop::Cutefish);
+                }
+            }
+        }
+        None
+    });
+    match desktop {
+        Some(Desktop::Cutefish) => wl_copy(text),
+        Some(Desktop::Gnome) if !highlighted => wl_copy(text),
+        _ => false,
+    }
+}
+
+/// 等待 wl-copy 接收完整文本并成功退出后，调用方才能删除剪切的选区。
+#[cfg(all(target_os = "linux", not(test)))]
+fn wl_copy(text: &str) -> bool {
     use std::io::{ErrorKind, Write};
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    if !*ENABLED.get_or_init(|| {
-        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty())
-            && ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP"]
-                .iter()
-                .any(|key| {
-                    std::env::var(key).is_ok_and(|value| {
-                        value
-                            .split(':')
-                            .any(|name| name.eq_ignore_ascii_case("cutefish"))
-                    })
-                })
-    }) {
-        return false;
-    }
-
-    // 只向系统安装的程序写入标准输入，剪贴板内容不进入参数、环境变量或临时文件。
+    // wl-copy 通过 cat 转存标准输入，两个程序都从系统目录加载。它会自动提供小写的
+    // utf-8 类型，另行指定大写的 UTF-8，使两种请求都能读取文本。
     let Ok((mut writer, input)) = UnixStream::pair() else {
         return false;
     };
     let Ok(mut child) = Command::new("/usr/bin/wl-copy")
-        .args(["--type", "text/plain;charset=utf-8"])
+        .env("PATH", "/usr/bin:/bin")
+        .args(["--type", "text/plain;charset=UTF-8"])
         .stdin(OwnedFd::from(input))
         .stdout(Stdio::null())
         .stderr(Stdio::null())

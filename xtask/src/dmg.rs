@@ -14,7 +14,7 @@ mod finder;
 /// 应用的标识。
 ///
 /// 系统按这个标识区分应用（权限、默认打开方式、Launch Services）。
-const BUNDLE_ID: &str = "com.deeix.winc";
+pub(crate) const BUNDLE_ID: &str = "com.deeix.winc";
 
 /// 应用的显示名：菜单栏、访达、程序坞、「打开方式」和更新窗口里写的名字，也是 dmg 的卷名。
 ///
@@ -89,7 +89,8 @@ pub fn app(target: Option<&str>, prebuilt: bool) -> Result<(PathBuf, String), St
     // 应用包。没有记下时（自己构建）放在 Resources 中，由应用的签名一并封存；macOS 的程序由链接器
     // 连同签名一起产出，上传到那台主机后直接运行。也没有构建过（`cargo xtask server`）时不带，这个
     // 应用包不能连接远端主机。
-    let recorded = std::env::var_os("WINC_REMOTE_SERVERS").is_some();
+    // 与应用对空清单的处理一致，避免空环境变量导致已有的离线服务程序被遗漏。
+    let recorded = std::env::var("WINC_REMOTE_SERVERS").is_ok_and(|s| !s.trim().is_empty());
     let mut servers = 0;
     for (_, name) in crate::server::PROGRAMS.iter().filter(|_| !recorded) {
         let built = crate::server::dir().join(name);
@@ -114,8 +115,10 @@ pub fn app(target: Option<&str>, prebuilt: bool) -> Result<(PathBuf, String), St
     run(Command::new("codesign")
         .args(["--verify", "--strict"])
         .arg(&app))?;
-    if !recorded && servers < crate::server::PROGRAMS.len() {
-        println!("没有构建远端的服务进程（cargo xtask server）：这个应用包不能连接远端主机");
+    if !recorded && servers == 0 {
+        println!("未附带远端服务程序，连接远端前请运行 cargo xtask server 后重新打包");
+    } else if !recorded && servers < crate::server::PROGRAMS.len() {
+        println!("仅附带 {servers} 个远端服务程序，其他平台需运行 cargo xtask server 后重新打包");
     }
     if !updates.enabled() {
         println!(

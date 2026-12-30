@@ -20,6 +20,7 @@ config-custom-theme-built-in-id = 文件名与内置主题的 id 相同，已忽
 config-custom-theme-root-not-object = 主题文件的顶层应为对象，已忽略
 config-custom-theme-unknown-base = base 中的内置主题「{ $value }」不存在，已忽略
 config-custom-theme-invalid-color = { $name } 应为 #RRGGBB 或 #RGB 格式的颜色，已忽略
+config-custom-theme-invalid-style = { $name } 应为 italic、bold、bold italic 或 plain，已忽略
 
 ## 运行配置（.winc/run.json）。
 
@@ -29,7 +30,8 @@ config-run-duplicate-name = 配置名「{ $name }」重复，已忽略后一项
 config-run-depends-order-invalid = dependsOrder 的值只能是 parallel 或 sequence，已忽略
 config-run-unknown-dependency = dependsOn 引用的配置「{ $name }」不存在
 config-run-dependency-cycle = dependsOn 存在循环依赖：{ $cycle }
-config-run-template-note = 每项需要 name 和 command（或 dependsOn）；args、cwd、env、dependsOrder 为可选项。
+config-run-env-file-command = envFile 需要在含 command 的运行配置中设置
+config-run-template-note = 每项需要 name 和 command（或 dependsOn）；args、cwd、envFile、env、dependsOrder 为可选项。
 config-debug-template-note = 调试配置的每项需要 name 和 type。去掉行首的斜杠即可使用这个示例。
 config-debug-draft-build = <构建带调试信息的程序的命令>
 config-debug-draft-program = <构建出的程序的路径>
@@ -67,6 +69,7 @@ config-vim-handle-keys-invalid = { $name } 应为对象，各项的值只能是 
 config-vim-leader-invalid = { $name } 应为一个按键的记法，已忽略
 config-vim-keys-invalid = { $name } 应为映射的数组，各项含 mode（normal、visual、insert 或 operator）、keys 与 to，已忽略
 config-background-fit-invalid = { $name } 的值只能是 fill、fit、stretch 或 tile，已忽略
+config-markdown-default-view-invalid = { $name } 的值只能是 code、split 或 preview，已忽略
 config-text-width-invalid = { $name } 的值只能是 standard、wide 或 full，已忽略
 config-split-preview-position-invalid = { $name } 的值只能是 right、left、bottom 或 top，已忽略
 config-outline-position-invalid = { $name } 的值只能是 sidebar、bottom 或 right，已忽略
@@ -316,6 +319,7 @@ config-json-too-deep = 嵌套层数过多
 config-found-value = { $message }。实际值为 { $value }
 config-value-hidden = （已隐藏）
 config-language-suggest = 无法识别语言「{ $language }」，是否应为「{ $suggestion }」？
+config-debug-language-type = { $name } 应为调试适配器类型名或 false
 config-format-command-type = { $name } 应为命令字符串或 false
 config-run-required = { $name } 应为非空字符串，且不能包含空字符
 config-run-string = { $name } 中只能使用不含空字符的字符串

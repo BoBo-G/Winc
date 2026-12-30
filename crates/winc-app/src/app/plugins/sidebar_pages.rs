@@ -465,8 +465,8 @@ impl App {
         self.request_redraw();
     }
 
-    /// 插件提供的页面变了：登记新的侧栏页面，去掉插件不再提供的侧栏页面。正在显示的页面被
-    /// 去掉时侧栏回到文件树，键盘焦点在页面上时交给文件树。
+    /// 插件提供的页面或项目中的文件变了：登记新的侧栏页面，去掉插件不再提供和显示条件不成立的
+    /// 侧栏页面。正在显示的页面被去掉时侧栏回到文件树，键盘焦点在页面上时交给文件树。
     pub(in crate::app) fn sidebar_pages_changed(&mut self) {
         if self
             .plugins
@@ -488,8 +488,15 @@ impl App {
                 .map(|(id, (plugin, spec))| ((plugin, spec.id), id))
                 .collect();
             pages.sidebar_views.clear();
+            let found = plugins.interface.root_names(self.editor.root());
+            let shown = |page: &code::CodePage| {
+                page.sidebar
+                    && (page.project_files.as_ref()).is_none_or(|files| {
+                        found.is_some_and(|found| files.iter().any(|file| found.contains(file)))
+                    })
+            };
             for (plugin, code) in &plugins.active.code {
-                for spec in code.pages.iter().filter(|p| p.sidebar) {
+                for spec in code.pages.iter().filter(|page| shown(page)) {
                     let id = previous
                         .remove(&(plugin.clone(), spec.id.clone()))
                         .unwrap_or_else(|| {

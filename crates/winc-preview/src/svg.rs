@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use roxmltree::{Node, NodeId};
@@ -142,7 +142,7 @@ impl Drawing {
 
 /// 读取一张 SVG 用于预览。
 ///
-/// `base` 是 SVG 文件所在的目录，`<image>` 引用同目录的位图时从这里查找；
+/// `base` 是 SVG 文件所在的目录，未指定时不读取外部文件；
 /// `glyphs` 提供文字所需的字形，为 `None` 时不绘制文字。
 ///
 /// # Errors
@@ -438,8 +438,8 @@ struct Parser<'a, 'input> {
     inside_effect: usize,
     /// 正在展开的图案的层数，见 [`MAX_PATTERN_NESTING`]。
     patterns: usize,
-    base: Option<PathBuf>,
-    external_images: bool,
+    /// 文档内嵌或下载的 SVG 没有所在目录，不能通过绝对路径读取本机文件。
+    base: Option<&'a Path>,
     /// 页面图片对内嵌位图使用的像素上限。
     image_limit: Option<u64>,
     /// 已解码的位图，按 `href` 索引：同一张图被多次引用（`<use>`）时只解码一次，内存中也只
@@ -461,7 +461,7 @@ struct Parser<'a, 'input> {
 }
 
 impl Drawing {
-    /// 解析 SVG 文本。
+    /// 解析 SVG 文本。未指定所在目录 `base` 时只允许内嵌位图。
     ///
     /// # Errors
     ///
@@ -471,7 +471,7 @@ impl Drawing {
         base: Option<&Path>,
         glyphs: Option<Arc<dyn Glyphs>>,
     ) -> Result<Drawing, String> {
-        Self::parse_with_images(text, base, glyphs, true, BLACK, None, None)
+        Self::parse_with_images(text, base, glyphs, BLACK, None, None)
     }
 
     /// 解析 SVG 文本，`<image href="..."/>` 优先复用 `preloaded` 中已解码的位图且不读取外部文件。
@@ -484,7 +484,7 @@ impl Drawing {
         glyphs: Option<Arc<dyn Glyphs>>,
         preloaded: &HashMap<String, Arc<Pixels>>,
     ) -> Result<Drawing, String> {
-        Self::parse_with_images(text, None, glyphs, false, BLACK, None, Some(preloaded))
+        Self::parse_with_images(text, None, glyphs, BLACK, None, Some(preloaded))
     }
 
     /// 解析 SVG 图标，允许有界的内嵌位图（最多 256×256 像素），禁止外部资源引用。
@@ -493,7 +493,7 @@ impl Drawing {
     ///
     /// XML 语法错误或根元素不是 `<svg>` 时返回原因。
     pub fn parse_icon(text: &str) -> Result<Drawing, String> {
-        Self::parse_with_images(text, None, None, false, BLACK, Some(64 * 1024), None)
+        Self::parse_with_images(text, None, None, BLACK, Some(64 * 1024), None)
     }
 
     /// 根元素继承的 `color` 取 `current`（RGBA），不指定目录时只允许内嵌位图。
@@ -511,7 +511,6 @@ impl Drawing {
             text,
             base,
             glyphs,
-            base.is_some(),
             current,
             Some(crate::image::PAGE_PIXELS),
             None,
@@ -522,7 +521,6 @@ impl Drawing {
         text: &str,
         base: Option<&Path>,
         glyphs: Option<Arc<dyn Glyphs>>,
-        external_images: bool,
         current: [u8; 4],
         image_limit: Option<u64>,
         preloaded: Option<&HashMap<String, Arc<Pixels>>>,
@@ -586,8 +584,7 @@ impl Drawing {
             filter_work: 0,
             inside_effect: 0,
             patterns: 0,
-            base: base.map(Path::to_path_buf),
-            external_images,
+            base,
             image_limit,
             images: HashMap::new(),
             preloaded,

@@ -30,6 +30,39 @@ use winc_syntax::TokenKind;
 const SYNTAX_COUNT: usize = 21;
 const EXTRA_SYNTAX_COUNT: usize = SYNTAX_COUNT - 10;
 
+/// 语法记号的字体样式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TokenStyle {
+    /// 是否使用斜体。
+    pub italic: bool,
+    /// 是否使用粗体。
+    pub bold: bool,
+}
+
+impl TokenStyle {
+    /// 既不加粗也不斜体的默认样式。
+    pub const PLAIN: Self = Self {
+        italic: false,
+        bold: false,
+    };
+
+    /// 解析以空白分隔的 `italic` / `bold` 修饰词，返回样式以及是否包含不支持的修饰词。
+    pub(crate) fn parse_flags(text: &str) -> (Self, bool) {
+        let mut style = Self::PLAIN;
+        let mut unknown = false;
+        for part in text.split_ascii_whitespace() {
+            if part.eq_ignore_ascii_case("italic") {
+                style.italic = true;
+            } else if part.eq_ignore_ascii_case("bold") {
+                style.bold = true;
+            } else {
+                unknown = true;
+            }
+        }
+        (style, unknown)
+    }
+}
+
 /// 一套界面配色，通过 `dark` 区分深色和浅色。
 ///
 /// 颜色字段按用途分组：底色、线条与阴影、文字、交互状态、编辑区、语法高亮。
@@ -225,6 +258,8 @@ pub struct Palette {
     pub syntax_attribute: Color,
     /// 字符串转义序列与字符实体。
     pub syntax_escape: Color,
+    /// 各语法槽位对应的字体样式（下标与主题文件 `syntaxStyles` 顺序一致）。
+    syntax_styles: [TokenStyle; SYNTAX_COUNT],
 
     /// 终端默认文字颜色。
     pub terminal_fg: Color,
@@ -285,7 +320,14 @@ pub fn contrast(a: Color, b: Color) -> f32 {
 ///
 /// `min` 不大于 1，或 `fg` 与 `bg` 相同时原样返回，终端程序用相同的字色与底色隐去文字。
 pub fn readable(fg: Color, bg: Color, min: f32) -> Color {
-    if min <= 1.0 || fg == bg || contrast(fg, bg) >= min {
+    if fg == bg {
+        return fg;
+    }
+    ensure_contrast(fg, bg, min)
+}
+
+fn ensure_contrast(fg: Color, bg: Color, min: f32) -> Color {
+    if min <= 1.0 || contrast(fg, bg) >= min {
         return fg;
     }
     let lighter = luminance(fg) > luminance(bg);
@@ -514,6 +556,12 @@ impl Tokens {
 }
 
 impl Palette {
+    /// 危险操作的实色底，悬停时加深，确保白色文字的对比度不低于 4.5。
+    pub fn danger_fill(&self, hovered: bool) -> Color {
+        let base = ensure_contrast(opaque(self.error, self.popup_bg), self.text_on_accent, 4.5);
+        if hovered { mix(BLACK, base, 0.1) } else { base }
+    }
+
     /// 提交图车道与仓库标记共用的颜色顺序，首色为蓝色。
     pub fn git_lane(&self, color: u8) -> Color {
         const ORDER: [usize; 10] = [6, 3, 0, 7, 4, 1, 8, 5, 2, 9];
@@ -675,6 +723,7 @@ impl Palette {
             syntax_escape: syn[18],
             syntax_macro: syn[19],
             syntax_variant: syn[20],
+            syntax_styles: [TokenStyle::PLAIN; SYNTAX_COUNT],
             terminal_fg: syn[0],
             terminal_preedit: t.text,
             terminal_bg: t.card,
@@ -778,6 +827,42 @@ impl Palette {
             TokenKind::Warning => self.warning,
             TokenKind::Separator => self.text_dim,
         }
+    }
+
+    /// 返回语法标记 `kind` 对应的字体样式；未配置的槽位为 [`TokenStyle::PLAIN`]。
+    pub fn token_style(&self, kind: TokenKind) -> TokenStyle {
+        let index = match kind {
+            TokenKind::Text => 0,
+            TokenKind::Keyword => 1,
+            TokenKind::Type => 2,
+            TokenKind::String => 3,
+            TokenKind::Number => 4,
+            TokenKind::Comment => 5,
+            TokenKind::Function => 6,
+            TokenKind::Decorator => 7,
+            TokenKind::Property => 8,
+            TokenKind::Interpolation => 9,
+            TokenKind::Variable => 10,
+            TokenKind::Parameter => 11,
+            TokenKind::Constant => 12,
+            TokenKind::Namespace => 13,
+            TokenKind::Builtin => 14,
+            TokenKind::Operator => 15,
+            TokenKind::Tag => 16,
+            TokenKind::Attribute => 17,
+            TokenKind::Escape => 18,
+            TokenKind::Macro => 19,
+            TokenKind::Variant => 20,
+            TokenKind::Heading
+            | TokenKind::Emphasis
+            | TokenKind::Strong
+            | TokenKind::Link
+            | TokenKind::Inserted
+            | TokenKind::Deleted
+            | TokenKind::Warning
+            | TokenKind::Separator => return TokenStyle::PLAIN,
+        };
+        self.syntax_styles[index]
     }
 
     /// 返回文件类型图标：纸面上的记号表示大类，颜色表示语言；浅色配色使用较深的颜色。
@@ -938,7 +1023,7 @@ pub const TAB_INSET: f32 = (TOP_BAR - TAB_HEIGHT) / 2.0;
 pub const TAB_WIDTH_MAX: f32 = 180.0;
 /// 标签的最小宽度：文件名很短时也不窄于该宽度，留出足够的点击范围。
 pub const TAB_WIDTH_MIN: f32 = 80.0;
-/// 查找条、跳转条（单行）的高度。
+/// 跳转条和快速打开面板输入行的高度。
 pub const BAR_HEIGHT: f32 = 36.0;
 
 // 按钮尺寸：只有 `BUTTON`、`BUTTON_SMALL` 和 `TOGGLE_W`（宽度）三种，圆角均为 `RADIUS_ROW`。

@@ -286,10 +286,14 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     laid.left = left;
     laid.pad = pad;
     laid.set_upstream(app.live_upstream());
-    app.preview.markdown.height = laid.height + pad * 2.0;
+    app.preview.markdown.height = laid.height();
     // 可编辑的预览与编辑区相同：内容高于一屏时，最后一行下方可以滚出一段空白。
     if app.markdown_live() && app.preview.markdown.height > area.h {
-        app.preview.markdown.height += area.h * winc_layout::OVERSCROLL;
+        app.preview.markdown.height += match app.config.scroll_beyond_last_line {
+            // 排版高度已含底部留白，滚到底时仍需露出一行正文。
+            Some(true) => (area.h - pad - base * 1.5).max(0.0),
+            _ => area.h * winc_layout::OVERSCROLL,
+        };
     }
     keep_caret_still(app, still, &laid);
     app.preview.markdown.layout = Some(laid);
@@ -1069,7 +1073,7 @@ pub(in crate::view) fn draw(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     let content = app.preview.markdown.height;
     if let Some(rows) = app.markdown_find_marks() {
         use winc_layout::{MARK_LANE, Ruler};
-        let ruler = Ruler::new(area, content.round() as usize);
+        let ruler = Ruler::new(area, content.round() as usize, 0.0);
         ruler.runs(frame, MARK_LANE, rows.iter().copied(), p.search_ruler);
     }
     crate::view::draw_scrollbar(

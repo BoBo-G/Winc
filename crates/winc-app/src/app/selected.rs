@@ -10,7 +10,7 @@ use winc_editor::{COPY_LIMIT, DocumentId};
 
 #[cfg(target_os = "linux")]
 use crate::app::Drag;
-use crate::app::terminal::Point;
+use crate::app::terminal::SelectionRange;
 use crate::app::{App, Focus};
 
 /// 大文件中公开的选区最多的字节数（64 KiB）。
@@ -85,7 +85,7 @@ pub(in crate::app) enum Picked {
     /// 插件文档的快照和选区序号。
     View(DocumentId, u64),
     /// 终端标签 `id` 中的选区。
-    Terminal { id: u16, from: Point, to: Point },
+    Terminal { id: u16, range: SelectionRange },
 }
 
 impl App {
@@ -124,7 +124,7 @@ impl App {
             Focus::Terminal => {
                 let tab = self.terminal.tab();
                 match tab.and_then(|tab| Some((tab.id, tab.selection_range()?))) {
-                    Some((id, (from, to))) => Picked::Terminal { id, from, to },
+                    Some((id, range)) => Picked::Terminal { id, range },
                     None => Picked::Nothing,
                 }
             }

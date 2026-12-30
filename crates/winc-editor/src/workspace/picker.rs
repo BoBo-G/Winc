@@ -1,10 +1,11 @@
 //! 快速打开（⌘P）的文件索引和模糊匹配。
 //!
 //! [`FileIndex`] 在后台线程中遍历工作区，把相对路径存入紧凑的文件表，并按目录中的变化增量更新；
-//! [`FileIndex::search`] 对文件表做子序列匹配和打分。
+//! [`FileIndex::search`] 按子序列打分；快速打开还可用 `*` 按文件名筛选。
 
 mod fuzzy;
 mod scan;
+mod shared;
 
 use fuzzy::*;
 use scan::*;
@@ -30,7 +31,7 @@ use crate::workspace::watch::{Changes, rest_after};
 pub const MAX_FILES: usize = 200_000;
 /// 结果列表显示的最大条数（条）。
 pub const MAX_RESULTS: usize = 200;
-/// 单个查询词的最大长度（字符，取自调参）；超过时截去多余的部分，正常输入不会达到。
+/// 模糊查询的最大长度（字符，取自调参），限制子序列打分的开销。
 const MAX_QUERY_CHARS: usize = 128;
 /// 后台忙碌时最多暂存的变化路径数（个），与目录监视一批变化的上限（`watch::MAX_PATHS`）相同。
 ///
@@ -241,16 +242,13 @@ impl Files {
     }
 }
 
-/// 上一次查询及其命中的全部文件。
-///
-/// 查询继续追加字符时，新查询命中的文件一定在其中（`ab` 是某个路径的子序列，则 `a` 也是），
-/// 因此只需重新计算这些文件。
-#[derive(Debug, Default)]
-struct Narrowing {
-    /// 上一次查询的字符（已归一化）。
-    needle: Vec<char>,
-    /// 上一次命中的文件下标，按下标顺序。
-    hits: Vec<u32>,
+/// 面板沿用最近一次查询标出命中位置。子序列查询追加字符时只需重查上一次命中的文件。
+#[derive(Debug)]
+struct Results {
+    /// 上一次查询。
+    query: Query,
+    /// 只有对整张文件表的子序列查询可以缩小下次查询的范围。
+    candidates: Option<Vec<u32>>,
     /// 包括本次查询匹配的索引外历史文件，用于面板计数。
     total: usize,
 }
@@ -270,16 +268,22 @@ enum Job {
 #[derive(Default)]
 pub struct FileIndex {
     root: Option<PathBuf>,
+    /// 仅按访问历史匹配时用来换算路径。此时没有建立文件表，监视通知也不应触发遍历。
+    history_root: Option<PathBuf>,
+    /// 远端单目录枚举中的独立订阅。丢弃窗口或换表时自动撤销。
+    walk: Option<shared::Ticket>,
+    /// 保留到下一次全量遍历，避免把不同连接的增量条目并入旧表。
+    sources: Vec<Arc<shared::Source>>,
     /// 一并收录的附加目录：文件表中的路径前缀（其下的路径以它加 `/` 开头）和目录。
     extra: Arc<[(String, PathBuf)]>,
     /// 后台更新时先取得可变引用再修改，改好后整张表替换。
     files: Arc<Files>,
     /// 本窗口打开过、属于工作区但未被遍历收录的相对路径。排在索引文件的下标之后。
     opened: Vec<String>,
-    /// 快速打开中输入的工作区以外的文件：显示的路径（以 `/` 分隔）和完整路径，排在 `opened`
+    /// 快速打开中输入的文件表以外的文件：显示的路径（以 `/` 分隔）和完整路径，排在 `opened`
     /// 之后，见 [`Self::outside`]。
     outside: Option<(String, PathBuf)>,
-    narrowing: Narrowing,
+    results: Option<Results>,
     /// 后台线程检查该标志，决定是否提前结束（换了工作区、关闭窗口、重新遍历时置位）。
     cancel: Option<Arc<AtomicBool>>,
     /// 后台送回已建好、已更新的文件表的通道；没能更新（被取消、远端的目录没能查看）时送回
@@ -337,18 +341,37 @@ impl FileIndex {
     pub fn collect_now_with(root: &Path, extra: &[PathBuf]) -> FileIndex {
         let cancel = AtomicBool::new(false);
         let extra = extra_labels(root, extra);
+        let sources = shared::Source::all(root, &extra);
         let files = collect_all(root, &extra, MAX_FILES, &cancel);
         FileIndex {
             root: Some(root.to_path_buf()),
             extra,
+            sources,
             files: Arc::new(files),
             ..FileIndex::default()
         }
     }
 
+    /// 只为最近文件准备相对路径。不会把未遍历的目录标记为已建表。
+    pub fn prepare_history(&mut self, root: &Path, extra: &[PathBuf]) {
+        if self.root.is_none()
+            && (self.history_root.as_deref() != Some(root)
+                || !self.extra.iter().map(|(_, folder)| folder).eq(extra))
+        {
+            self.history_root = Some(root.to_owned());
+            self.extra = extra_labels(root, extra);
+        }
+    }
+
     /// 文件表是否正是为 `root` 和附加的目录 `extra` 建的。
     pub fn covers(&self, root: &Path, extra: &[PathBuf]) -> bool {
-        self.root.as_deref() == Some(root) && self.extra.iter().map(|(_, folder)| folder).eq(extra)
+        self.root.as_deref() == Some(root)
+            && self.extra.iter().map(|(_, folder)| folder).eq(extra)
+            && self.sources_current()
+    }
+
+    fn sources_current(&self) -> bool {
+        self.sources.iter().all(|source| source.current())
     }
 
     /// 把 `job` 交给后台线程执行，并取消正在进行的任务。
@@ -359,29 +382,55 @@ impl FileIndex {
             return;
         };
         self.cancel();
+        let job = if matches!(job, Job::Patch(_)) && !self.sources_current() {
+            Job::Walk
+        } else {
+            job
+        };
         // 整个重新遍历时重新确定前缀：根目录下可能新出现了同名的项。
         if matches!(job, Job::Walk) {
             let folders: Vec<PathBuf> = self.extra.iter().map(|(_, f)| f.clone()).collect();
             self.extra = extra_labels(&root, &folders);
+            self.sources = shared::Source::all(&root, &self.extra);
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::channel();
-        let worker_cancel = Arc::clone(&cancel);
+        self.started = matches!(job, Job::Patch(_)).then(Instant::now);
+        self.receiver = Some(receiver);
+        self.cancel = Some(Arc::clone(&cancel));
+        self.walk = None;
+        if matches!(job, Job::Walk)
+            && self.extra.is_empty()
+            && let [source] = self.sources.as_slice()
+        {
+            self.walk = Some(shared::start(
+                Arc::clone(source),
+                cancel,
+                sender,
+                self.wake.clone(),
+            ));
+            return;
+        }
+        let worker_cancel = cancel;
         let base = Arc::clone(&self.files);
         let extra = Arc::clone(&self.extra);
         let wake = self.wake.clone();
 
         // 远端的目录要等待网络，不占线程池中的线程。
-        let spawn = if winc_backend::is_remote(&root) {
+        let spawn = if !self.sources.is_empty() {
             background::spawn_blocking
         } else {
             background::spawn
         };
-        self.started = matches!(job, Job::Patch(_)).then(Instant::now);
         spawn(Box::new(move || {
             let files = match job {
                 Job::Walk => Some(Patched {
-                    files: Some(collect_all(&root, &extra, MAX_FILES, &worker_cancel)),
+                    files: Some(Arc::new(collect_all(
+                        &root,
+                        &extra,
+                        MAX_FILES,
+                        &worker_cancel,
+                    ))),
                     missing: Vec::new(),
                 }),
                 Job::Patch(paths) => patch(&root, &extra, &base, &paths, &worker_cancel),
@@ -394,9 +443,6 @@ impl FileIndex {
                 wake();
             }
         }));
-
-        self.cancel = Some(cancel);
-        self.receiver = Some(receiver);
     }
 
     /// 返回文件表所属的工作区根目录；没有索引时返回 `None`。
@@ -412,8 +458,7 @@ impl FileIndex {
     /// 上一次查询一共命中了几个文件，是截断到 [`MAX_RESULTS`] 条之前的数；查询为空或已清空时为
     /// `None`。
     pub fn matches(&self) -> Option<usize> {
-        let narrowing = &self.narrowing;
-        (!narrowing.needle.is_empty()).then_some(narrowing.total)
+        self.results.as_ref().map(|r| r.total)
     }
 
     /// 文件表是否为空。
@@ -430,6 +475,16 @@ impl FileIndex {
         };
 
         let changed = match receiver.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            // 旧会话的缺失路径不能清理新会话的最近访问记录。
+            _ if !self.sources_current() => {
+                self.missing.clear();
+                self.files = Arc::new(Files {
+                    failed: true,
+                    ..Files::default()
+                });
+                true
+            }
             Ok(Some(patched)) => {
                 if let Some(root) = &self.root {
                     let extra = &self.extra;
@@ -442,18 +497,20 @@ impl FileIndex {
                 }
                 let changed = patched.files.is_some();
                 if let Some(files) = patched.files {
-                    self.files = Arc::new(files);
-                    self.opened.clear();
-                    self.narrowing = Narrowing::default();
+                    self.files = files;
                 }
                 changed
             }
             Ok(None) => false,
-            Err(TryRecvError::Empty) => return false,
             // 后台任务已被取消并退出，不会再有结果。
             Err(TryRecvError::Disconnected) => false,
         };
+        if changed {
+            self.opened.clear();
+            self.forget_query();
+        }
         self.receiver = None;
+        self.walk = None;
         let took = self.started.take().map(|started| started.elapsed());
         self.rest = took.and_then(rest_after).map(|rest| Instant::now() + rest);
 
@@ -505,7 +562,21 @@ impl FileIndex {
                 folder != &collision && path.starts_with(&collision)
             })
         };
-        if changes.rescan || changes.paths.iter().any(label_collision) {
+        let remote = winc_backend::is_remote(&root);
+        if remote && (changes.rescan || !changes.paths.is_empty()) {
+            shared::invalidate(&root);
+        }
+        // 根目录的忽略规则变化也需要重扫。远端面板隐藏时和通知丢失一样推迟到使用时。
+        let rules_changed = remote
+            && changes.paths.iter().any(|path| {
+                path.parent() == Some(root.as_path())
+                    && (path.ends_with(".gitignore") || path.ends_with(".ignore"))
+            });
+        if changes.rescan
+            || rules_changed
+            || (!remote && changes.paths.iter().any(label_collision))
+            || (!eager_rewalk && !self.sources_current())
+        {
             if !eager_rewalk {
                 self.queued.clear();
                 self.rewalk = false;
@@ -556,7 +627,9 @@ impl FileIndex {
 
     /// 停止后台任务（换了工作区或关闭窗口时调用）。
     pub fn cancel(&self) {
-        if let Some(cancel) = &self.cancel {
+        if let Some(walk) = &self.walk {
+            walk.cancel();
+        } else if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::Relaxed);
         }
     }
@@ -581,6 +654,9 @@ impl FileIndex {
     ///
     /// 新表建好之前仍使用旧的文件表，面板不会突然变空；暂存的变化不必再处理，重新遍历会包含它们。
     pub fn refresh(&mut self) {
+        if let Some(root) = self.root().filter(|root| winc_backend::is_remote(root)) {
+            shared::invalidate(root);
+        }
         self.queued.clear();
         self.rewalk = false;
         self.start(Job::Walk);
@@ -588,7 +664,7 @@ impl FileIndex {
 
     /// 清空上一次查询命中的文件列表（每个文件最多 4 字节）；面板关闭后调用，下次输入从头计算。
     pub fn forget_query(&mut self) {
-        self.narrowing = Narrowing::default();
+        self.results = None;
     }
 
     /// 按查询打分排序，返回最多 [`MAX_RESULTS`] 条，每条是文件表下标。
@@ -597,7 +673,7 @@ impl FileIndex {
     pub fn search(&mut self, query: &str) -> Vec<usize> {
         // 结果里没有访问过的文件，下标、文件数也不再算上一次快速打开列入的那些。
         self.opened.clear();
-        self.search_files(query, self.len())
+        self.search_files(Query::fuzzy(query), self.len())
     }
 
     /// 快速打开也匹配当前窗口访问过的工作区文件。只合并路径，不遍历被忽略的目录。
@@ -607,7 +683,7 @@ impl FileIndex {
         opened: impl Iterator<Item = &'a Path>,
     ) -> Vec<usize> {
         self.keep_opened(opened);
-        self.search_files(query, self.quick_open_len())
+        self.search_files(Query::file(query), self.quick_open_len())
     }
 
     /// 只在 `paths`（绝对路径）中查找，返回文件表下标：工作区外的路径不列出，文件表中没有的
@@ -621,15 +697,21 @@ impl FileIndex {
         paths: impl Iterator<Item = &'a Path> + Clone,
     ) -> Vec<usize> {
         self.keep_opened(paths.clone());
-        let needle: Vec<char> = normalize(query).chars().collect();
+        let query = Query::file(query);
+        self.forget_query();
+        let indices = paths.filter_map(|path| self.position_of(path));
+        if query.is_empty() {
+            return indices.collect();
+        }
         let mut scratch = Scratch::default();
-        let mut scored: Vec<(u32, usize)> = paths
-            .filter_map(|path| self.position_of(path))
-            .filter_map(|index| match needle.is_empty() {
-                true => Some((0, index)),
-                false => score(&needle, self.file(index)?, &mut scratch).map(|s| (s, index)),
-            })
+        let mut scored: Vec<(u32, usize)> = indices
+            .filter_map(|index| Some((query.score(self.file(index)?, &mut scratch)?, index)))
             .collect();
+        self.results = Some(Results {
+            query,
+            candidates: None,
+            total: scored.len(),
+        });
         // 稳定排序：同分时保持原来的先后。
         scored.sort_by_key(|&(points, _)| std::cmp::Reverse(points));
         scored.into_iter().map(|(_, index)| index).collect()
@@ -649,7 +731,7 @@ impl FileIndex {
         self.opened = missing;
     }
 
-    /// 把工作区以外的文件 `path` 列为一项，返回它在快速打开结果中的下标；它不参与查找，
+    /// 把文件表以外的文件 `path` 列为一项，返回它在快速打开结果中的下标；它不参与查找，
     /// 下一次列出时换成新输入的。
     pub fn outside(&mut self, path: PathBuf) -> usize {
         let shown = winc_backend::display(&path)
@@ -663,36 +745,41 @@ impl FileIndex {
         self.len() + self.opened.len()
     }
 
-    fn search_files(&mut self, query: &str, count: usize) -> Vec<usize> {
-        let query = normalize(query);
-
+    fn search_files(&mut self, query: Query, count: usize) -> Vec<usize> {
         if query.is_empty() {
-            self.narrowing = Narrowing::default();
-            // 只取前 `MAX_RESULTS` 条：文件表最多有 `MAX_FILES` 个文件，不必先全部列出再截取。
+            self.forget_query();
+            // 只取前 `MAX_RESULTS` 条，不必先列出整张文件表。
             return (0..count.min(MAX_RESULTS)).collect();
         }
 
-        let needle: Vec<char> = query.chars().collect();
-        let narrowing = std::mem::take(&mut self.narrowing);
-        let candidates = (!narrowing.needle.is_empty() && needle.starts_with(&narrowing.needle))
-            .then_some(narrowing.hits.as_slice());
-        let mut scored = score_all(&self.files, &needle, candidates);
-        // 缩小搜索范围的缓存只包含后台文件表的下标；窗口历史可能在两次查询间改变。
-        let hits = scored.iter().map(|&(_, i)| i).collect();
+        // `*.go` 可以命中 `*.g` 未命中的文件，因此通配符查询不能沿用上一轮的候选集。
+        let candidates = self
+            .results
+            .as_ref()
+            .and_then(|last| match (&query, &last.query) {
+                (Query::Fuzzy(next), Query::Fuzzy(prev)) if next.starts_with(prev) => {
+                    last.candidates.as_deref()
+                }
+                _ => None,
+            });
+        let mut scored = score_all(&self.files, &query, candidates);
+        // 只缓存后台文件表的下标；窗口历史可能在两次查询间改变。
+        let candidates =
+            matches!(query, Query::Fuzzy(_)).then(|| scored.iter().map(|&(_, i)| i).collect());
         let mut scratch = Scratch::default();
         for index in self.len()..count {
             if let Some(points) = self
                 .file(index)
-                .and_then(|file| score(&needle, file, &mut scratch))
+                .and_then(|file| query.score(file, &mut scratch))
             {
                 scored.push((points, index as u32));
             }
         }
-        self.narrowing = Narrowing {
-            hits,
-            needle,
+        self.results = Some(Results {
+            query,
+            candidates,
             total: scored.len(),
-        };
+        });
 
         // 分数高的在前；同分时路径短的在前，仍相同时按路径字典序，使结果稳定。
         let path = |i: u32| self.file(i as usize).map_or("", |f| f.path);
@@ -712,17 +799,16 @@ impl FileIndex {
         scored.into_iter().map(|(_, i)| i as usize).collect()
     }
 
-    /// 返回查询 `query` 在第 `index` 个文件的路径里命中的字符下标（对齐方式与打分时相同），
-    /// 面板据此标出命中的字符；不命中或下标越界时返回空 `Vec`。
-    pub fn matched(&self, query: &str, index: usize) -> Vec<usize> {
-        let needle: Vec<char> = normalize(query).chars().collect();
-        self.file(index)
-            .and_then(|file| matched(&needle, file))
+    /// 返回上一次查询在结果行 `file` 中命中的字符下标，用于标出文件名和目录中的匹配部分。
+    pub fn matched(&self, file: IndexedFile<'_>) -> Vec<usize> {
+        self.results
+            .as_ref()
+            .and_then(|r| r.query.matched(file))
             .unwrap_or_default()
     }
 
     /// 返回绝对路径在工作区文件表中的显示路径，附加目录带有各自的前缀。
-    fn relative(&self, path: &Path) -> Option<String> {
+    pub fn relative(&self, path: &Path) -> Option<String> {
         let inside = |(label, folder): &(String, PathBuf)| {
             let relative = relative_in(folder, path)?;
             Some(format!("{label}/{relative}"))
@@ -730,7 +816,7 @@ impl FileIndex {
         self.extra
             .iter()
             .find_map(inside)
-            .or_else(|| relative_in(self.root.as_ref()?, path))
+            .or_else(|| relative_in(self.root.as_ref().or(self.history_root.as_ref())?, path))
     }
 
     /// 绝对路径 `path` 是否在后台文件表中：不在工作区里时为 `None`，在工作区里而未收录（被忽略、
@@ -760,7 +846,23 @@ impl FileIndex {
             let dirs = &file.path[..file.path.len() - file.name.len()];
             if dirs != last {
                 last = dirs;
+                // 附加目录前缀里共同上级的路径只用于显示，不能把它们列为项目目录。
+                let first = if dirs.starts_with("../") {
+                    self.extra
+                        .iter()
+                        .find_map(|(label, _)| {
+                            dirs.strip_prefix(label)?
+                                .starts_with('/')
+                                .then_some(label.len())
+                        })
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
                 for (end, _) in dirs.match_indices('/') {
+                    if end < first {
+                        continue;
+                    }
                     let dir = &dirs[..end];
                     let name = dir.rsplit('/').next().unwrap_or(dir);
                     if matches(name) && seen.insert(dir) {
@@ -809,7 +911,7 @@ impl FileIndex {
         if index == self.quick_open_len() {
             return self.outside.as_ref().map(|(_, path)| path.clone());
         }
-        let root = self.root.as_ref()?;
+        let root = self.root.as_ref().or(self.history_root.as_ref())?;
         Some(self.resolve(root, self.file(index)?.path))
     }
 
@@ -823,8 +925,11 @@ impl FileIndex {
 /// 返回表中的相对路径 `path` 对应的完整路径：以 `extra` 中某个前缀开头时在对应目录中，否则在 `root` 中。
 fn resolve_in(extra: &[(String, PathBuf)], root: &Path, path: &str) -> PathBuf {
     let inside = |(label, folder): &(String, PathBuf)| {
-        let rest = path.strip_prefix(label.as_str())?.strip_prefix('/')?;
-        Some(absolute_in(folder, rest))
+        let rest = path.strip_prefix(label.as_str())?;
+        if rest.is_empty() {
+            return Some(folder.clone());
+        }
+        Some(absolute_in(folder, rest.strip_prefix('/')?))
     };
     extra
         .iter()

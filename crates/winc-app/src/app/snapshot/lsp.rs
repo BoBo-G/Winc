@@ -277,6 +277,7 @@ fn server_app(name: &str, fail: bool) -> (App, PathBuf, ServerKey, PathBuf) {
         user_options: None,
         overrides: Vec::new(),
         plugin_env: false,
+        python: None,
         project: None,
         env: Vec::new(),
     };
@@ -353,6 +354,15 @@ fn starts(trace: &Path) -> usize {
     methods(trace).iter().filter(|m| *m == "initialize").count()
 }
 
+/// 服务器收到的请求或通知所指向的文档。
+fn document_uri(frame: &winc_config::Json) -> Option<&str> {
+    frame
+        .get("params")?
+        .get("textDocument")?
+        .get("uri")?
+        .as_str()
+}
+
 /// 最新的 `root` 服务器是否收到了 `file` 的打开通知，且尚未关闭它。
 fn opened_on(trace: &Path, root: &Path, file: &Path) -> bool {
     let Ok(frames) = std::fs::read_to_string(trace) else {
@@ -383,12 +393,7 @@ fn opened_on(trace: &Path, root: &Path, file: &Path) -> bool {
         } else if server == Some(pid) {
             if method == Some("shutdown") {
                 open = false;
-            } else if params
-                .and_then(|params| params.get("textDocument"))
-                .and_then(|doc| doc.get("uri"))
-                .and_then(winc_config::Json::as_str)
-                == Some(uri.as_str())
-            {
+            } else if document_uri(&frame) == Some(uri.as_str()) {
                 match method {
                     Some("textDocument/didOpen") => open = true,
                     Some("textDocument/didClose") => open = false,
@@ -938,6 +943,7 @@ fn plugin_servers_found_in_project_folders_ask_before_starting() {
         user_options: None,
         overrides: Vec::new(),
         plugin_env: false,
+        python: None,
         project: None,
         env: Vec::new(),
     };

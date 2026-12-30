@@ -147,6 +147,7 @@ fn completion_server() -> ServerKey {
         env: Vec::new(),
         overrides: Vec::new(),
         plugin_env: false,
+        python: None,
         project: None,
     }
 }

@@ -57,8 +57,7 @@ pub(super) struct Found {
 impl App {
     pub(super) fn action_revisions(&self) -> Revisions {
         self.editor
-            .documents
-            .iter()
+            .every()
             .filter(|doc| doc.path.is_some())
             .map(|doc| (doc.id, doc.revision))
             .collect()
@@ -243,7 +242,7 @@ impl App {
         ))
     }
 
-    /// 用鼠标或光标作为弹出菜单的定位基准。
+    /// 用鼠标或光标作为弹出菜单的定位基准，停在第一项上。
     fn open_action_menu(&mut self) {
         if self
             .lsp

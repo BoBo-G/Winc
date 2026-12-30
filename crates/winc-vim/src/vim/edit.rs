@@ -449,7 +449,7 @@ impl Vim {
 }
 
 /// 把 `text` 中换行符之外的每个字素替换为 `with`。
-fn replaced(text: &str, with: char) -> String {
+pub(super) fn replaced(text: &str, with: char) -> String {
     let mut out = String::with_capacity(text.len());
     for grapheme in winc_core::movement::graphemes(text) {
         if matches!(grapheme, "\n" | "\r" | "\r\n") {

@@ -214,9 +214,14 @@ impl App {
         }
         match self.pointer.drag {
             Drag::PageCanvas => self.canvas_drag(),
-            Drag::SearchDialog { grab } => self.move_search_dialog(x, y, grab),
-            Drag::SearchDialogEdge { edge, from, rect } => {
-                self.resize_search_dialog((x, y), edge, (from, rect));
+            Drag::Floating {
+                panel,
+                edge,
+                from,
+                rect,
+            } => {
+                self.set_hover(Hover::None);
+                self.drag_floating(panel, edge, from, rect);
             }
             Drag::Picture { at } => self.drag_picture(x, y, at),
             Drag::TerminalSelect | Drag::TerminalMouse(_) => self.terminal_mouse_drag(x, y),
@@ -422,6 +427,7 @@ impl App {
                 start_x,
                 start_left,
             } => self.drag_diff_split(x, start_x, start_left),
+            Drag::CallDivider { grab } => self.drag_call_divider(x - grab),
             Drag::LogBranches {
                 start_x,
                 start_width,
@@ -599,7 +605,7 @@ impl App {
             Drag::Scrollbar {
                 bar: bar @ Scrollbar::Page(_),
                 grab,
-            } => self.drag_page_bar(bar, y, grab),
+            } => self.drag_page_bar(bar, (x, y), grab),
             Drag::Scrollbar {
                 bar: Scrollbar::Markdown,
                 grab,
@@ -653,15 +659,14 @@ impl App {
                 grab,
             } => {
                 let track = self.scroll_track();
-                let max = self.max_scroll_line();
-
-                if let Some(thumb) = scrollbar_thumb(track, 0.0, self.content_height())
-                    && let Some(doc) = self.editor.active_mut()
-                {
+                if let Some(thumb) = scrollbar_thumb(track, 0.0, self.content_height()) {
                     let at = scroll_for_thumb(track.y, track.h, thumb.h, y, grab, 1.0);
-                    set_scroll_line(doc, f64::from(at) * max);
+                    let extra =
+                        f64::from(self.find_scroll_room()) / f64::from(self.fonts.line_height);
+                    self.scroll_editor_to_row(
+                        f64::from(at) * (self.max_scroll_line() + extra) - extra,
+                    );
                 }
-
                 self.request_redraw();
             }
             Drag::Scrollbar {
@@ -715,7 +720,7 @@ impl App {
                     self.drag_page_text(doc, code);
                 }
             }
-            Drag::TableCells => self.drag_table(x, y),
+            Drag::Table { .. } => self.drag_table(x, y),
             Drag::Field => {
                 if let Some(field) = self.focused_field() {
                     let pos = field.view.position_at_point(x, y);

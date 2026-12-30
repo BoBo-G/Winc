@@ -5,26 +5,35 @@ use winit::keyboard::{Key, NamedKey};
 use super::*;
 
 use crate::app::editor::find::FindBar;
-use winc_theme::BAR_HEIGHT;
+use winc_layout::{PANEL_FIELD, SEARCH_PAD};
+use winc_theme::SIDEBAR_GAP;
 
 /// 查找、替换输入框最多显示的行数（取自调参），更多的行在框内滚动。
 const FIELD_MAX_LINES: usize = 5;
 /// 输入框每多一行增加的高度（逻辑像素），与折行的行高相同。
 const FIELD_LINE: f32 = 20.0;
 
+fn field_height(lines: usize) -> f32 {
+    PANEL_FIELD + (lines.clamp(1, FIELD_MAX_LINES) - 1) as f32 * FIELD_LINE
+}
+
 impl FindBar {
-    /// 返回查找条两行的高度（逻辑像素）：查找一行，替换一行。不展开替换时第二项为 0。
+    /// 第一行包含外边距，第二行按展开比例计入行间距与替换框。
     pub(crate) fn row_heights(&self) -> (f32, f32) {
         if !self.open {
             return (0.0, 0.0);
         }
-        let height =
-            |lines: usize| BAR_HEIGHT + (lines.clamp(1, FIELD_MAX_LINES) - 1) as f32 * FIELD_LINE;
-        let replace = match self.replace_open {
-            true => height(self.field_lines.1),
-            false => 0.0,
-        };
-        (height(self.field_lines.0), replace)
+        let find = field_height(self.field_lines.0) + 2.0 * SEARCH_PAD;
+        let replace = (SIDEBAR_GAP + self.replace_height()) * self.replace_share();
+        (find, replace)
+    }
+
+    pub(crate) fn replace_height(&self) -> f32 {
+        field_height(self.field_lines.1)
+    }
+
+    pub(crate) fn replace_share(&self) -> f32 {
+        self.replace_fx.share(self.replace_open)
     }
 }
 
@@ -40,8 +49,10 @@ impl App {
             return;
         }
         let (find, replace) = self.bars.find.row_heights();
-        self.layout.search.h = find + replace;
+        self.layout.search.h =
+            find + replace + winc_layout::SearchParts::toolbar_height(self.layout.search.w);
         self.layout.search_find_h = find;
+        self.place_find_gap(self.bars.find.top_gap);
         self.request_redraw();
     }
 

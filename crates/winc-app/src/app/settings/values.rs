@@ -91,6 +91,11 @@ impl App {
         } else if setting == Setting::StartupView {
             let choice = self.startup_view();
             (winc_layout::startup_view_label(choice).to_owned(), false)
+        } else if matches!(setting, Setting::LspEnabled | Setting::DebugEnabled) {
+            (
+                winc_layout::tool_mode_label(self.tool_mode(setting)).to_owned(),
+                false,
+            )
         } else if setting == Setting::GitPullMode {
             let choice = self.config.git_pull.unwrap_or_default();
             (winc_layout::pull_mode_label(choice).to_owned(), false)
@@ -142,6 +147,9 @@ impl App {
                 .and_then(winc_editor::Encoding::from_key)
                 .unwrap_or(winc_editor::Encoding::Utf8);
             (winc_editor::encoding::label(enc).to_owned(), false)
+        } else if setting == Setting::MarkdownDefaultView {
+            let label = winc_layout::markdown_view_label(self.config.markdown_default_view);
+            (label.to_owned(), false)
         } else if setting == Setting::TextWidth {
             let choice = self.config.markdown_text_width.unwrap_or_default();
             (winc_layout::text_width_label(choice).to_owned(), false)
@@ -235,48 +243,45 @@ impl App {
         self.request_redraw();
     }
 
-    /// `setting` 是否写在配置文件里；没有对应配置项的为否。
-    pub(crate) fn setting_is_set(&self, setting: Setting) -> bool {
-        if setting == Setting::Proxy {
-            return self.config.network_proxy.is_some() || self.config.system_proxy.is_some();
+    /// 打开设置或配置变化时同步子项。展开时尽量让新增的行可见，主项仍留在窗口内。
+    fn refresh_setting_details(&mut self) {
+        let details = winc_layout::SettingDetails::read(|parent| match parent {
+            Setting::BackgroundImage => self.config.ui_background_image.is_some(),
+            _ => self.switch_on(parent),
+        });
+        let previous = self.settings.listed.details;
+        if previous == details {
+            return;
         }
-        setting.key().is_some_and(|key| self.config.is_set(key))
-    }
-
-    /// 返回 `setting` 当前取值的文字，只用来比较两份配置下的取值是否相同。
-    fn setting_shown(&self, setting: Setting) -> String {
-        match setting.control() {
-            // 插件为某些语言开启了保存时格式化时，写了开或关都与默认不同。
-            SettingControl::Switch
-                if setting == Setting::FormatOnSave
-                    && !self.plugin_format_on_save_languages().is_empty() =>
-            {
-                format!("{:?}", self.config.format_on_save)
-            }
-            SettingControl::Switch => self.switch_on(setting).to_string(),
-            SettingControl::Stepper => self.setting_value(setting).0,
-            SettingControl::Choice => self.choice_text(setting).0,
-            SettingControl::Themes => {
-                format!("{:?}", self.config.theme.unwrap_or(ThemeChoice::Auto))
-            }
-            _ => self.setting_is_set(setting).to_string(),
+        self.settings.listed.details = details;
+        self.settings.cache = None;
+        self.settings.scroll_base = None;
+        if self.settings_searching() || !details.changed_on(previous, self.settings.selected.page())
+        {
+            return;
         }
+        self.settings.fold = None;
+        // 另一窗口收起正在编辑的子项时，不能在失焦后把隐藏的草稿写回。
+        if self
+            .settings
+            .editing
+            .as_ref()
+            .is_some_and(|(s, _)| details.visible_target(*s) != *s)
+        {
+            self.settings_cancel_field();
+        }
+        self.settle_setting_details();
+        self.reveal_setting_rows(self.settings.selected);
     }
 
     /// 重新找出取值与默认不同的设置项（`SettingsState::changed`）：写在配置文件里，并且去掉
     /// 这一项后取值会变的。
     pub(in crate::app) fn refresh_changed_settings(&mut self) {
         self.refresh_format_on_save_note();
-        let modules = winc_layout::Modules {
-            git: true,
-            terminal: true,
-            remote: true,
-            plugins: true,
-            lsp: true,
-            debug: true,
-        };
+        self.refresh_setting_details();
         let mut changed = Vec::new();
-        for setting in Setting::all(&self.settings.listed, modules) {
+        let mut defaults = Config::default();
+        for setting in Setting::for_reset(&self.settings.listed) {
             if setting == Setting::Proxy {
                 if self.proxy_mode() != ProxyMode::DEFAULT {
                     changed.push(setting);
@@ -286,16 +291,56 @@ impl App {
             let Some(key) = setting.key().filter(|key| self.config.is_set(key)) else {
                 continue;
             };
-            let now = self.setting_shown(setting);
-            let mut plain = self.config.clone();
-            plain.unset(key);
-            let written = std::mem::replace(&mut self.config, plain);
-            let default = self.setting_shown(setting);
-            self.config = written;
-            if now != default {
+            let differs = match setting.control() {
+                // 插件为部分语言开启了保存时格式化时，全局开或关都是覆盖。
+                SettingControl::Switch if setting == Setting::FormatOnSave => {
+                    self.config.format_on_save == Some(true)
+                        || !self.plugin_format_on_save_languages().is_empty()
+                }
+                SettingControl::Switch => {
+                    // 其余开关只依赖自身和运行环境，共用一份空配置。
+                    let current = self.switch_on(setting);
+                    std::mem::swap(&mut self.config, &mut defaults);
+                    let default = self.switch_on(setting);
+                    std::mem::swap(&mut self.config, &mut defaults);
+                    current != default
+                }
+                SettingControl::Themes => self.config.theme != Some(ThemeChoice::Auto),
+                control @ (SettingControl::Stepper | SettingControl::Choice) => {
+                    // 终端字号继承编辑器字号、搜索方式跟随键位方案等，只移除当前键。
+                    let shown = |app: &Self| match control {
+                        SettingControl::Stepper => app.stepper_text(setting),
+                        _ => app.choice_text(setting).0,
+                    };
+                    let current = shown(self);
+                    let mut plain = self.config.clone();
+                    plain.unset(key);
+                    let written = std::mem::replace(&mut self.config, plain);
+                    let default = shown(self);
+                    self.config = written;
+                    current != default
+                }
+                _ => true,
+            };
+            if differs {
                 changed.push(setting);
             }
         }
+        let listed = &self.settings.listed;
+        changed.extend(
+            listed
+                .debug_languages
+                .iter()
+                .filter(|&&id| self.config.debug_languages.contains_key(id))
+                .map(|&id| Setting::DebugLanguage(id)),
+        );
+        changed.extend(
+            listed
+                .debug_adapters
+                .iter()
+                .filter(|&&name| self.config.debug_adapters.contains_key(name))
+                .map(|&name| Setting::DebugAdapter(name)),
+        );
         // 各键的归属合在一项配置里，逐键比较默认的归属。
         let keys = self.settings.listed.vim_keys.iter();
         changed.extend(
@@ -315,36 +360,51 @@ impl App {
 
     /// 把 `setting` 恢复为默认：去掉配置文件中的这一项，效果与在设置页中改回默认相同。
     pub(in crate::app) fn settings_reset(&mut self, setting: Setting) {
+        // 重置时不先提交当前行的草稿，尤其不能先写入即将清除的密钥或命令。
+        if self
+            .settings
+            .editing
+            .as_ref()
+            .is_some_and(|(s, _)| *s == setting)
+        {
+            self.settings_cancel_field();
+        } else {
+            self.settings_leave_field();
+        }
+        if let Setting::DebugLanguage(id) = setting {
+            return self.settings_set_debugger(id, None);
+        }
+        if let Setting::DebugAdapter(_) = setting {
+            return self.settings_commit_debug_adapter(setting, None);
+        }
         if matches!(setting, Setting::PluginValue(..)) {
             return self.reset_plugin_value(setting);
         }
         if let Some(secret) = AppSecret::of(setting) {
-            self.settings_cancel_field();
             if secret == AppSecret::AiApiKey {
                 self.remove_configured_ai_api_key();
             }
             return self.clear_app_secret(secret);
         }
         if setting == Setting::Proxy {
-            self.settings_cancel_field();
             self.set_proxy(None, None);
             return;
         }
         if let Setting::VimKey(c) = setting {
-            self.settings_leave_field();
             self.reset_vim_key(c);
             return;
         }
         let Some(key) = setting.key().filter(|key| self.config.is_set(key)) else {
             return;
         };
-        self.settings_leave_field();
         self.vim_forget_option(setting);
         let mut config = self.config.clone();
         config.unset(key);
-        self.adopt_config(config);
-        self.settings.error = None;
-        self.save_config();
+        self.with_settings_fold(setting, |app| {
+            app.adopt_config(config);
+            app.settings.error = None;
+            app.save_config();
+        });
     }
 }
 

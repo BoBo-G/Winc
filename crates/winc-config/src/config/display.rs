@@ -104,6 +104,31 @@ impl SmoothCaret {
     }
 }
 
+/// 用户为 Markdown 文档指定的初始视图。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkdownView {
+    /// 只显示源代码。
+    Code,
+    /// 分栏显示源代码与预览。
+    Split,
+    /// 只显示预览。
+    Preview,
+}
+
+impl MarkdownView {
+    /// 全部固定视图，顺序与设置中菜单的顺序一致。
+    pub const ALL: [Self; 3] = [Self::Code, Self::Split, Self::Preview];
+
+    /// 配置和补全共用的写法。
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Split => "split",
+            Self::Preview => "preview",
+        }
+    }
+}
+
 /// Markdown 预览正文的最大宽度：更宽的预览中正文居中、两侧留白。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextWidth {

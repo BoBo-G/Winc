@@ -6,9 +6,12 @@
 //! 线程。
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
+
+use winc_backend::remote::{read_window, with_read_window};
 
 /// 线程池同时存在的最大线程数（个）。
 ///
@@ -41,8 +44,10 @@ pub(crate) fn both<A: Send, B>(
     if !together || !winc_backend::remote::may_block() {
         return (first(), second());
     }
+    // 同一次打开附带的配置读取与正文属于同一窗口，不能按连接的后台任务排队。
+    let window = read_window();
     std::thread::scope(|scope| {
-        let first = scope.spawn(first);
+        let first = scope.spawn(move || with_read_window(window, first));
         let second = second();
         let first = first
             .join()
@@ -67,15 +72,18 @@ pub(crate) fn together<T: Send>(
     let take = || {
         let mut done = Vec::new();
         loop {
-            let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let index = next.fetch_add(1, Ordering::Relaxed);
             if index >= count {
                 return done;
             }
             done.push((index, work(index)));
         }
     };
+    let window = read_window();
     let mut done: Vec<(usize, T)> = std::thread::scope(|scope| {
-        let helpers: Vec<_> = (1..limit.min(count)).map(|_| scope.spawn(take)).collect();
+        let helpers: Vec<_> = (1..limit.min(count))
+            .map(|_| scope.spawn(|| with_read_window(window, take)))
+            .collect();
         let mut done = take();
         for helper in helpers {
             done.extend(
@@ -131,15 +139,24 @@ fn spawn_blocking_task(task: Task) {
     }
 }
 
-/// 邀请最多 `helpers` 个 `pool` 中的线程与调用线程一起执行 `work`（每个线程调用一次）。
-///
-/// 调用线程在此之后应自己也执行 `work`，完成后用 [`Crew::wait`] 等待帮手结束。`work` 必须自行
-/// 从共享的任务中逐份领取，领完即返回：帮手何时开始、是否开始都不确定。
-fn crew_in(pool: &'static Pool, helpers: usize, work: Arc<dyn Fn() + Send + Sync>) -> Crew {
+/// 领取一份工作并完成。返回真表示还有未分配的工作。
+type Share = dyn Fn() -> bool + Send + Sync;
+
+/// 邀请最多 `helpers` 个帮手。调用方也逐份领取，不能依赖帮手启动。
+fn crew_in(pool: &'static Pool, helpers: usize, work: &Arc<Share>, kind: Kind) -> Crew {
     let shared = Arc::new(CrewState::default());
     for _ in 0..helpers {
-        let (shared, work) = (Arc::clone(&shared), Arc::clone(&work));
-        pool.spawn(Box::new(move || {
+        invite(pool, Arc::clone(&shared), Arc::downgrade(work), kind);
+    }
+    Crew { shared }
+}
+
+/// 后台帮手每完成一份检查一次队列。若有其他任务，在队尾重新排一次，
+/// 让小文件、备份和其他窗口的索引先获得机会。调用线程不让出，饱和时仍能完成所有份。
+fn invite(pool: &'static Pool, shared: Arc<CrewState>, work: std::sync::Weak<Share>, kind: Kind) {
+    pool.submit(
+        (kind == Kind::Scan).then(|| Arc::clone(&shared)),
+        Box::new(move || {
             {
                 let mut count = shared.lock();
                 if count.closed {
@@ -147,8 +164,7 @@ fn crew_in(pool: &'static Pool, helpers: usize, work: Arc<dyn Fn() + Send + Sync
                 }
                 count.started += 1;
             }
-            // 帮手发生 panic 时（unwind 构建，如测试）也要计为已完成，否则 `Crew::wait`
-            // 会一直等待。
+            // 即使帮手发生 panic 也要通知等待方。
             struct Done(Arc<CrewState>);
             impl Drop for Done {
                 fn drop(&mut self) {
@@ -156,11 +172,17 @@ fn crew_in(pool: &'static Pool, helpers: usize, work: Arc<dyn Fn() + Send + Sync
                     self.0.done.notify_all();
                 }
             }
-            let _done = Done(shared);
-            work();
-        }));
-    }
-    Crew { shared }
+            let done = Done(shared);
+            // 必须先释放对任务的强引用，再通知调用方。未开始的邀请不会延长文件句柄的寿命。
+            let Some(take) = work.upgrade() else { return };
+            while take() {
+                if pool.lock().waiting(kind, &done.0) {
+                    invite(pool, Arc::clone(&done.0), work, kind);
+                    break;
+                }
+            }
+        }),
+    );
 }
 
 /// 由 [`crew_in`] 邀请的帮手线程的句柄，用于等待它们结束。
@@ -194,7 +216,7 @@ impl Crew {
     /// 等待帮手结束：尚未开始的帮手不再执行 `work`，已经开始的等它们完成。
     ///
     /// 在调用线程自己的那份工作做完之后调用。
-    pub fn wait(self) {
+    fn wait(self) {
         let mut count = self.shared.lock();
         count.closed = true;
         while count.finished < count.started {
@@ -221,16 +243,42 @@ pub fn split<R: Send + 'static>(
     threads: usize,
     work: impl Fn(usize) -> R + Send + Sync + 'static,
 ) -> Vec<R> {
-    split_in(pool(), parts, threads, work)
+    split_in(pool(), parts, threads, Kind::Regular, work)
+}
+
+/// 大文件的额外扫描线程只使用池中可借的名额。调用方照常参与，不等待空位。
+pub(crate) fn try_split_index<R: Send + 'static>(
+    parts: usize,
+    threads: usize,
+    work: impl Fn(usize, &AtomicBool) -> std::io::Result<R> + Send + Sync + 'static,
+) -> std::io::Result<Vec<R>> {
+    // 任一段短读或发生错误后不再发起新段的读取。在途段在块间检查同一标记，
+    // 已记录的实际错误必须交回调用者，不能用取消错误将其覆盖。
+    let failed = AtomicBool::new(false);
+    split_in(pool(), parts, threads, Kind::Scan, move |i| {
+        if failed.load(Ordering::Relaxed) {
+            return None;
+        }
+        let result = work(i, &failed);
+        // 较早的段可能更晚才收到取消，只交付最先登记的错误。
+        if result.is_err() && failed.swap(true, Ordering::Relaxed) {
+            return None;
+        }
+        Some(result)
+    })
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 fn split_in<R: Send + 'static>(
     pool: &'static Pool,
     parts: usize,
     threads: usize,
+    kind: Kind,
     work: impl Fn(usize) -> R + Send + Sync + 'static,
 ) -> Vec<R> {
-    if parts <= 1 || threads <= 1 {
+    if parts <= 1 || threads <= 1 || (kind == Kind::Scan && pool.max <= 1) {
         return (0..parts).map(work).collect();
     }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -239,19 +287,18 @@ fn split_in<R: Send + 'static>(
     let take = {
         let (next, results) = (Arc::clone(&next), Arc::clone(&results));
         move || {
-            loop {
-                let part = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if part >= parts {
-                    return;
-                }
-                let result = work(part);
-                results.lock().unwrap_or_else(PoisonError::into_inner)[part] = Some(result);
+            let part = next.fetch_add(1, Ordering::Relaxed);
+            if part >= parts {
+                return false;
             }
+            let result = work(part);
+            results.lock().unwrap_or_else(PoisonError::into_inner)[part] = Some(result);
+            next.load(Ordering::Relaxed) < parts
         }
     };
-    let take: Arc<dyn Fn() + Send + Sync> = Arc::new(take);
-    let crew = crew_in(pool, (threads - 1).min(parts - 1), Arc::clone(&take));
-    take();
+    let take: Arc<Share> = Arc::new(take);
+    let crew = crew_in(pool, (threads - 1).min(parts - 1), &take, kind);
+    while take() {}
     crew.wait();
     let mut results = results.lock().unwrap_or_else(PoisonError::into_inner);
     results
@@ -270,12 +317,45 @@ struct Pool {
     keep_alive: Duration,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Regular,
+    Scan,
+}
+
 struct State {
     queue: VecDeque<Task>,
+    /// 只有索引的帮手走这个队列。发起索引的任务仍可使用全部普通名额。
+    scans: VecDeque<(Arc<CrewState>, Task)>,
     /// 已创建且未退出的线程数（个），包含空闲线程。
     threads: usize,
     /// 正在等待任务的空闲线程数（个）。
     idle: usize,
+}
+
+impl State {
+    fn waiting(&self, kind: Kind, crew: &Arc<CrewState>) -> bool {
+        // 预留普通名额时可能始终有本次索引的邀请在排队。它们领取的是同一批分段，
+        // 无需每段都让位给自己；另一批即使排在同批邀请后面也应有机会执行。
+        !self.queue.is_empty()
+            || (kind == Kind::Scan
+                && self
+                    .scans
+                    .iter()
+                    .any(|(other, _)| !Arc::ptr_eq(crew, other)))
+    }
+
+    /// 作决定时当前线程已计入非空闲数。每次取工作都按实际占用重新计算，
+    /// 留出最后一个名额接收普通任务。饱和时由索引的调用者继续完成。
+    fn next(&mut self, max: usize) -> Option<Task> {
+        if let Some(task) = self.queue.pop_front() {
+            return Some(task);
+        }
+        if self.threads - self.idle < max {
+            return self.scans.pop_front().map(|(_, task)| task);
+        }
+        None
+    }
 }
 
 impl Pool {
@@ -283,6 +363,7 @@ impl Pool {
         Pool {
             state: Mutex::new(State {
                 queue: VecDeque::new(),
+                scans: VecDeque::new(),
                 threads: 0,
                 idle: 0,
             }),
@@ -297,15 +378,22 @@ impl Pool {
     }
 
     fn spawn(&'static self, task: Task) {
-        let mut state = self.lock();
-        state.queue.push_back(task);
+        self.submit(None, task);
+    }
 
-        // 每个空闲线程领走一个任务；队列中超出空闲线程数的任务才需要新建线程。
-        if state.queue.len() <= state.idle {
-            self.ready.notify_one();
-            return;
-        }
-        if state.threads >= self.max {
+    fn submit(&'static self, scan: Option<Arc<CrewState>>, task: Task) {
+        let mut state = self.lock();
+        let limit = if let Some(crew) = scan {
+            state.scans.push_back((crew, task));
+            self.max - 1
+        } else {
+            state.queue.push_back(task);
+            self.max
+        };
+        if state.threads >= limit || state.queue.len() + state.scans.len() <= state.idle {
+            if state.idle > 0 && state.threads - state.idle < limit {
+                self.ready.notify_one();
+            }
             return;
         }
         state.threads += 1;
@@ -320,9 +408,11 @@ impl Pool {
             let mut state = self.lock();
             state.threads -= 1;
             if state.threads == 0 {
-                let queued: Vec<Task> = state.queue.drain(..).collect();
+                let queued = std::mem::take(&mut state.queue);
+                let scans = std::mem::take(&mut state.scans);
                 drop(state);
                 queued.into_iter().for_each(|task| task());
+                scans.into_iter().for_each(|(_, task)| task());
             }
         }
     }
@@ -340,7 +430,7 @@ impl Pool {
         loop {
             let mut state = self.lock();
             let task = loop {
-                if let Some(task) = state.queue.pop_front() {
+                if let Some(task) = state.next(self.max) {
                     break task;
                 }
                 state.idle += 1;
@@ -350,7 +440,10 @@ impl Pool {
                     .unwrap_or_else(PoisonError::into_inner);
                 state = next;
                 state.idle -= 1;
-                if waited.timed_out() && state.queue.is_empty() {
+                if waited.timed_out()
+                    && state.queue.is_empty()
+                    && (state.scans.is_empty() || state.threads - state.idle >= self.max)
+                {
                     // 在持有同一把锁时把 `threads` 减 1：此后提交的任务看到的线程数已不含本线程，
                     // 会新建线程，不会排给已经退出的线程。
                     state.threads -= 1;

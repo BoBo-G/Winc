@@ -14,7 +14,7 @@ use crate::parser::Command;
 use crate::text;
 
 /// 返回符号 `with` 对应的一对文字；字母、数字与需要输入标签名的写法返回 `None`。
-fn pair_of(with: char) -> Option<(String, String)> {
+pub(super) fn pair_of(with: char) -> Option<(String, String)> {
     let plain = |open: &str, close: &str| Some((open.to_owned(), close.to_owned()));
     match with {
         '(' => plain("( ", " )"),
@@ -32,11 +32,11 @@ fn pair_of(with: char) -> Option<(String, String)> {
 
 /// 两侧的符号在文本中的位置区间：左侧与右侧各一段。
 #[derive(Debug, Clone, Copy)]
-struct Pair {
+pub(super) struct Pair {
     /// 左侧的符号。
-    open: (usize, usize),
+    pub(super) open: (usize, usize),
     /// 右侧的符号。
-    close: (usize, usize),
+    pub(super) close: (usize, usize),
 }
 
 impl Vim {
@@ -85,10 +85,8 @@ impl Vim {
             self.failed = true;
             return;
         };
-        let (open, close) = match new.map(pair_of) {
-            Some(Some(pair)) => pair,
-            Some(None) => return self.error(host, Message::Unsupported),
-            None => (String::new(), String::new()),
+        let Some((open, close)) = new.map_or_else(|| Some(Default::default()), pair_of) else {
+            return self.error(host, Message::Unsupported);
         };
         let text = host.text();
         let replace = |(from, to): (usize, usize), inserted: String| Change {
@@ -105,7 +103,7 @@ impl Vim {
     }
 
     /// 返回光标 `cursor` 两侧的符号 `with` 的位置；找不到时返回 `None`。
-    fn pair_at(&self, host: &impl Host, cursor: usize, with: char) -> Option<Pair> {
+    pub(super) fn pair_at(&self, host: &impl Host, cursor: usize, with: char) -> Option<Pair> {
         let text = host.text();
         let shape = match with {
             '(' | ')' | 'b' => Shape::Paren,

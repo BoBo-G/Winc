@@ -101,9 +101,9 @@ fn remote_alias_uses_the_dirty_document() {
             mode: 0,
             uid: 0,
             nlink: 1,
-            dev: 1,
-            ino: 2,
         }),
+        identity: Some((1, 2)),
+        changed: None,
     };
     let access = fs::FileAccess {
         root: None,
@@ -124,7 +124,7 @@ fn remote_alias_uses_the_dirty_document() {
     let doc = app.diff_document(&real, &resolved).unwrap().unwrap();
     assert_eq!(doc.path.as_ref(), Some(&link));
     assert!(doc.is_dirty());
-    metadata.unix.as_mut().unwrap().ino += 1;
+    metadata.identity = Some((1, 3));
     resolved.file = scope::Identity::from_file((real.clone(), metadata));
     assert!(app.diff_document(&real, &resolved).is_err());
 }

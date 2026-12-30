@@ -30,7 +30,7 @@ impl App {
             view.set_advance(self.metrics.advance);
             let layout = DiffLayout::for_view(cell, share, line_numbers, view, status, staging);
             let parts = diff_parts(body, view, layout);
-            let cols = parts.wrap_columns(cell);
+            let cols = parts.wrap_columns(cell, self.layout.scrollbar_hit());
             changed |= view.set_wrap(wrap.then_some((cols, tab_width)));
         }
         changed
@@ -61,7 +61,7 @@ impl App {
             .chain(doc.diff.as_ref())
             .map(|view| {
                 let parts = self.diff_parts_in(area, view);
-                DiffHScroll::of(&parts, view, cell, tab_width)
+                DiffHScroll::of(&parts, view, cell, tab_width, self.layout.scrollbar_hit())
             })
             .max_by(|a, b| a.max.total_cmp(&b.max))
     }

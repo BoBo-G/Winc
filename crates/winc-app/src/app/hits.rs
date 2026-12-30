@@ -4,6 +4,13 @@
 
 use super::*;
 
+/// 名称后的恢复按钮。悬停或键盘选中时显示完整操作名。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ResetLink {
+    pub(crate) setting: winc_layout::Setting,
+    pub(crate) area: Rect,
+}
+
 /// 内联提示中一部分文字的命中范围。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InlayHit {
@@ -258,8 +265,10 @@ pub struct Hits {
     ///
     /// 文字宽度要到绘制时才知道，悬停和点击使用这里记录的位置。
     pub(crate) install_links: Vec<(winc_layout::Setting, Rect)>,
+    /// 名称旁的校验图标，按截短后的名称宽度定位。
+    pub(crate) setting_issues: Vec<(winc_layout::Setting, Rect)>,
     /// 当前帧绘制出的「恢复默认」的位置，以及它所属的设置项；位置随名称的宽度而定。
-    pub(crate) reset_links: Vec<(winc_layout::Setting, Rect)>,
+    pub(crate) reset_links: Vec<ResetLink>,
     /// 当前帧「快捷键」页中绘制出的按钮、链接和键帽上的 ×；位置随文字宽度而定，悬停和点击用
     /// 这里的。
     pub(crate) keys_parts: Vec<(Rect, winc_layout::SettingsPart)>,
@@ -370,6 +379,7 @@ impl Hits {
             pdf_tools,
             latex_status,
             install_links,
+            setting_issues,
             reset_links,
             keys_parts,
             tab_switch,
@@ -461,6 +471,7 @@ impl Hits {
         pdf_tools.clear();
         *latex_status = Rect::default();
         install_links.clear();
+        setting_issues.clear();
         reset_links.clear();
         keys_parts.clear();
         tab_switch.clear();

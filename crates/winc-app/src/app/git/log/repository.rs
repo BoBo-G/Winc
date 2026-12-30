@@ -31,16 +31,72 @@ impl App {
             let Some(view) = doc.log.as_deref_mut() else {
                 return;
             };
+            // 从单仓库扩展到多个仓库时，原有的具体引用仍只属于原仓库。
+            if roots.len() > 1
+                && view.repositories.is_empty()
+                && let Some(previous) = &view.root
+                && !view.query.branches.iter().all(|name| name == "HEAD")
+            {
+                view.query.repository_branches = view
+                    .query
+                    .branches
+                    .drain(..)
+                    .map(|name| (previous.clone(), name))
+                    .collect();
+            }
             let query = std::mem::take(&mut view.query);
             view.restart(Some(root), Vec::new());
             view.query = query;
             view.query.pin = None;
+            view.query
+                .repository_branches
+                .retain(|(repo, _)| roots.contains(repo));
+            if roots.len() == 1 && !view.query.repository_branches.is_empty() {
+                view.query.branches = view
+                    .query
+                    .repository_branches
+                    .drain(..)
+                    .map(|(_, name)| name)
+                    .collect();
+            }
             view.repositories = if roots.len() > 1 { roots } else { Vec::new() };
         }
         self.git.log.reset_navigation();
         self.load_log(id);
+        self.git.log.branches_scroll = 0.0;
+        self.git.log.branch_fold = None;
+        self.refresh_log_ref_trees();
         self.relayout();
         self.request_redraw();
+    }
+
+    /// 仓库移除后不能再沿用它的分支下标或让日志继续查询原路径。
+    pub(in crate::app::git) fn forget_log_repositories(&mut self, removed: &[PathBuf]) {
+        let affected: Vec<_> = self
+            .log_documents()
+            .filter_map(|doc| {
+                let view = doc.log.as_ref()?;
+                view.repositories
+                    .iter()
+                    .any(|root| removed.contains(root))
+                    .then_some(doc.id)
+            })
+            .collect();
+        if affected.is_empty() {
+            return;
+        }
+        for id in affected {
+            self.git.log.restarted(id);
+            self.git.log.dirty.insert(id);
+        }
+        for root in removed {
+            if let Some(cancel) = self.git.log.ref_trees.pending.remove(root) {
+                cancel.cancel();
+            }
+        }
+        self.git.log.branch_rows.get_mut().take();
+        self.git.log.branch_fold = None;
+        self.flush_dirty_log();
     }
 
     /// 使用工作区仓库的顺序，筛选子集时各仓库的颜色保持不变。
@@ -65,6 +121,19 @@ impl App {
                 || root.display().to_string(),
                 |i| self.git_repository_name(i),
             )
+    }
+
+    /// 不同工作区目录下可能有同名仓库，菜单和分支树均用完整路径区分。
+    pub(crate) fn log_repository_title(&self, root: &Path) -> String {
+        let name = self.log_repository_name(root);
+        if self.git.repositories.iter().enumerate().any(|(i, path)| {
+            path != root
+                && path.file_name() == root.file_name()
+                && self.git_repository_name(i) == name
+        }) {
+            return root.display().to_string();
+        }
+        name
     }
 
     /// 当前仓库筛选的简短说明。
@@ -187,6 +256,7 @@ impl App {
             }
         }
         self.git.log.reset_navigation();
+        self.sync_log_trunks();
         if loading_any {
             self.git.log.list_waiting = Some(Instant::now() + LOADING_DELAY);
         }
@@ -217,18 +287,25 @@ impl App {
         }
     }
 
-    /// 要在当前日志标签的仓库里改动（签出、拣选、重置等）：它不是当前仓库时先换过去。
-    ///
-    /// 若该仓库已不在已知仓库列表中且无法确认其仍然存在，不再将其重新设为当前仓库。
-    pub(in crate::app) fn follow_log_root(&mut self) {
-        let Some(root) = self.active_log_root().map(Path::to_path_buf) else {
-            return;
-        };
-        if Some(&root) == self.git.root.as_ref() {
-            return;
+    /// 切换到日志选中提交所在的仓库。目标失效时返回假，调用方须停止写操作。
+    pub(in crate::app) fn follow_log_root(&mut self) -> bool {
+        self.active_log_root()
+            .map(Path::to_path_buf)
+            .is_some_and(|root| self.activate_log_root(&root))
+    }
+
+    /// 合并日志只允许操作列表内的仓库。单独打开的文件历史还可以来自工作区之外。
+    pub(super) fn activate_log_root(&mut self, root: &Path) -> bool {
+        let listed = self.git.repositories.iter().any(|path| path == root);
+        if !listed && self.log_view().is_none_or(|v| !v.repositories.is_empty()) {
+            return false;
         }
-        let known_worktree = || {
-            self.git.worktrees.iter().any(|w| w.path == root)
+        // 本地嵌套仓库的 `.git` 消失后，Git 会沿目录向上找到外层仓库。
+        // 远端目录不在界面线程上查找，只接受已知仓库和工作树。
+        let known = if winc_backend::is_remote(root) {
+            listed
+                || self.git.root.as_deref() == Some(root)
+                || self.git.worktrees.iter().any(|w| w.path == root)
                 || self
                     .git
                     .summary_worktrees
@@ -237,14 +314,17 @@ impl App {
                     .values()
                     .flatten()
                     .any(|w| w.path == root)
+        } else {
+            winc_editor::git::is_repository(root)
         };
-        let known = self.git.repositories.contains(&root)
-            || known_worktree()
-            || (!winc_backend::is_remote(&root)
-                && winc_editor::git::repository_presence(&[&root]) == [Some(true)]);
-        if known {
-            self.git_set_root(Some(root));
+        if !known {
+            self.flash(t!("git-not-a-repository"));
+            return false;
         }
+        if self.git.root.as_deref() != Some(root) {
+            self.git_set_root(Some(root.to_owned()));
+        }
+        true
     }
 }
 

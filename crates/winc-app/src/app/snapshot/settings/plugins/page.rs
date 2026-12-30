@@ -154,13 +154,31 @@ fn language_server_page_follows_the_plugins() {
     app.open_settings();
     assert_eq!(listed(&app), []);
 
-    app.config.plugins_active.insert("acme.go".into(), true);
-    app.refresh_plugins();
+    // 插件同时提供两种工具。启用插件不应覆盖任一种工具的手动禁用。
+    app.set_tool_mode(Setting::LspEnabled, Some(false));
+    app.set_tool_mode(Setting::DebugEnabled, Some(false));
+    app.set_plugin(0, true);
+    assert_eq!(app.config.plugins_active.get("acme.go"), Some(&true));
+    assert_eq!(app.config.lsp_enabled, Some(false));
+    assert_eq!(app.config.debug_enabled, Some(false));
+    assert_eq!(listed(&app), []);
+
+    app.set_tool_mode(Setting::LspEnabled, None);
+    assert_eq!(listed(&app), [SettingsPage::LanguageServices]);
+    app.set_tool_mode(Setting::DebugEnabled, None);
     assert_eq!(
         listed(&app),
         [SettingsPage::LanguageServices, SettingsPage::Debug]
     );
     app.settings_show_page(SettingsPage::Debug);
+    let go = Setting::DebugLanguage("go");
+    click_part(&mut app, SettingsPart::Field(go));
+    app.run_menu_command(crate::app::input::context_menu::MenuCommand::ToolDisable);
+    assert_eq!(app.config.debug_languages["go"], winc_config::NO_TOOL);
+    assert!(app.lsp_enabled());
+    app.settings_reset(go);
+    assert!(!app.config.debug_languages.contains_key("go"));
+    assert!(app.settings_layout().row(go).is_some());
     shoot_if_asked(&mut app, "settings-debug-plugin");
     app.settings_show_page(SettingsPage::LanguageServices);
     shoot_if_asked(&mut app, "settings-lsp-plugin");

@@ -36,6 +36,7 @@ pub(super) struct Glyph {
 }
 
 type Point = (usize, usize);
+type PageLines = (usize, Vec<[f64; 4]>);
 pub(super) type Selection = (Point, Point);
 
 #[derive(Default)]
@@ -483,6 +484,53 @@ impl Mount {
         self.text
             .selection
             .and_then(|(a, b)| (a != b).then_some((a.min(b), a.max(b))))
+    }
+
+    /// 按页收集标注范围。空白页可以跳过，缺少字形位置或超出单页上限时拒绝整个选区。
+    pub fn selected_lines(&self, layers: &Layers) -> Result<Vec<PageLines>, &'static str> {
+        let (Some((a, b)), Some(book)) = (self.range(), &self.book) else {
+            return Ok(Vec::new());
+        };
+        let mut pages = Vec::new();
+        for i in a.0..=b.0 {
+            let Some(layer) = layers.get(self, i).filter(|l| l.geometry) else {
+                return Err(t!("plugin-view-text"));
+            };
+            let Some(page) = book.pages.get(i) else {
+                return Err(t!("plugin-view-invalid"));
+            };
+            let mut lines: Vec<(Rect, u64)> = Vec::new();
+            for g in &layer.glyphs {
+                if a >= (i, g.end) || (i, g.start) >= b {
+                    continue;
+                }
+                match lines.last_mut() {
+                    Some((last, line))
+                        if *line == g.line && adjacent(*last, g.bounds, g.vertical) =>
+                    {
+                        *last = enclosing(*last, g.bounds);
+                    }
+                    _ => lines.push((g.bounds, g.line)),
+                }
+            }
+            let lines: Vec<_> = (lines.into_iter())
+                .map(|(r, _)| {
+                    let x = f64::from(r.x).clamp(0., page.width);
+                    let y = f64::from(r.y).clamp(0., page.height);
+                    let w = f64::from(r.right()).min(page.width) - x;
+                    [x, y, w, f64::from(r.bottom()).min(page.height) - y]
+                })
+                .filter(|&[_, _, w, h]| w.min(h) >= 0.001)
+                .take(objects::MAX_MARK_LINES + 1)
+                .collect();
+            if lines.len() > objects::MAX_MARK_LINES {
+                return Err(t!("plugin-view-invalid"));
+            }
+            if !lines.is_empty() {
+                pages.push((i, lines));
+            }
+        }
+        Ok(pages)
     }
 
     /// 优先完成分块、复制与查找，再请求可见页的几何信息。

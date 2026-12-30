@@ -23,7 +23,7 @@ impl Upload {
         let path = input.bytes()?.to_vec();
         let (bom, in_memory) = (input.u8()? != 0, input.u8()? != 0);
         let remaining = input.has_more().then(|| input.u64()).transpose()?;
-        let root = if remaining.is_some() && input.has_more() {
+        let root = if remaining.is_some() {
             let raw = input.bytes()?;
             (!raw.is_empty())
                 .then(|| host_path::native(raw))
@@ -73,7 +73,7 @@ impl Upload {
 
     pub(super) fn accept(&mut self, count: usize) -> io::Result<()> {
         if let Some(left) = &mut self.remaining {
-            if *left > 256 << 20 || count as u64 > *left {
+            if count as u64 > *left {
                 return Err(io::ErrorKind::FileTooLarge.into());
             }
             *left -= count as u64;
@@ -96,7 +96,7 @@ impl Upload {
     /// 在目标所在的目录里建一个只有本进程能访问的临时文件并立即从目录中删除；`id` 是这次
     /// 保存的请求号，用来区分同时进行的几次保存。与目标在同一个文件系统上：那里原本就要有
     /// 放下这些内容的空间。
-    pub(super) fn spill(&self, id: u32) -> io::Result<std::fs::File> {
+    fn spill(&self, id: u32) -> io::Result<std::fs::File> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -131,26 +131,14 @@ impl Upload {
     }
 }
 
-/// 结束一次保存：`payload` 是 [`kind::SAVE_END`] 的载荷；`upload` 为 `None` 说明没有收到合法的
-/// 开始一帧。
-pub(super) fn finish_upload(upload: Option<Upload>, payload: &[u8]) -> io::Result<Vec<u8>> {
+/// 提交已经收齐的普通保存。取消使用独立的 [`kind::CANCEL`] 帧。
+pub(super) fn finish_upload(mut upload: Upload, payload: &[u8]) -> io::Result<Vec<u8>> {
     let mut input = Reader::new(payload);
-    let commit = input.u8()?;
-    let expected = if input.has_more() {
-        Some(
-            (input.u8()? != 0)
-                .then(|| wire::read_metadata(&mut input))
-                .transpose()?,
-        )
-    } else {
-        None
-    };
-    input.finish()?;
-    let upload = upload.ok_or_else(|| wire::invalid("save was not started"))?;
-    if commit == 0 {
-        return Err(io::Error::new(io::ErrorKind::Interrupted, "save abandoned"));
+    if input.u8()? != kind::SAVE_RESOLVED {
+        return Err(wire::invalid("invalid save mode"));
     }
-    let mut upload = upload;
+    let expected = wire::read_expected(&mut input)?;
+    input.finish()?;
     let options = crate::fs::SaveOptions {
         bom: upload.bom,
         in_memory: upload.in_memory,
@@ -159,7 +147,11 @@ pub(super) fn finish_upload(upload: Option<Upload>, payload: &[u8]) -> io::Resul
     };
     // 符号链接写入其指向的文件，不替换链接本身；文件尚不存在时按原路径新建。
     let path = host_path::native(&upload.path)?;
-    let resolved = real_path(&path).ok();
+    let resolved = match real_path(&path) {
+        Ok(real) => Some(real),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
     let target = resolved.as_deref().unwrap_or(&path);
     let saved = crate::fs::save_local(target, &options, |out| match &mut upload.spilled {
         Some(file) => {
@@ -171,12 +163,20 @@ pub(super) fn finish_upload(upload: Option<Upload>, payload: &[u8]) -> io::Resul
     });
     let result = match saved {
         Ok(metadata) => {
-            let mut reply = wire::write_metadata(Writer::default().u8(kind::SAVED), &metadata);
-            if commit == kind::SAVE_RESOLVED {
-                let resolved = resolved.or_else(|| real_path(&path).ok()).unwrap_or(path);
-                reply = reply.bytes(&host_path::wire(&resolved));
+            // 发布到解析出的真实路径后，原路径可能已被移走或链接改指另一处。
+            // 在服务端完成核对，不让客户端为普通保存多等一次往返。
+            let final_path = real_path(&path)
+                .map_err(|_| wire::invalid("could not resolve the published path"))?;
+            if resolved.as_ref().is_some_and(|old| *old != final_path)
+                || !crate::fs::inspect(&path, true).is_ok_and(|(_, found)| found == metadata)
+            {
+                return Err(wire::invalid("the published target has changed"));
             }
-            return Ok(reply.finish());
+            return Ok(
+                wire::write_metadata(Writer::default().u8(kind::SAVED), &metadata)
+                    .bytes(&host_path::wire(&final_path))
+                    .finish(),
+            );
         }
         Err(crate::fs::SaveError::ReadOnly) => kind::SAVE_READ_ONLY,
         Err(crate::fs::SaveError::IdentityWouldChange) => kind::SAVE_IDENTITY,

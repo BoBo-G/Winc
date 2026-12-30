@@ -1,5 +1,6 @@
 //! 多仓库日志以各自拓扑顺序增量合并；每个仓库只缓冲一小批提交。
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -55,24 +56,41 @@ impl RepositoryLog {
         query: &LogQuery,
         cancel: &Cancel,
     ) -> Result<Self, String> {
-        if repositories.is_empty() {
-            return git
-                .log_stream_cancellable(root, query, cancel)
-                .map(|stream| Self(StreamKind::Single(Box::new(stream))));
-        }
-        let sources = repositories
+        let single = repositories.is_empty();
+        let roots = repositories
             .iter()
-            .map(|root| {
-                Ok(RepositorySource {
-                    root: Arc::new(root.clone()),
-                    stream: git
-                        .log_stream_cancellable(root, query, cancel)
-                        .map_err(|error| format!("{}: {error}", root.display()))?,
-                    pending: VecDeque::new(),
-                    complete: false,
-                })
-            })
-            .collect::<Result<_, String>>()?;
+            .map(PathBuf::as_path)
+            .chain(single.then_some(root));
+        let mut sources = Vec::with_capacity(repositories.len());
+        let mut local = Cow::Borrowed(query);
+        for source in roots {
+            if !query.repository_branches.is_empty() {
+                local.to_mut().branches = query
+                    .repository_branches
+                    .iter()
+                    .filter(|(repo, _)| repo == source)
+                    .map(|(_, name)| name.clone())
+                    .collect();
+                // 空分支列表会让 Git 读取全部分支，未选中引用的仓库不能打开日志。
+                if local.branches.is_empty() {
+                    continue;
+                }
+            }
+            // 多个工作树可能共用提交对象，只在转到的工作树中固定它。
+            if query.pin.is_some() && !single {
+                local.to_mut().pin = query.pin.as_ref().filter(|_| source == root).cloned();
+            }
+            let stream = git.log_stream_cancellable(source, &local, cancel);
+            if single {
+                return stream.map(|stream| Self(StreamKind::Single(Box::new(stream))));
+            }
+            sources.push(RepositorySource {
+                root: Arc::new(source.to_path_buf()),
+                stream: stream.map_err(|error| format!("{}: {error}", source.display()))?,
+                pending: VecDeque::new(),
+                complete: false,
+            });
+        }
         Ok(Self(StreamKind::Multiple(sources)))
     }
 

@@ -97,6 +97,29 @@ fn a_jump_waits_for_its_tab_and_is_dropped_when_the_tab_closes() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 读取期间排除第一处匹配后，下一处复用了原序号，旧跳转不能再选中已排除的文字。
+#[test]
+fn removing_a_search_hit_cancels_its_pending_jump() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hits.txt");
+    std::fs::write(&path, "hit hit").unwrap();
+    let mut app = app_with(dir.path(), false);
+    app.show_global_search(false, None);
+    app.panels.global.query.set_text("hit");
+    app.run_global_search();
+    finish_search(&mut app);
+
+    let load = open_unloaded(&mut app, &path);
+    app.click_result(1, false);
+    app.dismiss_row(1);
+    deliver(&mut app, load);
+    assert_eq!(app.editor.active().unwrap().selection, Selection::point(0));
+    assert!(app.result_match().is_none());
+
+    app.click_result(1, false);
+    assert_eq!(app.result_match(), Some(Selection::new(4, 7)));
+}
+
 #[test]
 fn changes_on_disk_while_reading_are_picked_up() {
     let dir = sample_folder("loading-changed");

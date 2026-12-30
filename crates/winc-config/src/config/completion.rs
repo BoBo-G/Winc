@@ -1,5 +1,6 @@
-//! 按解析表和光标所在的对象生成补全。
+//! 按解析表和光标所在的对象生成补全，并定位设置搜索结果对应的配置项。
 
+use super::MarkdownView;
 use super::fields::{self, PROJECT_SECTIONS, SECTIONS, TOP_LEVEL, hosts, servers};
 use crate::plugin::authoring::{
     Completion, CompletionItem,
@@ -80,6 +81,96 @@ fn command_hint(name: &str) -> Hint {
 }
 
 impl ConfigFile {
+    fn sections(self) -> &'static [(&'static str, &'static [fields::Field])] {
+        match self {
+            Self::User => SECTIONS,
+            Self::Project => PROJECT_SECTIONS,
+            Self::Run => &[],
+        }
+    }
+
+    /// 返回 JSONC 原文中设置项（如 `vim.keys` 或 `theme`）的键名（含引号）的字节范围。
+    ///
+    /// 未设置时返回所属对象内的空范围，有合适的示例时一同返回。非空文档有语法错误或该节
+    /// 不是对象时不定位。耗时随文本长度增长，应在后台线程调用。
+    pub fn setting_location(
+        self,
+        text: &str,
+        key: &str,
+    ) -> Option<(std::ops::Range<usize>, Option<String>)> {
+        let (section, field) = match key.split_once('.') {
+            Some((section, name)) => {
+                let fields = self.sections().iter().find(|s| s.0 == section)?.1;
+                (Some(section), fields::find(fields, name)?)
+            }
+            None if self == Self::User => (None, fields::find(TOP_LEVEL, key)?),
+            None => return None,
+        };
+
+        let empty = text.trim().is_empty();
+        let (at, inside, comma) = if empty {
+            (0, false, false)
+        } else {
+            // 定位树容许未完成的输入。先检查完整语法，以免在未闭合的对象中提示添加重复键。
+            Json::parse_jsonc(text)?;
+            let root = tree::parse(text)?;
+            let entry = section.map_or(Some(&root), |name| root.get(name));
+            let object = entry.unwrap_or(&root);
+            let tree::Value::Object(members, true) = &object.value else {
+                return None;
+            };
+            if let Some(member) = entry.and_then(|s| s.member(field.key)) {
+                return Some((member.key_start..member.key_end, None));
+            }
+            (object.start + 1, entry.is_some(), !members.is_empty())
+        };
+
+        // 模块未开启时，搜索也可能从配置文件打开普通设置。没有适当的示例时只提示键名。
+        let value = match field.hint {
+            Hint::Object => "{}",
+            Hint::Array => "[]",
+            Hint::String if key == "window.color" => r##""#3366cc""##,
+            _ => return Some((at..at, None)),
+        };
+        let mut example = format!(r#""{}": {value}"#, field.key);
+        if let Some(section) = section.filter(|_| !inside) {
+            example = format!(r#""{section}": {{{example}}}"#);
+        }
+        if empty {
+            example = format!("{{{example}}}");
+        } else if comma {
+            example.push(',');
+        }
+        Some((at..at, Some(example)))
+    }
+
+    /// 可在设置中搜索的完整配置键。与读写和补全共用字段表，不展开用户定义的名称。
+    /// 运行配置另有文档结构，不属于设置。
+    pub fn setting_keys(self) -> &'static [String] {
+        use std::sync::OnceLock;
+        static USER: OnceLock<Vec<String>> = OnceLock::new();
+        static PROJECT: OnceLock<Vec<String>> = OnceLock::new();
+        let cache = match self {
+            Self::User => &USER,
+            Self::Project => &PROJECT,
+            Self::Run => return &[],
+        };
+        cache.get_or_init(|| {
+            let mut keys = Vec::new();
+            for &(section, fields) in self.sections() {
+                keys.extend(
+                    fields
+                        .iter()
+                        .map(|field| format!("{section}.{}", field.key)),
+                );
+            }
+            if self == Self::User {
+                keys.extend(TOP_LEVEL.iter().map(|field| field.key.to_owned()));
+            }
+            keys
+        })
+    }
+
     /// 按字节偏移返回补全，语言服务器的名称取自 `servers`。
     pub fn complete<'a>(
         self,
@@ -98,11 +189,7 @@ impl ConfigFile {
             })
             .collect();
         let path = path.as_slice();
-        let sections = match self {
-            Self::User => SECTIONS,
-            Self::Project => PROJECT_SECTIONS,
-            Self::Run => &[],
-        };
+        let sections = self.sections();
         let top = if self == Self::User { TOP_LEVEL } else { &[] };
         let section = |name: &str| sections.iter().find(|(s, _)| *s == name).map(|s| s.1);
         let run = self == Self::Run;
@@ -178,6 +265,7 @@ impl ConfigFile {
                     &[]
                 }
                 ["format", "commands" | "fixCommands"]
+                | ["debug", "languages"]
                 | ["remote", "hosts", _, "formatCommands"] => {
                     options.extend(languages().map(|s| (s, None)));
                     &[]
@@ -222,6 +310,12 @@ impl ConfigFile {
             [s] if section(s).is_some() => Hint::Object.choices(),
             [name] => fields::find(top, name)?.hint.choices(),
             ["editor", "defaultLanguage"] => return strings(range, languages()),
+            ["markdown", "defaultView"] => {
+                return strings(
+                    range,
+                    MarkdownView::ALL.into_iter().map(MarkdownView::as_str),
+                );
+            }
             [s, key] => fields::find(section(s)?, key)?.hint.choices(),
             ["lsp", "servers", _] | ["remote", "hosts", _] => Hint::Object.choices(),
             ["remote", "hosts", _, field] if hosts::FIELDS.contains(field) => match *field {
@@ -249,6 +343,21 @@ impl ConfigFile {
             }
             ["format", "commands" | "fixCommands", _]
             | ["remote", "hosts", _, "formatCommands", _] => &["\"\"", "false"],
+            ["debug", "adapters", _] => Hint::String.choices(),
+            ["debug", "languages", _] => {
+                let adapters = root
+                    .get("debug")?
+                    .get("adapters")
+                    .and_then(tree::Node::members);
+                let mut items = Vec::new();
+                for entry in adapters.unwrap_or_default() {
+                    if super::Config::valid_debug_adapter(&entry.key) {
+                        items.push(string(&entry.key));
+                    }
+                }
+                items.extend([literal("\"\""), literal("false")]);
+                return Some(Completion { range, items });
+            }
             ["plugins", "active", _] => Hint::Bool.choices(),
             _ => match argument? {
                 [] if matches!(command, Some([_])) => &["{}", "\"\"", "[]", "false"],
@@ -266,17 +375,19 @@ impl ConfigFile {
     }
 }
 
+fn string(value: &str) -> CompletionItem {
+    CompletionItem {
+        label: value.into(),
+        insert: quote(value),
+        detail: String::new(),
+        value: true,
+    }
+}
+
 fn strings<'a>(
     range: std::ops::Range<usize>,
     values: impl Iterator<Item = &'a str>,
 ) -> Option<Completion> {
-    let items: Vec<_> = values
-        .map(|s| CompletionItem {
-            label: s.into(),
-            insert: quote(s),
-            detail: String::new(),
-            value: true,
-        })
-        .collect();
+    let items: Vec<_> = values.map(string).collect();
     (!items.is_empty()).then_some(Completion { range, items })
 }

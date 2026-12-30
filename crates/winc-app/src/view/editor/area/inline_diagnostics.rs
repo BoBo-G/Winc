@@ -41,7 +41,7 @@ impl Screen<'_> {
         let bar = if self.app.layout.minimap.w > 0.0 {
             0.0
         } else {
-            SCROLLBAR_HIT
+            self.app.layout.scrollbar_hit()
         };
         self.text_rect.right() - bar - TAIL_GAP
     }

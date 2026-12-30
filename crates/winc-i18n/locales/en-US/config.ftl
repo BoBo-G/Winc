@@ -20,6 +20,7 @@ config-custom-theme-built-in-id = The file name is the ID of a built-in theme; i
 config-custom-theme-root-not-object = The top level of the theme file should be an object; ignored
 config-custom-theme-unknown-base = No built-in theme “{ $value }” for base; ignored
 config-custom-theme-invalid-color = { $name } should be a #RRGGBB or #RGB color; ignored
+config-custom-theme-invalid-style = { $name } should be italic, bold, bold italic, or plain; ignored
 
 ## 运行配置（.winc/run.json）。
 
@@ -29,7 +30,8 @@ config-run-duplicate-name = Duplicate configuration name “{ $name }”; later 
 config-run-depends-order-invalid = dependsOrder must be parallel or sequence; ignored
 config-run-unknown-dependency = Unknown configuration “{ $name }” in dependsOn
 config-run-dependency-cycle = Circular dependency in dependsOn: { $cycle }
-config-run-template-note = Each entry requires name and command (or dependsOn); args, cwd, env, and dependsOrder are optional.
+config-run-env-file-command = envFile requires a run configuration with a command
+config-run-template-note = Each entry requires name and command (or dependsOn); args, cwd, envFile, env, and dependsOrder are optional.
 config-debug-template-note = Debug entries require name and type. Remove the slashes to use this example.
 config-debug-draft-build = <command that builds the program with debug information>
 config-debug-draft-program = <path of the built program>
@@ -67,6 +69,7 @@ config-vim-handle-keys-invalid = { $name } should be an object whose values are 
 config-vim-leader-invalid = { $name } should be the notation of one key; ignored
 config-vim-keys-invalid = { $name } should be an array of mappings, each with mode (normal, visual, insert, or operator), keys, and to; ignored
 config-background-fit-invalid = { $name } must be fill, fit, stretch, or tile; ignored
+config-markdown-default-view-invalid = { $name } must be code, split, or preview. This value was ignored
 config-text-width-invalid = { $name } must be standard, wide, or full; ignored
 config-split-preview-position-invalid = { $name } must be right, left, bottom or top and was ignored
 config-outline-position-invalid = { $name } must be sidebar, bottom, or right and was ignored
@@ -316,6 +319,7 @@ config-json-too-deep = nesting is too deep
 config-found-value = { $message }. Found { $value }
 config-value-hidden = (value hidden)
 config-language-suggest = Unknown language “{ $language }”. Did you mean “{ $suggestion }”?
+config-debug-language-type = { $name } must be a debug adapter type name or false
 config-format-command-type = { $name } must be a command string or false
 config-run-required = { $name } must be a non-empty string without NUL characters
 config-run-string = { $name } must contain only strings without NUL characters

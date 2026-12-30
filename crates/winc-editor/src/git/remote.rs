@@ -561,10 +561,29 @@ impl Git {
         root: &Path,
         cancel: &Cancel,
     ) -> Result<(Vec<String>, Vec<Remote>), String> {
+        let stdout = self.remote_details(root, cancel)?;
+        Ok(parse_remotes(&String::from_utf8_lossy(&stdout)))
+    }
+
+    fn remote_details(&self, root: &Path, cancel: &Cancel) -> Result<Vec<u8>, String> {
         let mut command = self.command(root);
         command.args(["remote", "--verbose"]);
-        let stdout = self.run(&mut command, STATUS_TIMEOUT, cancel)?;
-        Ok(parse_remotes(&String::from_utf8_lossy(&stdout)))
+        self.run(&mut command, STATUS_TIMEOUT, cancel)
+    }
+
+    /// 一并比对获取地址和全部推送地址。地址可能含凭据，等待用户确认期间只保留指纹。
+    pub(super) fn remote_fingerprint(&self, root: &Path, remote: &str) -> Option<u64> {
+        let details = self.remote_details(root, &Cancel::default()).ok()?;
+        let mut fingerprint = Fnv::new();
+        let mut found = false;
+        for line in details.split(|&b| b == b'\n') {
+            if line.split(|&b| b == b'\t').next() == Some(remote.as_bytes()) {
+                fingerprint.write(line);
+                fingerprint.push(0);
+                found = true;
+            }
+        }
+        found.then(|| fingerprint.finish())
     }
 
     /// 把标签 `name` 推送到默认的远程仓库，返回 `git` 的结论。

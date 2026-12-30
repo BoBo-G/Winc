@@ -169,7 +169,7 @@ fn disclosure_angle(app: &mut App, doc: DocumentId, key: &Arc<str>, index: u16, 
     if raw >= 1.0 {
         return target;
     }
-    app.request_redraw();
+    app.keep_page_moving();
     let eased = 1.0 - (1.0 - raw).powi(3);
     if open {
         eased * FRAC_PI_2

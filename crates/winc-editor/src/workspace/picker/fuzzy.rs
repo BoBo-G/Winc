@@ -1,4 +1,4 @@
-//! 模糊匹配：子序列匹配和打分，文件多时分成几个线程计算。
+//! 快速打开的文件匹配：子序列打分和带 `*` 的文件名筛选，文件多时分成几个线程计算。
 
 use super::*;
 
@@ -8,41 +8,40 @@ use super::*;
 /// 文件数达到 [`PARALLEL_MIN`] 时分成几段，交给后台线程并行计算。
 pub(super) fn score_all(
     files: &Arc<Files>,
-    needle: &[char],
+    query: &Query,
     candidates: Option<&[u32]>,
 ) -> Vec<(u32, u32)> {
     let count = candidates.map_or(files.len(), <[u32]>::len);
-    let run =
-        |files: &Files, needle: &[char], candidates: Option<&[u32]>, from: usize, to: usize| {
-            let mut scratch = Scratch::default();
-            let mut out = Vec::new();
-            for k in from..to {
-                let i = candidates.map_or(k as u32, |c| c[k]);
-                if let Some(file) = files.get(i as usize)
-                    && let Some(s) = score(needle, file, &mut scratch)
-                {
-                    out.push((s, i));
-                }
+    let run = |files: &Files, query: &Query, candidates: Option<&[u32]>, from: usize, to: usize| {
+        let mut scratch = Scratch::default();
+        let mut out = Vec::new();
+        for k in from..to {
+            let i = candidates.map_or(k as u32, |c| c[k]);
+            if let Some(file) = files.get(i as usize)
+                && let Some(s) = query.score(file, &mut scratch)
+            {
+                out.push((s, i));
             }
-            out
-        };
+        }
+        out
+    };
 
     let threads = thread::available_parallelism()
         .map_or(1, |n| n.get())
         .min(MAX_THREADS);
     if count < PARALLEL_MIN || threads < 2 {
-        return run(files, needle, candidates, 0, count);
+        return run(files, query, candidates, 0, count);
     }
 
     // 后台线程拿不到这里借用的数据：文件表原本就是共享的（`Arc`），查询和候选集则需要各复制一次。
     let chunk = count.div_ceil(threads);
-    let (files, needle) = (Arc::clone(files), needle.to_vec());
+    let (files, query) = (Arc::clone(files), query.clone());
     let candidates: Option<Arc<[u32]>> = candidates.map(Arc::from);
     background::split(count.div_ceil(chunk), threads, move |part| {
         let from = part * chunk;
         run(
             &files,
-            &needle,
+            &query,
             candidates.as_deref(),
             from,
             (from + chunk).min(count),
@@ -53,17 +52,50 @@ pub(super) fn score_all(
     .collect()
 }
 
-/// 归一化查询词：去掉所有空白，反斜杠换成 `/`，截断到 [`MAX_QUERY_CHARS`] 个字符，逐字符转小写。
-///
-/// 空白不参与匹配，可以用空格分开路径的几部分；反斜杠是 Windows 上复制的路径里的分隔符。
-/// 中文没有大小写，转小写对它是恒等变换，因此不需要特殊处理。
-pub(super) fn normalize(query: &str) -> String {
-    query
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .take(MAX_QUERY_CHARS)
-        .map(|c| if c == '\\' { '/' } else { fold(c) })
-        .collect()
+/// 普通查询按子序列打分，带星号的文件查询从文件名向上逐段匹配。
+#[derive(Debug, Clone)]
+pub(super) enum Query {
+    Fuzzy(Vec<char>),
+    Glob { rooted: bool, parts: Vec<Segment> },
+}
+
+impl Query {
+    /// 空白可以分隔模糊查询的各部分，Windows 路径的反斜杠统一为 `/`。
+    pub(super) fn fuzzy(text: &str) -> Self {
+        Self::Fuzzy(
+            text.chars()
+                .filter(|c| !c.is_whitespace())
+                .take(MAX_QUERY_CHARS)
+                .map(|c| if c == '\\' { '/' } else { fold(c) })
+                .collect(),
+        )
+    }
+
+    /// 文件名模式保留空格和完整后缀，截断可能改变匹配的文件类型。
+    pub(super) fn file(text: &str) -> Self {
+        if !text.contains('*') {
+            return Self::fuzzy(text);
+        }
+        let mut path = text.trim().split(['/', '\\']).peekable();
+        let rooted = path.next_if_eq(&".").is_some();
+        let parts = path.map(Segment::new).collect();
+        Self::Glob { rooted, parts }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        matches!(self, Self::Fuzzy(needle) if needle.is_empty())
+    }
+
+    pub(super) fn score(&self, file: IndexedFile<'_>, scratch: &mut Scratch) -> Option<u32> {
+        align(self, file, scratch, None)
+    }
+
+    /// 面板只为可见的几行记录命中位置，沿用筛选时的对齐方式。
+    pub(super) fn matched(&self, file: IndexedFile<'_>) -> Option<Vec<usize>> {
+        let mut positions = Vec::new();
+        align(self, file, &mut Scratch::default(), Some(&mut positions))?;
+        Some(positions)
+    }
 }
 
 /// 把一个字符转成小写，保证一对一。
@@ -126,36 +158,113 @@ fn is_subsequence(needle: &[char], path: &str) -> bool {
     rest.peek().is_none()
 }
 
-/// 给一条路径打分；`needle` 不是路径的子序列时返回 `None`。
-///
-/// 分数是「命中质量」各项的累加：命中的字符挨在一起、在词首（`/`、`_`、`-`、`.` 后面）、在大写字母
-/// 前都加分；命中落在文件名那一段额外加分；命中占路径的比例越高越好，避免长路径靠数量取胜。
-///
-/// 所有下标都是字符下标：中文路径里一个字占三个字节，混用字节下标会把文件名那一段算错。
-pub(super) fn score(needle: &[char], file: IndexedFile<'_>, scratch: &mut Scratch) -> Option<u32> {
-    align(needle, file, scratch, None)
+/// 路径的一段。`*` 分隔的文字只在解析查询时拆分，匹配时首尾固定，中间各段依次查找。
+#[derive(Debug, Clone)]
+pub(super) struct Segment {
+    pieces: Vec<Vec<char>>,
 }
 
-/// 返回 `needle` 在路径里命中的字符下标（对齐方式与打分时相同），面板据此标出命中的字符；
-/// 不命中时返回 `None`。
-///
-/// 只对界面上显示的几行计算，不在打分的耗时路径上。
-pub(super) fn matched(needle: &[char], file: IndexedFile<'_>) -> Option<Vec<usize>> {
-    let mut best = Vec::new();
-    align(needle, file, &mut Scratch::default(), Some(&mut best))?;
-    Some(best)
+impl Segment {
+    fn new(text: &str) -> Self {
+        let pieces = text
+            .split('*')
+            .map(|s| s.chars().map(fold).collect())
+            .collect();
+        Self { pieces }
+    }
+
+    fn matches(
+        &self,
+        name: &str,
+        lower: &mut Vec<char>,
+        mut keep: Option<&mut Vec<usize>>,
+        start: usize,
+    ) -> Option<()> {
+        let (prefix, rest) = self.pieces.split_first()?;
+        let mut chars = name.chars().map(fold);
+        if !prefix.iter().all(|&c| chars.next() == Some(c)) {
+            return None;
+        }
+        if let Some(positions) = &mut keep {
+            positions.extend(start..start + prefix.len());
+        }
+        let Some((suffix, middle)) = rest.split_last() else {
+            return chars.next().is_none().then_some(());
+        };
+        if !suffix.iter().rev().all(|&c| chars.next_back() == Some(c)) {
+            return None;
+        }
+        // `*.go` 等只需检查首尾，不必展开整个文件名。
+        if !middle.is_empty() {
+            lower.clear();
+            lower.extend(chars);
+            let mut at = 0;
+            for piece in middle.iter().filter(|p| !p.is_empty()) {
+                at += lower[at..].windows(piece.len()).position(|w| w == piece)?;
+                if let Some(positions) = &mut keep {
+                    let pos = start + prefix.len() + at;
+                    positions.extend(pos..pos + piece.len());
+                }
+                at += piece.len();
+            }
+        }
+        if let Some(positions) = keep {
+            let end = start + name.chars().count();
+            positions.extend(end - suffix.len()..end);
+        }
+        Some(())
+    }
 }
 
-/// [`score`] 的实现；`keep` 不为 `None` 时把分数最高的那种对齐方式的命中位置存进去。
+/// 未指定的上级目录不限，`./` 开头的模式从工作区根目录匹配。
+fn glob(
+    parts: &[Segment],
+    rooted: bool,
+    file: IndexedFile<'_>,
+    lower: &mut Vec<char>,
+    mut keep: Option<&mut Vec<usize>>,
+) -> Option<()> {
+    let path = if rooted {
+        file.path
+    } else if parts.len() == 1 {
+        file.name
+    } else {
+        file.path
+            .rmatch_indices('/')
+            .nth(parts.len() - 1)
+            .map_or(file.path, |(at, _)| &file.path[at + 1..])
+    };
+    let mut start = keep.as_ref().map_or(0, |_| {
+        file.path[..file.path.len() - path.len()].chars().count()
+    });
+    let mut names = path.split('/');
+    for part in parts {
+        let name = names.next()?;
+        part.matches(name, lower, keep.as_deref_mut(), start)?;
+        if keep.is_some() {
+            start += name.chars().count() + 1;
+        }
+    }
+    names.next().is_none().then_some(())
+}
+
+/// 给一条路径打分；不匹配时返回 `None`。
+///
+/// 命中的字符挨在一起、在词首或文件名里都加分。记录位置时保留分数最高的对齐方式。
 fn align(
-    needle: &[char],
+    query: &Query,
     file: IndexedFile<'_>,
     scratch: &mut Scratch,
     mut keep: Option<&mut Vec<usize>>,
 ) -> Option<u32> {
-    if needle.is_empty() {
-        return Some(0);
-    }
+    let needle = match query {
+        Query::Fuzzy(needle) => needle.as_slice(),
+        Query::Glob { rooted, parts } => {
+            // 通配符只筛选文件，同分时沿用快速打开或最近打开的排序。
+            glob(parts, *rooted, file, &mut scratch.lower, keep)?;
+            return Some(0);
+        }
+    };
 
     // 先做不分配内存的子序列检查，通过的路径才展开成字符表细算。
     if !is_subsequence(needle, file.path) {

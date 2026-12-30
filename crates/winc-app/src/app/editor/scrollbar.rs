@@ -438,7 +438,11 @@ impl App {
                         && if area.horizontal() {
                             y >= r.bottom() - SCROLLBAR_HIT
                         } else {
-                            x >= r.right() - SCROLLBAR_HIT
+                            let hit = match area {
+                                ScrollArea::Editor => self.layout.scrollbar_hit(),
+                                _ => SCROLLBAR_HIT,
+                            };
+                            x >= r.right() - hit
                         }
                 })
         });

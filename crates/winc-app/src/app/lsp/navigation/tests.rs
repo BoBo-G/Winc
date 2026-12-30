@@ -16,6 +16,7 @@ fn test_server() -> ServerKey {
         env: Vec::new(),
         overrides: Vec::new(),
         plugin_env: false,
+        python: None,
         project: None,
     }
 }
@@ -199,17 +200,49 @@ fn header_source_candidates_cover_same_dir_and_include_src_pairs() {
     assert!(header_source_candidates(Path::new("/proj/src/main.rs")).is_empty());
 }
 
+fn reference_app(root: &Path) -> App {
+    let path = root.join("main.rs");
+    std::fs::write(&path, "fn main() {}\n").unwrap();
+    let mut app = App::for_test(Editor::default(), Config::default());
+    app.open_folder_now(root);
+    app.open_path(&path);
+    app.jump_to(0, 4, 0);
+    app.panels.global.query.set_text("previous");
+    app
+}
+
+/// 等待项目配置时，取消引用查询或开始新搜索后，旧请求不能再覆盖搜索词和焦点。
+#[test]
+fn canceled_references_cannot_replace_the_workspace_search() {
+    for new_search in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = reference_app(dir.path());
+        app.config.lsp_enabled = Some(true);
+        let root = app.editor.root().unwrap().to_owned();
+        let ticket = app.begin_lsp_project(&root);
+        app.probe_lsp(app.editor.active().unwrap().id, false);
+        app.find_references();
+        app.navigation_tick(Instant::now() + REFERENCE_DELAY);
+
+        let expected = if new_search {
+            app.show_global_search(false, Some("next".into()));
+            "next"
+        } else {
+            assert!(app.cancel_pending_navigation());
+            "previous"
+        };
+        let focus = app.focus;
+        assert!(app.accept_lsp_project(&root, &ticket, ProjectStamp::Missing, None));
+        assert_eq!(app.panels.global.query.text(), expected);
+        assert_eq!(app.focus, focus);
+    }
+}
+
 /// 空应答和超时都不能把用户现有的项目搜索替换成同名文本的匹配结果。
 #[test]
 fn empty_or_timed_out_references_preserve_the_workspace_search() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("main.rs");
-    std::fs::write(&path, "fn main() {}\n").unwrap();
-    let mut app = App::for_test(Editor::default(), Config::default());
-    app.open_folder_now(dir.path());
-    app.open_path(&path);
-    app.jump_to(0, 4, 0);
-    app.panels.global.query.set_text("previous");
+    let mut app = reference_app(dir.path());
     let focus = app.focus;
 
     let mut answer = |result| {

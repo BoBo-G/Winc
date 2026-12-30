@@ -21,9 +21,12 @@ use crate::exclude::{excluded, rules_for};
 /// 在版本库内时 `.gitignore` 只到版本库的根目录为止，与 Git 相同，上级目录的规则不影响版本库。
 /// 不在版本库内时 `.gitignore` 同样生效：下载的源码包也不会列出 `node_modules` 这类目录。
 pub fn walker(dir: &Path) -> WalkBuilder {
+    build_walker(dir, false)
+}
+
+/// 文件树只按名称隐藏点文件，不受系统隐藏属性或忽略规则中的例外影响。
+fn build_walker(dir: &Path, hide_hidden: bool) -> WalkBuilder {
     let mut builder = WalkBuilder::new(dir);
-    // `hidden(false)` 关闭 `ignore` 对以 `.` 开头的名字的过滤：`.github`、`.editorconfig`
-    // 仍然收录，只有排除的条目由 `filter_entry` 跳过。
     let root = dir.to_path_buf();
     let (_, rules) = rules_for(dir);
     builder
@@ -36,6 +39,9 @@ pub fn walker(dir: &Path) -> WalkBuilder {
         .require_git(in_repository(dir))
         .follow_links(true)
         .filter_entry(move |entry| {
+            if hide_hidden && entry.file_name().as_encoded_bytes().starts_with(b".") {
+                return false;
+            }
             let dir = entry.file_type().is_some_and(|kind| kind.is_dir());
             !rules.excludes(entry.path(), dir)
                 && !(dir && entry.path_is_symlink() && is_symlink_cycle(&root, entry.path()))
@@ -421,18 +427,31 @@ pub fn descend(path: &Path, dirs: usize, entries: usize) -> (Vec<PathBuf>, bool)
         return (Vec::new(), false);
     }
 
-    let mut walk = walker(path);
-    walk.follow_links(false);
-    walk.sort_by_file_name(|a, b| a.cmp(b));
+    descend_folders([path], false, dirs, entries)
+}
+
+/// 从工作区的各个根目录开始递归展开，共用目录和目录项上限。根目录由用户指定，不受其上级
+/// 目录的忽略规则限制。隐藏点文件时也跳过对应的子树。
+pub fn descend_folders<'a>(
+    folders: impl IntoIterator<Item = &'a Path>,
+    hide_hidden: bool,
+    dirs: usize,
+    entries: usize,
+) -> (Vec<PathBuf>, bool) {
     let (mut found, mut seen) = (Vec::new(), 0);
-    for item in walk.build().filter_map(Result::ok) {
-        seen += 1;
-        let dir = item.file_type().is_some_and(|kind| kind.is_dir());
-        if seen > entries || (dir && found.len() == dirs) {
-            return (found, true);
-        }
-        if dir {
-            found.push(item.into_path());
+    for folder in folders {
+        let mut walk = build_walker(folder, hide_hidden);
+        walk.follow_links(false);
+        walk.sort_by_file_name(|a, b| a.cmp(b));
+        for item in walk.build().filter_map(Result::ok) {
+            seen += 1;
+            let dir = item.file_type().is_some_and(|kind| kind.is_dir());
+            if seen > entries || (dir && found.len() == dirs) {
+                return (found, true);
+            }
+            if dir {
+                found.push(item.into_path());
+            }
         }
     }
     (found, false)

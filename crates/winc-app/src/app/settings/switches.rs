@@ -29,10 +29,13 @@ impl App {
             Setting::DragAndDrop => self.config.drag_and_drop != Some(false),
             Setting::AutoPair(pair) => self.config.auto_pairs.enabled(pair),
             Setting::StickyScroll => self.config.sticky_scroll != Some(false),
+            Setting::ScrollBeyondLastLine => self.config.scroll_beyond_last_line == Some(true),
             Setting::VimMode => self.config.vim_enabled == Some(true),
+            Setting::VimHelix => self.config.vim_helix == Some(true),
             Setting::VimFindBar => self.config.vim_find_bar == Some(true),
+            Setting::VimIgnoreCase => self.config.vim_ignore_case == Some(true),
+            Setting::VimSmartCase => self.config.vim_smart_case == Some(true),
             Setting::VimRelativeNumber => self.config.vim_relative_number == Some(true),
-            Setting::VimYankHighlight => self.config.vim_yank_highlight != Some(0),
             Setting::InsertSpaces => self.config.insert_spaces != Some(false),
             Setting::WordWrap => self.config.word_wrap == Some(true),
             Setting::AlignColumns => self.config.align_columns != Some(false),
@@ -140,6 +143,7 @@ impl App {
             Setting::ExplorerMenu => self.settings.integration.menu,
             Setting::FileAssociations => self.settings.integration.types,
             Setting::TerminalCursorBlinking => self.terminal_cursor_blinks(),
+            Setting::TerminalBoldIsBright => self.config.terminal_bold_is_bright == Some(true),
             Setting::TerminalCopyOnSelect => self.config.terminal_copy_on_select == Some(true),
             Setting::TerminalConfirmClose => self.config.terminal_confirm_close != Some(false),
             Setting::TerminalRestoreSession => self.config.terminal_restore_session != Some(false),
@@ -177,7 +181,7 @@ impl App {
             });
             return;
         }
-        self.apply_switch(setting, on);
+        self.with_settings_fold(setting, |app| app.apply_switch(setting, on));
     }
 
     fn apply_switch(&mut self, setting: Setting, on: bool) {
@@ -222,14 +226,28 @@ impl App {
             Setting::DragAndDrop => self.config.drag_and_drop = Some(on),
             Setting::AutoPair(pair) => self.config.auto_pairs.set(pair, Some(on)),
             Setting::StickyScroll => self.config.sticky_scroll = Some(on),
+            Setting::ScrollBeyondLastLine => {
+                self.config.scroll_beyond_last_line = Some(on);
+                self.clamp_text_scroll();
+            }
             Setting::VimMode => {
                 self.config.vim_enabled = Some(on);
                 self.vim_apply_config();
             }
+            Setting::VimHelix => {
+                self.config.vim_helix = Some(on);
+                self.vim_apply_config();
+            }
             Setting::VimFindBar => self.config.vim_find_bar = Some(on),
+            Setting::VimIgnoreCase => {
+                self.config.vim_ignore_case = Some(on);
+                self.vim_apply_config();
+            }
+            Setting::VimSmartCase => {
+                self.config.vim_smart_case = Some(on);
+                self.vim_apply_config();
+            }
             Setting::VimRelativeNumber => self.config.vim_relative_number = Some(on),
-            // 关闭记为 0 毫秒，打开恢复默认的时长。
-            Setting::VimYankHighlight => self.config.vim_yank_highlight = (!on).then_some(0),
             Setting::InsertSpaces => self.config.insert_spaces = Some(on),
             Setting::WordWrap => self.config.word_wrap = Some(on),
             Setting::AlignColumns => {
@@ -388,6 +406,10 @@ impl App {
                 self.settings.integration = crate::shell_integration::read();
             }
             Setting::TerminalCursorBlinking => self.config.terminal_cursor_blinking = Some(on),
+            Setting::TerminalBoldIsBright => {
+                self.config.terminal_bold_is_bright = Some(on);
+                self.terminal_theme_changed();
+            }
             Setting::TerminalCopyOnSelect => self.config.terminal_copy_on_select = Some(on),
             Setting::TerminalConfirmClose => self.config.terminal_confirm_close = Some(on),
             Setting::TerminalRestoreSession => self.config.terminal_restore_session = Some(on),

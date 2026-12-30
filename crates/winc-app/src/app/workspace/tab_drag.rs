@@ -7,7 +7,8 @@
 //!
 //! 拖出标签栏后标签回到原位，一张卡片跟随鼠标；松开后放进鼠标下的窗格或拆出新窗格（见
 //! [`App::tab_drop_at`]），按着 `⌥` 松开时原窗格保留这些标签。未命名文档的标签拖到文件树中的
-//! 目录上松开，在该目录中输入名字另存（见 [`App::start_save_entry`]）。
+//! 目录上松开，在该目录中输入名字另存（见 [`App::start_save_entry`]）。拖到编辑区以外的插件页面接收
+//! 文件的位置上松开，把文件交给插件，标签不动。
 
 use std::time::Instant;
 
@@ -140,9 +141,12 @@ impl App {
         let drag = *drag;
         self.panes.drop = None;
         self.tabs.save_into = None;
+        self.tabs.page_into = None;
         if outside {
             let docs = self.dragged_block(drag);
             self.tabs.save_into = self.tab_save_dir_at(&docs, (x, y));
+            let page = self.tab_page_drop_at(&docs, (x, y));
+            self.tabs.page_into = page.map(|(doc, id)| DropZone::Page(doc, id));
             self.reveal_terminal_drag_panel(&docs);
             let copy = self.pointer.modifiers.alt_key()
                 && docs
@@ -193,10 +197,38 @@ impl App {
             .flatten()
     }
 
+    /// 标签打开的本机文件。插件文件页面的路径记在页面上，差异视图指向的文件不参与投递。
+    fn tab_drop_file(&self, doc: DocumentId) -> Option<&Path> {
+        self.editor
+            .document(doc)?
+            .path
+            .as_deref()
+            .or_else(|| self.plugin_page_file(doc))
+            .filter(|path| !winc_backend::is_remote(path))
+    }
+
+    /// 拖出标签栏的 `docs` 在 (`x`, `y`) 松开时接收文件的插件页面和节点。
+    ///
+    /// 编辑区中的页面不算，标签在那里仍是移动或拆分。没有这样的节点或文件时为 `None`。
+    fn tab_page_drop_at(
+        &self,
+        docs: &[DocumentId],
+        (x, y): (f32, f32),
+    ) -> Option<(DocumentId, Arc<str>)> {
+        if self.editor_card().contains(x, y) {
+            return None;
+        }
+        let target = self.page_drop_at(x, y)?;
+        docs.iter()
+            .any(|&id| self.tab_drop_file(id).is_some())
+            .then_some(target)
+    }
+
     /// 结束拖动但不放到其他窗格（切到其他应用时收不到松开）。
     pub(in crate::app) fn cancel_tab_drag(&mut self) {
         self.panes.drop = None;
         self.tabs.save_into = None;
+        self.tabs.page_into = None;
         self.tabs.drag = None;
         self.tabs.rename_pending = None;
         self.finish_terminal_drag_panel();
@@ -239,8 +271,15 @@ impl App {
                     .any(|id| self.editor.document(*id).is_some_and(|doc| !doc.terminal));
             self.panes.drop = None;
             self.tabs.save_into = None;
+            self.tabs.page_into = None;
             if let Some(dir) = self.tab_save_dir_at(&docs, self.pointer.mouse) {
                 self.start_save_entry(drag.id, dir);
+            } else if let Some((doc, id)) = self.tab_page_drop_at(&docs, self.pointer.mouse) {
+                let paths = (docs.iter())
+                    .filter_map(|&id| self.tab_drop_file(id))
+                    .map(Path::to_path_buf)
+                    .collect();
+                self.send_page_drop(doc, &id, paths);
             } else if let Some((mut drop, _)) = self.editor_terminal_panel_drop(&docs) {
                 for document in docs {
                     self.move_editor_terminal_tab_to_panel(document, drop);

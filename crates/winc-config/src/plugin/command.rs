@@ -7,7 +7,8 @@ use super::issue::{
     required_choice, string, strings, text_field, unknown_keys,
 };
 use super::keys::{
-    COMMAND_FIELDS, COMMAND_LOCATIONS, COMMAND_SAVE, COMMAND_STDIN, OUTPUT_FIELDS, OUTPUT_TARGETS,
+    COMMAND_FIELDS, COMMAND_LOCATIONS, COMMAND_SAVE, COMMAND_STDIN, OUTPUT_FIELDS, OUTPUT_SPLITS,
+    OUTPUT_TARGETS,
 };
 use super::scope::{Place, Scope};
 use variants::variants;
@@ -97,6 +98,8 @@ pub enum CommandOutput {
     NewDocument {
         /// 新文档的语言标识。
         language: Option<String>,
+        /// 新窗格相对于当前窗格的位置，`None` 时在当前窗格中打开。
+        split: Option<Split>,
     },
     /// 写入剪贴板。
     Clipboard,
@@ -107,6 +110,19 @@ pub enum CommandOutput {
     },
     /// 打开标准输出最后一个非空行所指的文件夹。
     OpenFolder,
+}
+
+/// 新窗格相对于当前窗格的位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Split {
+    /// 左侧。
+    Left,
+    /// 右侧。
+    Right,
+    /// 上方。
+    Up,
+    /// 下方。
+    Down,
 }
 
 /// 插件命令启动前保存的文档范围。
@@ -473,6 +489,7 @@ impl CommandOutput {
                 let owned = [
                     ("path", "open"),
                     ("language", "newDocument"),
+                    ("split", "newDocument"),
                     ("title", "notify"),
                 ];
                 for (field, owner) in owned {
@@ -500,6 +517,12 @@ impl CommandOutput {
                     Some(_) => Some(super::language_field(value, "language")?),
                     None => None,
                 },
+                split: optional_choice(value, "split", OUTPUT_SPLITS)?.map(|side| match side {
+                    "left" => Split::Left,
+                    "right" => Split::Right,
+                    "up" => Split::Up,
+                    _ => Split::Down,
+                }),
             },
             "clipboard" => Self::Clipboard,
             "openFolder" => Self::OpenFolder,

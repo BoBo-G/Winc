@@ -8,7 +8,7 @@ workspace-quoted-name = “{ $name }”
 
 ## File tree and sidebar
 
-workspace-tree-expand-limit = Too many folders. Only the first { $count } were expanded.
+workspace-tree-expand-limit = Too many files or folders. Only some folders were expanded.
 workspace-tree-folder-hidden = This folder isn’t shown in the file tree
 workspace-tree-invalid-name = Invalid name
 workspace-tree-name-taken = An item with this name already exists
@@ -25,6 +25,7 @@ workspace-tree-tool-new-folder = New folder
 workspace-tree-tool-refresh = Refresh
 workspace-reloaded-from-disk = Reloaded from disk
 workspace-tree-tool-collapse-all = Collapse all folders
+workspace-tree-tool-expand-all = Expand all folders
 workspace-tree-tool-locate = Reveal active file
 workspace-sidebar-files = Files
 workspace-sidebar-search = Search
@@ -182,6 +183,7 @@ workspace-search-no-results-hint-ignored = Try other keywords or match options. 
 workspace-search-no-results-hint-open = Try other keywords or match options. Only open files are searched; turn this off next to Include.
 workspace-search-no-results-hint-no-folder = Try other keywords or match options. Without a folder, only open files are searched.
 workspace-search-remote-failed = The search on the remote host didn’t finish
+workspace-search-skipped-files = Some files were too large to search
 workspace-search-remote-failed-hint = The results are incomplete; search again
 workspace-search-not-utf8 = Not UTF-8 encoded; can’t replace
 workspace-search-tool-refresh = Search again
@@ -209,6 +211,7 @@ workspace-replace-all-busy = The previous Replace All hasn’t finished; try aga
 workspace-replace-all-searching = The search hasn’t finished; try Replace All again later
 workspace-replace-all-too-many = More than { $max } results; narrow the search before replacing all
 workspace-replace-all-remote-failed = The search on the remote host didn’t finish, so the results are incomplete; can’t replace all
+workspace-replace-all-skipped-files = Some files were too large to search. Narrow the search before replacing all
 workspace-replace-all-nothing = No results to replace
 workspace-replace-all-confirm-delete = Delete { $total ->
         [one] { $total } match
@@ -325,7 +328,8 @@ workspace-remote-dialog-key-placeholder = Optional; otherwise ssh config, agent 
 workspace-remote-dialog-key-choose = Choose Key File
 workspace-remote-dialog-missing-key = Key file not found
 workspace-remote-dialog-connect = Connect
-workspace-remote-dialog-connecting = Connecting…
+workspace-remote-dialog-connecting = Connecting to SSH Host…
+workspace-remote-dialog-checking = Checking Server…
 workspace-remote-dialog-preparing = Preparing Server…
 workspace-remote-dialog-downloading = Downloading Server ({ $percent }%)…
 workspace-remote-dialog-installing = Installing Server…
@@ -381,6 +385,7 @@ workspace-port-forwarded = Forwarded { $remote } on { $host } to { $local }
 workspace-port-stopped = Stopped forwarding { $remote }
 workspace-port-forgotten = { $remote } is no longer remembered for { $host }
 workspace-remote-connecting = Connecting to { $host }…
+workspace-remote-checking = Checking the server on { $host }…
 workspace-remote-preparing = Preparing the server for { $host }…
 workspace-remote-downloading = Downloading the server for { $host } ({ $percent }%)…
 workspace-remote-installing = Installing the server program on { $host }…
@@ -502,7 +507,7 @@ workspace-picker-folders-new-window = { $platform ->
 } Open in New Window
 workspace-picker-no-recent-folders = No recently opened folders or files
 workspace-picker-no-matching-folders = No matching folders or files
-workspace-conflict-modified = “{ $name }” was changed by another app
+workspace-conflict-modified = Check the version of “{ $name }” on disk
 
 ## Tooltips
 
@@ -593,6 +598,11 @@ workspace-status-vim-insert = INSERT
 workspace-status-vim-visual = VISUAL
 workspace-status-vim-visual-line = VISUAL LINE
 workspace-status-vim-visual-block = VISUAL BLOCK
+workspace-status-vim-select = SELECT
+workspace-status-vim-filter-select = select:
+workspace-status-vim-filter-split = split:
+workspace-status-vim-filter-keep = keep:
+workspace-status-vim-filter-remove = remove:
 workspace-status-vim-replace = REPLACE
 workspace-status-vim-recording = recording @{ $name }
 workspace-status-vim-confirm = replace with { $text }? (y/n/a/q/l)
@@ -682,6 +692,7 @@ workspace-save-admin-unavailable = Can’t ask for administrator rights: no auth
 workspace-save-admin-prompt = Winc wants to save “{ $name }” as administrator.
 workspace-saved = Saved { $name }
 workspace-move-already-open = The other window already has { $names } open. These tabs stayed here.
+workspace-move-save-large-first = Recovery backups cannot move with tabs. Save { $names } before moving or copy to a new window.
 workspace-move-saving-one = “{ $name }” is still saving and wasn’t moved
 workspace-move-saving-many = { $count ->
         [one] { $count } file is still saving and wasn’t moved
@@ -743,6 +754,8 @@ workspace-stdin-read-failed = Couldn’t read standard input: { $error }
 workspace-stdin-truncated = Only the first { $size } MB of standard input was read
 workspace-backup-locked = This folder is open in another Winc window; unsaved changes in this window won’t be backed up automatically
 workspace-backup-failed = Couldn’t back up unsaved changes: { $error }
+workspace-backup-recovery-failed = Winc couldn’t safely restore the edits. The backup was kept at { $path }
+workspace-backup-incremental-unavailable = Winc can’t back up the latest edits to “{ $name }”. Save the file to protect your changes.
 
 workspace-recent-clear = Clear
 workspace-recent-clear-title = Clear Recent?

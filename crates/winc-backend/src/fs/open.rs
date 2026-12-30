@@ -6,6 +6,7 @@ mod tests;
 use std::borrow::Cow;
 use std::io::{self, Cursor, Read, Seek};
 use std::path::Path;
+use std::sync::{Arc, Weak};
 
 use super::Metadata;
 use crate::remote;
@@ -36,16 +37,89 @@ const PREFIX: u32 = remote::MAX_READ - (4 << 10);
 enum Source {
     /// 本机上打开的文件。
     Local(std::fs::File),
-    /// 远端主机上的文件：连接目标和远端的路径。每次读取时按目标取用连接，重新连接之后
-    /// 仍然可用。
-    Remote(Target, Vec<u8>),
+    Remote(RemoteFile),
+}
+
+/// 跨请求的读取只能沿用打开时的连接。同名主机重连后须重开，不能把新会话的正文拼到旧首段后。
+#[derive(Debug, Clone)]
+struct RemoteFile {
+    target: Target,
+    path: Vec<u8>,
+    opened: Weak<remote::Connection>,
+}
+
+impl RemoteFile {
+    fn connection(&self) -> io::Result<Arc<remote::Connection>> {
+        let current = remote::connection(&self.target)?;
+        if !std::ptr::eq(self.opened.as_ptr(), Arc::as_ptr(&current)) {
+            return Err(remote::unavailable(remote::Unavailable::Lost));
+        }
+        Ok(current)
+    }
 }
 
 impl Opened {
+    /// 顺序读取时即使无需探测编码也预取首段。按范围打开传 None，省去这次传输。
+    pub(crate) fn remote(
+        connection: &Arc<remote::Connection>,
+        at: crate::Location,
+        sniff: Option<usize>,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> io::Result<Self> {
+        let prefetch = if sniff.is_some() { PREFIX } else { 0 };
+        // 文件信息和开头的一段在一次往返中取回；多数文件不超过这一段，随后的读取不再发请求。
+        let (metadata, real, prefix) =
+            connection.open_with_cancel(&at.path, prefetch, cancelled)?;
+        // 与本机一致：目录不能当作文件打开读取。
+        check_regular(metadata.kind)?;
+        // OPEN 读满时不一定已到文件末尾，后续以 READ 的结束标志为准。
+        let complete = prefix.len() < prefetch as usize;
+        Ok(Self {
+            metadata,
+            head: prefix[..prefix.len().min(sniff.unwrap_or(0))].to_vec(),
+            source: Source::Remote(RemoteFile {
+                target: at.target,
+                path: real,
+                opened: Arc::downgrade(connection),
+            }),
+            prefix: (prefix, complete),
+        })
+    }
+
+    /// 与 [`open`] 相同，远端等待读取额度与首段应答期间可取消。
+    ///
+    /// # Errors
+    ///
+    /// 与 [`open`] 相同，取消时返回 [`io::ErrorKind::Interrupted`]。
+    pub fn open_cancellable(
+        path: &Path,
+        sniff: usize,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<Self> {
+        open_with_prefix(path, Some(sniff), Some(cancelled))
+    }
+
+    /// 与 [`open_for_ranges`] 相同，远端只核对真实路径和元数据，等候期间可取消。
+    ///
+    /// # Errors
+    ///
+    /// 与 [`open_for_ranges`] 相同，取消时返回 [`io::ErrorKind::Interrupted`]。
+    pub fn open_for_ranges_cancellable(
+        path: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<Self> {
+        open_with_prefix(path, None, Some(cancelled))
+    }
+
+    /// 远端顺序读取是否还要按路径取后续分块，读完后应再核对文件版本。
+    pub fn needs_remote_ranges(&self) -> bool {
+        matches!(self.source, Source::Remote(..)) && !self.prefix.1
+    }
+
     /// 远端首段内容对应的真实路径。本机文件由打开的句柄标识。
     pub fn remote_source(&self) -> Option<std::path::PathBuf> {
         match &self.source {
-            Source::Remote(target, path) => Some(crate::virtual_path(target, path)),
+            Source::Remote(file) => Some(crate::virtual_path(&file.target, &file.path)),
             Source::Local(_) => None,
         }
     }
@@ -61,9 +135,8 @@ impl Opened {
                 file.rewind()?;
                 Ok(Box::new(file))
             }
-            Source::Remote(target, path) => Ok(Box::new(Sequential {
-                target,
-                path,
+            Source::Remote(file) => Ok(Box::new(Sequential {
+                file,
                 chunk: Cursor::new(Cow::Borrowed(&self.prefix.0)),
                 offset: self.prefix.0.len() as u64,
                 complete: self.prefix.1,
@@ -79,8 +152,7 @@ impl Opened {
 
 /// 从头顺序读取远端文件，每次请求一段。
 struct Sequential<'a> {
-    target: &'a Target,
-    path: &'a [u8],
+    file: &'a RemoteFile,
     /// 首段借用打开时的内容，后续各段按单次请求的上限取回。
     chunk: Cursor<Cow<'a, [u8]>>,
     offset: u64,
@@ -93,8 +165,8 @@ impl Read for Sequential<'_> {
         if count != 0 || buf.is_empty() || self.complete {
             return Ok(count);
         }
-        let connection = remote::connection(self.target)?;
-        let (data, end) = connection.read_range(self.path, self.offset, remote::MAX_READ)?;
+        let connection = self.file.connection()?;
+        let (data, end) = connection.read_range(&self.file.path, self.offset, remote::MAX_READ)?;
         self.offset += data.len() as u64;
         self.chunk = Cursor::new(Cow::Owned(data));
         self.complete = end;
@@ -106,7 +178,7 @@ impl Read for Sequential<'_> {
 ///
 /// 本机的句柄存在期间，文件被改名替换后读到的仍是打开时的内容；文件被原地修改时读到修改后的
 /// 内容，用 [`Handle::metadata`] 发现。远端的句柄按路径逐次读取，文件被替换后读到新的内容。
-/// 可以在多个线程上同时读取。
+/// 连接更换后必须重新打开文件。可以在多个线程上同时读取。
 #[derive(Debug)]
 pub struct Handle(Source);
 
@@ -118,8 +190,8 @@ impl Handle {
     /// 与 `std::fs::File::metadata` 相同；远端的句柄还有连接的错误。
     pub fn metadata(&self) -> io::Result<Metadata> {
         match &self.0 {
-            Source::Local(file) => file.metadata().map(|m| Metadata::from(&m)),
-            Source::Remote(target, path) => remote::connection(target)?.metadata(path, true),
+            Source::Local(file) => Metadata::from_file(file),
+            Source::Remote(file) => file.connection()?.metadata(&file.path, true),
         }
     }
 
@@ -130,6 +202,15 @@ impl Handle {
     /// 与系统的按偏移读取（Unix 的 `pread`，Windows 的 `seek_read`）相同，包括被信号中断；
     /// 远端的句柄还有连接的错误。
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_at_inner(offset, buf, None)
+    }
+
+    fn read_at_inner(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> io::Result<usize> {
         match &self.0 {
             Source::Local(file) => {
                 #[cfg(unix)]
@@ -137,9 +218,11 @@ impl Handle {
                 #[cfg(windows)]
                 return std::os::windows::fs::FileExt::seek_read(file, buf, offset);
             }
-            Source::Remote(target, path) => {
+            Source::Remote(file) => {
                 let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
-                let (data, _) = remote::connection(target)?.read_range(path, offset, len)?;
+                let (data, _) = file
+                    .connection()?
+                    .read_range_with_cancel(&file.path, offset, len, cancelled)?;
                 buf[..data.len()].copy_from_slice(&data);
                 Ok(data.len())
             }
@@ -152,9 +235,36 @@ impl Handle {
     ///
     /// 与 [`Self::read_at`] 相同；被信号中断时重试。
     pub fn read_full(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_full_inner(offset, buf, None)
+    }
+
+    /// 与 [`Self::read_full`] 相同，等待远端读取额度或分段应答期间也可取消。
+    ///
+    /// # Errors
+    ///
+    /// 与 [`Self::read_full`] 相同，取消时返回 [`io::ErrorKind::Interrupted`]。
+    pub fn read_full_cancellable(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        cancelled: &dyn Fn() -> bool,
+    ) -> io::Result<usize> {
+        self.read_full_inner(offset, buf, Some(cancelled))
+    }
+
+    fn read_full_inner(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> io::Result<usize> {
         let mut filled = 0;
         while filled < buf.len() {
-            match self.read_at(offset + filled as u64, &mut buf[filled..]) {
+            // 系统调用被信号中断时重试，主动取消时不能继续重试。
+            if cancelled.is_some_and(|stop| stop()) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            match self.read_at_inner(offset + filled as u64, &mut buf[filled..], cancelled) {
                 Ok(0) => break,
                 Ok(n) => filled += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -172,7 +282,7 @@ impl Handle {
     pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self(match &self.0 {
             Source::Local(file) => Source::Local(file.try_clone()?),
-            Source::Remote(target, path) => Source::Remote(target.clone(), path.clone()),
+            Source::Remote(file) => Source::Remote(file.clone()),
         }))
     }
 }
@@ -203,26 +313,36 @@ pub(super) fn check_regular(kind: super::Kind) -> io::Result<()> {
 /// 与 `std::fs::File::open` 和读取相同；`path` 是虚拟路径时还有连接的错误，见
 /// [`fs`](crate::fs) 的说明。
 pub fn open(path: impl AsRef<Path>, sniff: usize) -> io::Result<Opened> {
-    let path = path.as_ref();
+    open_with_prefix(path.as_ref(), Some(sniff), None)
+}
+
+/// 为按偏移读取打开文件。远端只取真实路径和文件信息，不传回即将被丢弃的顺序读取前缀。
+/// 与 [`open`] 一样会访问磁盘或等待远端，应在后台线程调用。
+///
+/// # Errors
+///
+/// 与 [`open`] 相同。
+pub fn open_for_ranges(path: &Path) -> io::Result<Opened> {
+    open_with_prefix(path, None, None)
+}
+
+fn open_with_prefix(
+    path: &Path,
+    sniff: Option<usize>,
+    cancelled: Option<&dyn Fn() -> bool>,
+) -> io::Result<Opened> {
+    if cancelled.is_some_and(|stop| stop()) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
     if let Some(at) = locate(path) {
-        // 文件信息和开头的一段在一次往返中取回；多数文件不超过这一段，随后的读取不再发请求。
         let connection = remote::connection(&at.target)?;
-        let (metadata, real, prefix) = connection.open(&at.path, PREFIX)?;
-        // 与本机一致：目录不能当作文件打开读取。
-        check_regular(metadata.kind)?;
-        // OPEN 读满时不一定已到文件末尾，后续以 READ 的结束标志为准。
-        let complete = prefix.len() < PREFIX as usize;
-        return Ok(Opened {
-            metadata,
-            head: prefix[..prefix.len().min(sniff)].to_vec(),
-            source: Source::Remote(at.target, real),
-            prefix: (prefix, complete),
-        });
+        return Opened::remote(&connection, at, sniff, cancelled);
     }
     super::check_readable(path)?;
     let mut file = std::fs::File::open(path)?;
-    let metadata = Metadata::from(&file.metadata()?);
+    let metadata = Metadata::from_file(&file)?;
     check_regular(metadata.kind)?;
+    let sniff = sniff.unwrap_or(0);
     let mut head = Vec::with_capacity(sniff);
     (&mut file).take(sniff as u64).read_to_end(&mut head)?;
     Ok(Opened {

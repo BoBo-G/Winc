@@ -71,6 +71,14 @@ pub struct WindowProxy {
 }
 
 impl WindowProxy {
+    /// 窗口登记到应用层之前，后台任务已经可以从代理取得所属窗口的编号。
+    pub(crate) fn window_key(&self) -> Option<WindowKey> {
+        match self.to {
+            Recipient::Window(key) => Some(key),
+            Recipient::Active => None,
+        }
+    }
+
     /// 把 `event` 送回事件循环，交给这个代理的收件窗口。
     ///
     /// 事件循环已经结束时原样还回来。
@@ -128,7 +136,7 @@ pub enum Request {
     LspFromSettings(WindowKey, Option<WindowKey>, LspSettingsAction),
     /// 从独立设置窗口把操作交给最近活跃的主编辑窗口（没有主编辑窗口时新建一个）。
     InEditor(EditorRequest),
-    /// 「打开」面板选中了不在本窗口目录中的文件，按 [`Winc::window_for`] 另选窗口打开它。
+    /// 为另一个目录或「打开」面板选中的项目外文件按 [`Winc::window_for`] 另选窗口。
     OpenOutside(PathBuf),
     /// 新建一个窗口，把窗口 `.0` 交出的文档 `.1` 放进去；不能新建窗口时交还窗口 `.0`。
     MoveToNewWindow(WindowKey, Handoff),
@@ -1058,10 +1066,10 @@ impl Winc {
                         self.lsp_from_settings(Some(event_loop), settings, editor, action);
                     }
                     Request::InEditor(request) => self.in_editor(event_loop, request),
-                    Request::OpenOutside(file) => {
+                    Request::OpenOutside(path) => {
                         self.open_targets(
                             event_loop,
-                            &[Target::path(file)],
+                            vec![Target::path(path)],
                             (&[], &[]),
                             None,
                             None,
@@ -1135,7 +1143,7 @@ impl Winc {
         }
     }
 
-    /// 选出打开 `targets` 的窗口；返回 `Err(目录)` 时由调用方新建窗口，在其中打开该目录。
+    /// 按目录或首个文件选窗口；返回 `Err(目录)` 时由调用方新建窗口，在其中打开该目录。
     ///
     /// - 有目录：开着它的窗口；没有时用停在开始页上的空窗口，在其中打开目录。
     /// - 只有本机的文件：开着其所在目录的窗口，其次是本机窗口（见 [`Self::local_window`]），
@@ -1143,27 +1151,16 @@ impl Winc {
     ///   本机窗口。没有这样的窗口时返回 `Err(None)`。
     /// - 只有远端主机上的文件：开着其所在目录的窗口，其次是当前窗口。
     /// - 没有目标：当前窗口。
-    fn window_for(&mut self, targets: &[Target]) -> Result<WindowKey, Option<PathBuf>> {
+    fn window_for(
+        &mut self,
+        folder: Option<PathBuf>,
+        file: Option<&Path>,
+    ) -> Result<WindowKey, Option<PathBuf>> {
         use crate::app::workspace::project::{is_project, project_folders};
-        // 项目文件与目录一样独占窗口，按其第一个目录查找窗口。
-        let opens_folder = |path: &Path| winc_backend::fs::is_dir(path) || is_project(path);
-        let folder = targets
-            .iter()
-            .find(|t| opens_folder(&t.path))
-            .map(|t| t.path.clone());
-        let file = targets
-            .iter()
-            .find(|t| !opens_folder(&t.path))
-            .map(|t| t.path.clone());
-        let root = |folder: &Path| match project_folders(folder) {
-            Ok(project) if is_project(folder) => project.root,
-            _ => folder.to_path_buf(),
-        };
         // 本机的文件在远端主机的窗口中打开时，标题和文件树都指向远端，保存却写到本机。
-        let local = file
-            .as_deref()
-            .filter(|file| !winc_backend::is_remote(file));
-        if let (None, Some(file)) = (&folder, local) {
+        if let (None, Some(file)) = (&folder, file)
+            && !winc_backend::is_remote(file)
+        {
             let inside = self.shared.window_containing(file);
             let apart = self
                 .windows
@@ -1175,8 +1172,21 @@ impl Winc {
             };
             return inside.or_else(fallback).ok_or(None);
         }
-        let key = match (&folder, &file) {
-            (Some(folder), _) => self.shared.window_with(&root(folder), None),
+        let key = match (folder.as_deref(), file) {
+            (Some(folder), _) => {
+                // 项目文件与目录一样独占窗口，按其第一个目录查找窗口。
+                let project = is_project(folder)
+                    .then(|| project_folders(folder).ok())
+                    .flatten();
+                let root = project.as_ref().map_or(folder, |p| p.root.as_path());
+                let key = self.shared.window_with(root, None);
+                if let (Some(key), Some(project)) = (key, project)
+                    && let Some(app) = self.by_key(key)
+                {
+                    app.open_project_here(&project);
+                }
+                key
+            }
             (None, Some(file)) => {
                 (self.shared.window_containing(file)).or(self.active_editor_key())
             }
@@ -1190,6 +1200,8 @@ impl Winc {
         };
         if let (Some(folder), Some(app)) = (&folder, self.by_key(key)) {
             app.open_folder_now(folder);
+            // 同一批请求的后续目录可能以另一条路径指向刚打开的目录。
+            self.refresh_shared();
         }
         Ok(key)
     }

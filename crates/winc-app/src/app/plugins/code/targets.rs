@@ -332,7 +332,7 @@ impl App {
 
     /// 打开插件 `plugin` 的页面 `page`，记下用户操作了插件。侧栏页面在侧栏中显示，收缩栏
     /// 在文件树下方展开，面板页面在面板中显示，停靠页面在终端停靠栏中显示。
-    fn open_code_page(&mut self, plugin: &str, page: &str) {
+    pub(super) fn open_code_page(&mut self, plugin: &str, page: &str) {
         if self
             .contributions()
             .and_then(|all| all.code.get(plugin))

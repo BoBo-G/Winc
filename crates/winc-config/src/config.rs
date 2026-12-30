@@ -30,16 +30,16 @@ use winc_i18n::{LocaleChoice, t};
 
 pub use auto_pairs::{AutoPair, AutoPairs};
 pub use display::{
-    BackgroundFit, BracketGuides, CursorStyle, RenderWhitespace, SmoothCaret, SplitPosition,
-    TextWidth,
+    BackgroundFit, BracketGuides, CursorStyle, MarkdownView, RenderWhitespace, SmoothCaret,
+    SplitPosition, TextWidth,
 };
 pub use fields::add_settings_sections;
 pub use plugins::plugins_dir;
 pub use remote_host::{ForwardPort, RemoteHost};
 pub use transfer::{Imported, export_config, import_config};
 
-/// [`Config::format_commands`]、[`Config::fix_commands`] 中表示这种语言不用工具的值，配置文件中
-/// 写作 `false`。
+/// [`Config::format_commands`]、[`Config::fix_commands`] 和 [`Config::debug_languages`] 中表示
+/// 这种语言不用工具的值，配置文件中写作 `false`。
 pub const NO_TOOL: &str = "";
 /// `lsp.select` 中表示使用项目目录中找到的服务器的值。
 pub const ENVIRONMENT_SELECT: &str = "environment";
@@ -175,6 +175,8 @@ pub struct Config {
     pub open_files_in_new_window: Option<bool>,
     /// 滚动时，把已滚出可视区域的函数、类、标题的开头行固定在编辑区顶部，默认为开。
     pub sticky_scroll: Option<bool>,
+    /// 是否可以把最后一行滚到编辑区顶部，默认为否：滚到底时下方留出可见高度 40% 的空白。
+    pub scroll_beyond_last_line: Option<bool>,
     /// 自动换行：按编辑区宽度把长行断开显示（不修改文件），默认为否。
     pub word_wrap: Option<bool>,
     /// CSV、TSV 按列对齐显示（不修改文件），默认为开；关闭时按原文排布，仍按列着色。
@@ -183,6 +185,10 @@ pub struct Config {
     pub whole_lines: Option<bool>,
     /// 在编辑区右侧显示缩略图，默认为否。
     pub minimap: Option<bool>,
+    /// 编辑区和差异的竖直滚动条滑块的宽度（逻辑像素），默认为 6。
+    ///
+    /// 可用范围见 [`Config::SCROLLBAR_WIDTH_RANGE`]。
+    pub scrollbar_width: Option<f32>,
     /// 在行号栏标出未保存的修改（与已保存的版本比较），默认为否；文件在 Git 仓库的 `HEAD` 中
     /// 时以 Git 的改动标记为准。
     pub mark_unsaved_changes: Option<bool>,
@@ -276,6 +282,8 @@ pub struct Config {
     pub dark_theme: Option<String>,
     /// 界面语言：`auto` 跟随系统的首选语言，或语言标签（如 `en-US`）指定一种语言。
     pub language: Option<LocaleChoice>,
+    /// 打开或新建 Markdown 文档时使用的视图。未设置时沿用上次手动选择的视图。
+    pub markdown_default_view: Option<MarkdownView>,
     /// Markdown 预览是否联网加载网址的图片（README 里的徽章、截图），默认为是。
     pub markdown_remote_images: Option<bool>,
     /// Markdown 预览正文的最大宽度，默认为 [`TextWidth::Standard`]。
@@ -369,6 +377,8 @@ pub struct Config {
     pub external_terminal: Option<String>,
     /// 是否开启 Vim 模式，默认为否。
     pub vim_enabled: Option<bool>,
+    /// Vim 模式是否改用 Helix 键位（先选择、后操作），默认为否。
+    pub vim_helix: Option<bool>,
     /// Vim 模式下无名寄存器与系统剪贴板的同步方式；未设置时只有 `"+`、`"*` 使用系统剪贴板。
     pub vim_clipboard: Option<VimClipboard>,
     /// Vim 模式下 `/`、`?` 是否使用查找条，默认为否（使用 Vim 的查找输入条）。
@@ -631,6 +641,9 @@ pub struct Config {
     pub debug_enabled: Option<bool>,
     /// 各调试适配器在本机的命令，键是调试配置中 `type` 的值。
     pub debug_adapters: BTreeMap<String, String>,
+    /// 各语言默认使用的调试适配器类型，键是语言的 id。没写的语言跟随插件，值为 [`NO_TOOL`]
+    /// 的语言不自动选择适配器。
+    pub debug_languages: BTreeMap<String, String>,
     /// 插件是否启用，按插件标识保存。项目中的值只在当前项目生效。
     pub plugins_active: BTreeMap<String, bool>,
     /// 插件设置的用户值，按插件和设置标识保存。
@@ -1164,6 +1177,8 @@ impl Config {
     /// 留出约 0.2 个字号的间隙。上限 2 即双倍行距，取自调参：一屏的行数已降到默认的约 77%。
     /// 超出范围的值在读入时忽略并报告。
     pub const LINE_HEIGHT_RANGE: std::ops::RangeInclusive<f32> = 1.2..=2.0;
+    /// 编辑区竖直滚动条滑块宽度的合法范围（逻辑像素）。
+    pub const SCROLLBAR_WIDTH_RANGE: std::ops::RangeInclusive<f32> = 4.0..=20.0;
     /// 鼠标滚轮每格滚动距离倍数的合法范围。
     pub const WHEEL_SPEED_RANGE: std::ops::RangeInclusive<f32> = 0.25..=5.0;
     /// 界面字号的合法范围（点）。

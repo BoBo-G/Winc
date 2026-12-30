@@ -8,18 +8,30 @@
 # (APPLE_TEAM_ID, from signing-identity.sh) the app and the DMG must also be
 # signed by that team, carry a stapled notarization ticket and pass Gatekeeper.
 #
-# Usage: verify.sh --arch <arm64|x86_64> <file.dmg>...
+# Usage: verify.sh --arch <arm64|x86_64> [--startup <sample> <runs>] <file.dmg>...
+# --startup is opt-in for a local desktop of the target architecture. After all
+# checks pass, launch independent copies from the mounted, signed DMG, then
+# reopen each copy. This measures the executable, not a Finder download/open.
 set -euo pipefail
 
 arch=""
+startup_file=""
+startup_runs=""
 artifacts=()
 while (($# > 0)); do
   case "$1" in
     --arch) arch="${2:?--arch needs a value}"; shift 2 ;;
+    --startup)
+      [[ -z "$startup_file" && $# -ge 3 && -n "${2:-}" && "${3:-}" =~ ^[1-9][0-9]*$ ]] \
+        || { echo "verify: supply --startup <sample> <positive runs> once" >&2; exit 2; }
+      startup_file="$2"
+      startup_runs="$3"
+      shift 3
+      ;;
     *) artifacts+=("$1"); shift ;;
   esac
 done
-[[ "$arch" == arm64 || "$arch" == x86_64 ]] || { echo "usage: verify.sh --arch <arm64|x86_64> <file.dmg>..." >&2; exit 2; }
+[[ "$arch" == arm64 || "$arch" == x86_64 ]] || { echo "usage: verify.sh --arch <arm64|x86_64> [--startup <sample> <runs>] <file.dmg>..." >&2; exit 2; }
 ((${#artifacts[@]} > 0)) || { echo "verify: no artifact given" >&2; exit 2; }
 
 signed=false
@@ -42,6 +54,14 @@ fail() {
   exit 1
 }
 
+if [[ -n "$startup_file" ]]; then
+  $signed || fail "--startup requires a signed release and APPLE_TEAM_ID"
+  [[ -f "$startup_file" ]] || fail "startup sample does not exist: $startup_file"
+  [[ "$arch" == "$(uname -m)" ]] || fail "--startup requires the host architecture"
+  [[ "$startup_file" == /* ]] || startup_file="$PWD/$startup_file"
+  repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+fi
+
 # version_le A B: true when dotted version A <= B (10.15 < 12.0 < 12.0.1).
 version_le() {
   local -a a b
@@ -62,6 +82,7 @@ assess() {
   local output
   output="$(spctl --assess --verbose=2 "$@" 2>&1)" || fail "Gatekeeper rejected ${*: -1}: $output"
   if [[ "$output" == *"override=security disabled"* ]]; then
+    [[ -z "$startup_file" ]] || fail "--startup requires Gatekeeper assessments"
     echo "warning: Gatekeeper assessments are disabled on this host; relying on the stapled ticket" >&2
   elif [[ "$output" != *"source=Notarized Developer ID"* ]]; then
     fail "Gatekeeper accepted ${*: -1} but not as a notarized Developer ID: $output"
@@ -160,6 +181,15 @@ for artifact in "${artifacts[@]}"; do
       hdiutil attach -nobrowse -noautoopen -readonly -quiet -mountpoint "$mount" "$artifact"
       app="$(the_app "$mount" "$artifact")"
       verify_app "$app"
+      if [[ -n "$startup_file" ]]; then
+        # A valid notarization ticket does not replace a user's first-open consent.
+        # A copy may inherit quarantine from the image even if the mount has none.
+        if /usr/bin/xattr -p com.apple.quarantine "$artifact" >/dev/null 2>&1; then
+          fail "--startup needs a local release image. Test a quarantined download separately through Finder."
+        fi
+        [[ "$app" == /* ]] || app="$PWD/$app"
+        (cd "$repo" && cargo xtask bench --startup "$startup_file" "$startup_runs" --fresh-app "$app")
+      fi
       ;;
     *) fail "$artifact is not a .dmg" ;;
   esac

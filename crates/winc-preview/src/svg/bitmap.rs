@@ -1,5 +1,7 @@
 //! 位图：`<image>` 元素引用的内嵌图片，以及 SVG 文件所在目录里的图片。
 
+use std::path::PathBuf;
+
 use super::*;
 
 impl<'a, 'input> Parser<'a, 'input> {
@@ -103,12 +105,12 @@ impl<'a, 'input> Parser<'a, 'input> {
             } else {
                 percent_decode(payload)
             }
-        } else if !self.external_images {
-            return None;
-        } else if link.contains("://") && !link.starts_with("file://") {
-            self.miss(winc_i18n::t!("preview-svg-missing-remote-images"));
-            return None;
         } else {
+            let base = self.base?;
+            if link.contains("://") && !link.starts_with("file://") {
+                self.miss(winc_i18n::t!("preview-svg-missing-remote-images"));
+                return None;
+            }
             let path = link.strip_prefix("file://").unwrap_or(link);
             let path = percent_decode(path);
             let path = std::str::from_utf8(&path).ok()?;
@@ -117,18 +119,14 @@ impl<'a, 'input> Parser<'a, 'input> {
                 self.miss(winc_i18n::t!("preview-svg-missing-remote-images"));
                 return None;
             }
-            let full = if let Some(base) =
-                self.base.as_deref().filter(|p| winc_backend::is_remote(p))
-            {
+            let full = if winc_backend::is_remote(base) {
                 winc_backend::resolve(base, path)?
             } else if cfg!(windows)
                 && matches!(path.as_bytes(), [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
             {
                 PathBuf::from(&path[1..])
-            } else if Path::new(path).is_absolute() {
-                PathBuf::from(path)
             } else {
-                self.base.as_ref()?.join(path)
+                base.join(path)
             };
             // 只读取普通文件，且大小不超过 `crate::image::FILE_MAX`：`href="/dev/zero"` 或管道的
             // 读取没有尽头。

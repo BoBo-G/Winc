@@ -281,7 +281,7 @@ impl App {
             return;
         }
         let focus = self.focus;
-        if focus == Focus::Editor {
+        if matches!(focus, Focus::Editor | Focus::PageField) {
             self.vim_record(text.chars().map(winc_vim::Key::char));
         }
         match focus {
@@ -293,7 +293,8 @@ impl App {
         }
     }
 
-    fn ime_awaiting_commit(&self) -> bool {
+    /// 正文或输入框仍在组字，或正在等待紧随空组字事件的提交。
+    pub(in crate::app) fn ime_awaiting_commit(&self) -> bool {
         !self.ime.preedit.is_empty()
             || !self.ime.field_preedit.is_empty()
             || self
@@ -378,7 +379,7 @@ impl App {
                 false
             }
             Focus::Terminal => self.terminal.tab().is_some_and(|t| t.ended.is_none()),
-            Focus::Editor
+            Focus::Editor | Focus::PageField
                 if self
                     .vim_mode()
                     .is_some_and(|mode| mode != winc_vim::Mode::Insert) =>
@@ -503,10 +504,20 @@ impl App {
             self.ime.last_area = Some(area);
             let zoom = f64::from(self.zoom());
             let position = LogicalPosition::new(f64::from(area.x) * zoom, f64::from(area.y) * zoom);
-            window.set_ime_cursor_area(
-                position,
-                LogicalSize::new(f64::from(area.w) * zoom, f64::from(area.h) * zoom),
-            );
+            let size = LogicalSize::new(f64::from(area.w) * zoom, f64::from(area.h) * zoom);
+            #[cfg(target_os = "macos")]
+            if let Some(context) = &self.ime.context
+                && context.defer_initial_area(
+                    position,
+                    size,
+                    self.focus == Focus::Editor
+                        && self.ime.preedit.is_empty()
+                        && self.ime.field_preedit.is_empty(),
+                )
+            {
+                return;
+            }
+            window.set_ime_cursor_area(position, size);
             #[cfg(windows)]
             crate::windows::set_ime_composition_position(window, position);
         }
@@ -544,6 +555,57 @@ impl App {
     }
 }
 
+/// 组字期间终端光标在新位置停留满 100 ms 才跟随，避开程序重绘时的短暂移动。
+const CELL_SETTLE: Duration = Duration::from_millis(100);
+
+/// 终端中组字文字所在的格，不随光标的短暂移动改变。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HeldCell {
+    /// 组字文字起点的行和列。
+    pub at: (u16, u16),
+    /// 待跟随的格和允许跟随的时刻。
+    pending: Option<((u16, u16), Instant)>,
+}
+
+impl App {
+    /// 更新终端中组字文字所在的格，返回下一次需要检查的时刻。
+    ///
+    /// 全屏程序也会在当前行右侧重绘。组字提交时清除锚点，下一次组字从当前光标开始。
+    pub(in crate::app) fn hold_terminal_preedit(&mut self, now: Instant) -> Option<Instant> {
+        let cursor = (!self.preedit_at(Focus::Terminal).is_empty())
+            .then(|| self.terminal.tab().map(|tab| tab.cursor))
+            .flatten();
+        let Some(cursor) = cursor else {
+            self.ime.terminal_cell = None;
+            return None;
+        };
+        let cell = (cursor.row, cursor.col);
+        let held = self.ime.terminal_cell.get_or_insert(HeldCell {
+            at: cell,
+            pending: None,
+        });
+        if held.at == cell {
+            held.pending = None;
+            return None;
+        }
+        let due = match held.pending {
+            Some((to, due)) if to == cell => due,
+            _ => {
+                let due = now + CELL_SETTLE;
+                held.pending = Some((cell, due));
+                due
+            }
+        };
+        if now < due {
+            return Some(due);
+        }
+        held.at = cell;
+        held.pending = None;
+        self.request_redraw();
+        None
+    }
+}
+
 /// 输入法的状态：正在组字的文字，以及候选框的定位。
 #[derive(Default)]
 pub struct ImeState {
@@ -562,6 +624,8 @@ pub struct ImeState {
     /// 输入法在组字文字中的光标（字节偏移）。报告的是一段范围时取其终点，要求隐藏光标时
     /// 为 `None`。
     pub(crate) preedit_cursor: Option<usize>,
+    /// 终端中组字文字所在的格。
+    pub(crate) terminal_cell: Option<HeldCell>,
     /// 输入法候选框应出现的位置。
     pub(crate) cursor: Option<cpui_render::Rect>,
     /// 上一次告知窗口的候选区域。
@@ -575,6 +639,7 @@ impl ImeState {
         self.preedit.clear();
         self.field_preedit.clear();
         self.preedit_cursor = None;
+        self.terminal_cell = None;
     }
 
     fn reset_session(&mut self) {

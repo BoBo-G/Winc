@@ -11,7 +11,7 @@ mod distro;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use notify::event::EventKind;
@@ -167,7 +167,7 @@ impl Pending {
 /// 实际执行监视的部分，释放时停止监视。
 enum Inner {
     /// 本机的系统监视器。
-    System(RecommendedWatcher),
+    System(Arc<Mutex<RecommendedWatcher>>),
     /// WSL 发行版内的监视程序。
     Distro(Helper),
 }
@@ -179,6 +179,10 @@ pub struct Watcher {
     root: PathBuf,
     pending: Arc<Mutex<Pending>>,
     inner: Inner,
+}
+
+fn lock<T>(value: &Mutex<T>) -> MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// 链接 `link` 指向的目录 `real` 是否大到不能整棵监视：它包含链接自己（指向上级目录），或
@@ -266,9 +270,15 @@ impl Watcher {
         // 不跟随符号链接：文件树不展开链接到的目录，监视它们只会多占监视名额；链接指向上级
         // 目录时还会把整个上级目录树都监视上。
         let config = notify::Config::default().with_follow_symlinks(false);
-        let mut inner = RecommendedWatcher::new(
+        let folders = winc_watch::NewFolders::default();
+        let created = folders.clone();
+        let wake_changed = Arc::clone(&wake);
+        let inner = RecommendedWatcher::new(
             move |event: notify::Result<notify::Event>| {
-                let mut pending = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                if created.record(&event) {
+                    return;
+                }
+                let mut pending = lock(&shared);
                 match event {
                     Ok(event) if event.need_rescan() => pending.rescan = true,
                     // 打开、读取文件不算变化。
@@ -299,16 +309,35 @@ impl Watcher {
             },
             config,
         )?;
+        let inner = Arc::new(Mutex::new(inner));
         let watching = match shallow || wide {
-            true => inner.watch(&watched, RecursiveMode::NonRecursive),
-            false => winc_watch::watch_tree(&mut inner, &watched),
+            true => lock(&inner)
+                .watch(&watched, RecursiveMode::NonRecursive)
+                .map(|()| false),
+            false => {
+                let shared = Arc::clone(&pending);
+                winc_watch::watch_large_tree(&inner, &watched, root, &folders, move |ok| {
+                    let mut pending = lock(&shared);
+                    pending.limited = true;
+                    pending.limit |= !ok;
+                    pending.rescan = true;
+                    if pending.wake_due() {
+                        drop(pending);
+                        wake_changed();
+                    }
+                })
+            }
         };
         match watching {
             Err(error) if matches!(error.kind, ErrorKind::MaxFilesWatch) => {
-                let mut pending = pending.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut pending = lock(&pending);
                 (pending.limited, pending.limit) = (true, true);
             }
-            watching => watching?,
+            // 被忽略的目录没有监视，窗口获得焦点时重新检查。
+            watching => {
+                let partial = watching?;
+                lock(&pending).limited |= partial;
+            }
         }
         Ok(Watcher {
             root: root.to_path_buf(),
@@ -347,7 +376,7 @@ impl Watcher {
     pub fn reliable(&self) -> bool {
         match &self.inner {
             Inner::System(_) => {
-                let pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                let pending = lock(&self.pending);
                 !pending.limited
             }
             Inner::Distro(helper) => helper.live(),
@@ -361,7 +390,7 @@ impl Watcher {
 
     /// 是否刚超出系统允许的监视数量；同一次只返回一次 `true`。
     pub fn take_limit(&self) -> bool {
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pending = lock(&self.pending);
         std::mem::take(&mut pending.limit)
     }
 
@@ -372,7 +401,7 @@ impl Watcher {
         // 系统监视器改动时要等监视线程回复，而监视线程送通知时要拿这把锁：改动之前先放开，否则两边
         // 互相等待。
         let old = {
-            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut pending = lock(&self.pending);
             if pending.git_dir.as_deref() == dir {
                 return;
             }
@@ -380,13 +409,14 @@ impl Watcher {
         };
         match &mut self.inner {
             Inner::System(inner) => {
+                let mut inner = lock(inner);
                 if let Some(old) = old {
                     let _ = inner.unwatch(&old);
                 }
                 if let Some(dir) = dir
-                    && winc_watch::watch_tree(inner, dir).is_err()
+                    && winc_watch::watch_tree(&mut *inner, dir).is_err()
                 {
-                    let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut pending = lock(&self.pending);
                     pending.git_dir = None;
                 }
             }
@@ -418,7 +448,7 @@ impl Watcher {
                 winc_config::files::canonicalize(d).unwrap_or_else(|_| d.to_path_buf())
             }
         });
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pending = lock(&self.pending);
         if pending.own_git_dir != next {
             pending.own_git_dir = next;
         }
@@ -431,7 +461,7 @@ impl Watcher {
 
     /// 记录根目录直接子项的变化，也包括排除规则隐藏的项。
     pub fn track_root_entries(&self, enabled: bool) {
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pending = lock(&self.pending);
         pending.track_root_entries = enabled;
         if !enabled {
             pending.root_entries_changed = false;
@@ -445,7 +475,7 @@ impl Watcher {
 
     /// 同时返回完整的根目录列表是否需要更新。
     pub fn take_with_root_entries(&self) -> (Changes, bool) {
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pending = lock(&self.pending);
         let mut paths: Vec<PathBuf> = pending.paths.drain().collect();
         paths.sort();
         let rescan = std::mem::take(&mut pending.rescan);

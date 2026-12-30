@@ -171,29 +171,21 @@ impl Lease {
         {
             return None;
         }
-        let modified = self.valid(bytes)?;
+        let version = self.valid(bytes as u64)?;
         Some(Verified {
             lease: self,
-            bytes,
-            modified,
+            version,
         })
     }
-    fn valid(&self, bytes: usize) -> Option<std::time::SystemTime> {
-        let file = &self.file;
-        let held = file.as_file().metadata().ok()?;
-        let path = fs::symlink_metadata(file.path()).ok()?;
-        if !path.is_file() || path.len != bytes as u64 || held.len() != path.len {
-            return None;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let id = path.unix?;
-            if (held.dev(), held.ino(), held.nlink()) != (id.dev, id.ino, 1) {
-                return None;
-            }
-        }
-        held.modified().ok()
+    fn valid(&self, bytes: u64) -> Option<fs::Metadata> {
+        let held = fs::Metadata::from_file(self.file.as_file()).ok()?;
+        let path = fs::symlink_metadata(self.file.path()).ok()?;
+        (held == path
+            && held.is_file()
+            && held.len == bytes
+            && held.modified.is_some()
+            && held.unix.is_none_or(|u| u.nlink == 1))
+        .then_some(held)
     }
     pub fn pixels(self, result: &Json, token: u64, bytes: usize) -> Option<Vec<u8>> {
         let mut input = self.verified(result, token, bytes)?;
@@ -207,12 +199,11 @@ impl Lease {
 /// 发布前核对同一文件句柄、名称、长度与修改时间。
 pub(in crate::app::plugins::code) struct Verified {
     lease: Lease,
-    bytes: usize,
-    modified: std::time::SystemTime,
+    version: fs::Metadata,
 }
 impl Verified {
     fn check(&self) -> std::io::Result<()> {
-        if self.lease.valid(self.bytes) == Some(self.modified) {
+        if self.lease.valid(self.version.len) == Some(self.version) {
             Ok(())
         } else {
             Err(std::io::ErrorKind::InvalidData.into())
@@ -356,8 +347,8 @@ pub(super) enum Answer {
     Error(Box<live::Failure>, Option<f64>),
     Map(Box<mapping::Response>),
     Pixels(Pixels),
-    /// 画布的新图片，内容没有变化时留空。
-    Frame(Option<Pixels>),
+    /// 画布的新图片，内容没有变化时留空，和插件交出的要复制的文字。
+    Frame(Option<Pixels>, Option<String>),
     Text(Box<text::Layer>),
 }
 
@@ -429,7 +420,10 @@ pub(super) fn decode(
         }
         Kind::Vector(_) if body.len() <= 1 << 20 => Answer::Vector(vector::Page::parse(result)?),
         Kind::Vector(_) => return None,
-        Kind::Frame(shot) => Answer::Frame(shot.read(result, token, lease)?),
+        Kind::Frame(shot) => {
+            let copied = result.get("clipboard").and_then(Json::as_str);
+            Answer::Frame(shot.read(result, token, lease)?, copied.map(str::to_owned))
+        }
         Kind::Map(_) => Answer::Map(Box::new(mapping::Response::read(result)?)),
         Kind::Tile(d) => {
             let tile = d.tile;

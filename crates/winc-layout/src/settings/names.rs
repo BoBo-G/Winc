@@ -43,6 +43,7 @@ impl Setting {
             S::DragAndDrop => "editor.dragAndDrop",
             S::AutoPair(pair) => pair.key(),
             S::StickyScroll => "editor.stickyScroll",
+            S::ScrollBeyondLastLine => "editor.scrollBeyondLastLine",
             S::CursorStyle => "editor.cursorStyle",
             S::CursorBlinking => "editor.cursorBlinking",
             S::SmoothCaret => "editor.smoothCaretMovement",
@@ -52,6 +53,7 @@ impl Setting {
             S::AlignColumns => "editor.alignColumns",
             S::WholeLines => "editor.wholeLines",
             S::Minimap => "editor.minimap",
+            S::ScrollbarWidth => "editor.scrollbarWidth",
             S::UnsavedChanges => "editor.markUnsavedChanges",
             S::RenderLineEndings => "editor.renderLineEndings",
             S::RenderControlCharacters => "editor.renderControlCharacters",
@@ -89,6 +91,7 @@ impl Setting {
             S::DropFolder => "editor.dropFolder",
             S::FindInFiles => "editor.findInFiles",
             S::VimMode => "vim.enabled",
+            S::VimHelix => "vim.helix",
             S::VimClipboard => "vim.clipboard",
             S::VimRelativeNumber => "vim.relativeNumber",
             S::VimFindBar => "vim.findBar",
@@ -117,6 +120,7 @@ impl Setting {
             S::ConfirmDelete => "tree.confirmDelete",
             S::PreviewOnClick => "tree.previewOnClick",
             S::RemoteImages => "markdown.remoteImages",
+            S::MarkdownDefaultView => "markdown.defaultView",
             S::TextWidth => "markdown.textWidth",
             S::MarkdownFitTables => "markdown.fitTablesToTextWidth",
             S::SplitPreviewPosition => "markdown.splitPreviewPosition",
@@ -219,6 +223,9 @@ impl Setting {
             | S::FixCommand(_)
             | S::AddLanguage
             | S::LspCommand(..)
+            | S::DebugLanguage(_)
+            | S::AddDebugLanguage
+            | S::AddDebugAdapter
             | S::DebugAdapter(_) => return None,
             // 各请求头合在 `ai.headers` 一项中，清空值即移除这一项。
             S::AiHeader(_) | S::AddAiHeader => return None,
@@ -238,6 +245,21 @@ impl Setting {
             | S::ReplaceTheme
             | S::CancelTheme => return None,
             S::ExplorerMenu | S::FileAssociations | S::DefaultApps => return None,
+            S::EditorFontFeatures => "editor.fontFeatures",
+            S::VimIgnoreCase => "vim.ignoreCase",
+            S::VimSmartCase => "vim.smartCase",
+            S::VimScrollOff => "vim.scrollOff",
+            S::VimTimeoutLen => "vim.timeoutLen",
+            S::VimLeader => "vim.leader",
+            S::TerminalFontFeatures => "terminal.fontFeatures",
+            S::TerminalScrollback => "terminal.scrollback",
+            S::TerminalMinimumContrast => "terminal.minimumContrast",
+            S::TerminalBoldIsBright => "terminal.boldIsBright",
+            S::ExternalTerminal => "terminal.external",
+            S::GitWorktreeRoot => "git.worktreeRoot",
+            S::LspEnabled => "lsp.enabled",
+            S::DebugEnabled => "debug.enabled",
+            S::ConfigKey(_) | S::ProjectConfigKey(_) => return None,
             S::OpenConfig
             | S::OpenProjectConfig
             | S::ExportSettings
@@ -314,11 +336,13 @@ impl Setting {
             Setting::DropFolder => t!("settings-drop-folder"),
             Setting::FindInFiles => t!("settings-find-in-files"),
             Setting::StickyScroll => t!("settings-sticky-scroll"),
+            Setting::ScrollBeyondLastLine => t!("settings-scroll-beyond-last-line"),
             Setting::CursorStyle | Setting::TerminalCursorStyle => t!("settings-cursor-style"),
             Setting::TerminalTheme => t!("settings-terminal-theme"),
             Setting::CursorBlinking => t!("settings-cursor-blinking"),
             Setting::SmoothCaret => t!("settings-smooth-caret"),
             Setting::VimMode => t!("settings-vim-mode"),
+            Setting::VimHelix => t!("settings-vim-helix"),
             Setting::VimClipboard => t!("settings-vim-clipboard"),
             Setting::VimRelativeNumber => t!("settings-vim-relative-number"),
             Setting::VimFindBar => t!("settings-vim-find-bar"),
@@ -327,6 +351,7 @@ impl Setting {
             Setting::AlignColumns => t!("settings-align-columns"),
             Setting::WholeLines => t!("settings-whole-lines"),
             Setting::Minimap => t!("settings-minimap"),
+            Setting::ScrollbarWidth => t!("settings-scrollbar-width"),
             Setting::UnsavedChanges => t!("settings-unsaved-changes"),
             Setting::RenderLineEndings => t!("settings-render-line-endings"),
             Setting::RenderControlCharacters => t!("settings-render-control-characters"),
@@ -382,6 +407,7 @@ impl Setting {
             Setting::ConfirmDelete => t!("settings-confirm-delete"),
             Setting::PreviewOnClick => t!("settings-preview-on-click"),
             Setting::RemoteImages => t!("settings-remote-images"),
+            Setting::MarkdownDefaultView => t!("settings-markdown-default-view"),
             Setting::TextWidth => t!("settings-text-width"),
             Setting::MarkdownFitTables => t!("settings-markdown-fit-tables"),
             Setting::SplitPreviewPosition => t!("settings-split-preview-position"),
@@ -420,13 +446,17 @@ impl Setting {
             Setting::LspInlayHints => t!("settings-lsp-inlay-hints"),
             Setting::LspProblems => t!("settings-lsp-problems"),
             Setting::LspInitializeTimeout => t!("settings-lsp-initialize-timeout"),
-            Setting::FormatCommand(id) | Setting::FixCommand(id) | Setting::LspCommand(id, _) => {
-                winc_syntax::find(id).map_or(id, |l| l.name)
-            }
+            Setting::FormatCommand(id)
+            | Setting::FixCommand(id)
+            | Setting::LspCommand(id, _)
+            | Setting::DebugLanguage(id) => winc_syntax::find(id).map_or(id, |l| l.name),
             Setting::VimKey(c) => ctrl_label(c),
             Setting::AiHeader(name) => name,
             Setting::AddAiHeader => t!("settings-ai-add-header"),
-            Setting::AddLanguage | Setting::AddFixLanguage => t!("settings-add-language"),
+            Setting::AddDebugAdapter => t!("settings-debug-add-adapter"),
+            Setting::AddLanguage | Setting::AddFixLanguage | Setting::AddDebugLanguage => {
+                t!("settings-add-language")
+            }
             Setting::ImportTheme => t!("theme-import"),
             Setting::ThemePreview => t!("theme-import-preview"),
             Setting::SaveTheme => t!("theme-import-save"),
@@ -541,6 +571,23 @@ impl Setting {
             Setting::ExplorerMenu => t!("settings-explorer-menu"),
             Setting::FileAssociations => t!("settings-file-associations"),
             Setting::DefaultApps => t!("settings-default-apps"),
+            Setting::EditorFontFeatures => t!("settings-editor-font-features"),
+            Setting::VimIgnoreCase => t!("settings-vim-ignore-case"),
+            Setting::VimSmartCase => t!("settings-vim-smart-case"),
+            Setting::VimScrollOff => t!("settings-vim-scroll-off"),
+            Setting::VimTimeoutLen => t!("settings-vim-timeout-len"),
+            Setting::VimLeader => t!("settings-vim-leader"),
+            Setting::TerminalFontFeatures => t!("settings-terminal-font-features"),
+            Setting::TerminalScrollback => t!("settings-terminal-scrollback"),
+            Setting::TerminalMinimumContrast => t!("settings-terminal-minimum-contrast"),
+            Setting::TerminalBoldIsBright => t!("settings-terminal-bold-is-bright"),
+            Setting::ExternalTerminal => t!("settings-external-terminal"),
+            Setting::GitWorktreeRoot => t!("settings-git-worktree-root"),
+            Setting::LspEnabled => t!("settings-lsp-enabled"),
+            Setting::DebugEnabled => t!("settings-debug-enabled"),
+            Setting::ConfigKey(key) | Setting::ProjectConfigKey(key) => {
+                config_links::label(key).unwrap_or(key)
+            }
             Setting::OpenConfig => t!("settings-open-config"),
             Setting::OpenProjectConfig => t!("settings-open-project-config"),
             Setting::ExportSettings => t!("settings-export"),

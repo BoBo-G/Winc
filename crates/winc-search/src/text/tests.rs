@@ -90,14 +90,20 @@ fn streaming_detection_matches_whole_file_at_character_boundaries() {
     damaged.extend_from_slice(b"a\xffb");
     let mut mostly = vec![0xff; 16];
     mostly.extend_from_slice("中".repeat(DETECT_SAMPLE).as_bytes());
-    for bytes in [unmarked, broken_wide, utf8, damaged, mostly] {
+    // 最后 8 个双字节字符恰好达到只读阈值，第一个字符跨块。
+    let mut boundary = vec![b'a'; DETECT_SAMPLE - 2];
+    boundary.push(0x80);
+    boundary.extend_from_slice("é".repeat(8).as_bytes());
+    assert!(decode(&boundary).lossy());
+    for bytes in [unmarked, broken_wide, utf8, damaged, mostly, boundary] {
         file.set_len(0).unwrap();
         file.rewind().unwrap();
         file.write_all(&bytes).unwrap();
         let expected = decode(&bytes);
         let handle = file.try_clone().unwrap().into();
         let dir = std::env::temp_dir();
-        let result = decode_file(&handle, bytes.len() as u64, None, &dir, &|| Ok(())).unwrap();
+        let result =
+            decode_file(&handle, bytes.len() as u64, None, false, &dir, &|| Ok(())).unwrap();
         assert_eq!(result.encoding, expected.encoding);
         let text = match result.copy {
             Some(mut copy) => {
@@ -134,4 +140,28 @@ fn fallback_encodings_prevent_short_legacy_misdetection_and_keep_utf8_priority()
     let decoded_utf8 = decode_with_fallbacks(utf8, None, &[encoding_rs::GB18030]);
     assert_eq!(decoded_utf8.encoding, Encoding::Utf8);
     assert_eq!(decoded_utf8.text, "你好");
+}
+
+#[test]
+fn gbk_fallback_keeps_four_byte_characters_writable() {
+    use std::io::Read;
+
+    let fallbacks = [encoding_rs::GBK, encoding_rs::GB18030];
+    for (text, codec) in [
+        ("你好1€2", encoding_rs::GBK),
+        ("中文𠀀\r\n", encoding_rs::GB18030),
+        ("中文☃", encoding_rs::GB18030),
+    ] {
+        let bytes = Encoding::Legacy(codec).encode(text).unwrap();
+        let decoded = decode_with_fallbacks(&bytes, None, &fallbacks);
+        assert_eq!(decoded.text, text);
+        assert_eq!(decoded.encoding.encode(&decoded.text).unwrap(), bytes);
+        assert_eq!(decoded.encoding, Encoding::Legacy(codec));
+
+        // 每块一个字节，首字节和后面的数字总在不同块里。
+        let read = |at: u64, buf: &mut [u8]| (&bytes[at as usize..]).read(buf);
+        let streamed =
+            large::stream_fallback(encoding_rs::GBK, bytes.len() as u64, &mut [0], &read).unwrap();
+        assert_eq!(streamed, Some(decoded.encoding));
+    }
 }

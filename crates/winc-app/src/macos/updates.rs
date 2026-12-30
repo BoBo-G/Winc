@@ -3,9 +3,10 @@
 //! 主程序不链接 Sparkle：从 `Contents/Frameworks/Sparkle.framework` 加载；没有框架（例如
 //! `cargo run`）、`Info.plist` 里没有更新通道（`WincUpdateFeeds`）时不启用。检查由应用自己安排
 //! （启动后 [`FIRST_CHECK`] 秒、之后每 [`CHECK_INTERVAL`] 秒）；后台检查找到新版本时不显示窗口，
-//! 由 `found` 在状态栏上提示。
+//! 由 `found` 在状态栏上提示。菜单和定时器不依赖 Sparkle，首次真正检查时才加载框架。
 
 use std::cell::RefCell;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use block2::RcBlock;
@@ -25,20 +26,72 @@ const CHECK_INTERVAL: f64 = 86_400.0;
 /// 请求一个通道的 appcast 的等待上限（秒）；超时的通道按没有回应处理。
 const FEED_TIMEOUT: f64 = 15.0;
 
+/// 首次需要 Sparkle 检查时才创建，后续检查复用。
+struct Sparkle {
+    controller: Retained<AnyObject>,
+    /// 控制器只弱引用更新器和用户界面的委托，必须一同保留。
+    _delegate: Retained<AnyObject>,
+}
+
 /// 启用后的更新器。
 struct Updater {
-    /// `SPUStandardUpdaterController`。
-    controller: Retained<AnyObject>,
-    /// 既是更新器又是用户界面的委托；Sparkle 只是弱引用它，因此由本结构持有。
+    /// 菜单、定时器和通道响应的接收者，独立于 Sparkle 的委托。
     delegate: Retained<AnyObject>,
+    sparkle: Option<Sparkle>,
     /// 各通道的 appcast 地址，顺序同 `Info.plist`。
     feeds: Vec<String>,
     /// 上一次比出来的通道；还没比过时用第一个。
     feed: Option<String>,
-    /// 正在同时请求各通道。
-    racing: bool,
-    /// 比完以后由用户发起检查（显示更新窗口）；否则在后台检查。
-    user: bool,
+    /// 同时请求各通道期间为 Some。手动检查可以接手尚未完成的后台检查。
+    pending: Option<Check>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Check {
+    Background,
+    Manual,
+}
+
+impl Updater {
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "框架仅来自本机应用包的 NSBundle 路径"
+    )]
+    fn prepare(feeds: Vec<String>, framework: &Path) -> Option<Self> {
+        if feeds.is_empty() || !framework.join("Sparkle").is_file() {
+            return None;
+        }
+        Some(Self {
+            delegate: update_target()?,
+            sparkle: None,
+            feeds,
+            feed: None,
+            pending: None,
+        })
+    }
+
+    /// 返回是否需要发起一轮新的通道请求。
+    fn request(&mut self, user: bool) -> bool {
+        let idle = self.pending.is_none();
+        if user {
+            self.pending = Some(Check::Manual);
+        } else if idle {
+            self.pending = Some(Check::Background);
+        }
+        idle
+    }
+
+    /// 后台没有收到有效回应时保留上次通道，不必为失败的请求加载框架。
+    /// 手动检查仍交给 Sparkle，让用户看到检查结果。
+    fn finish(&mut self, feed: Option<String>) -> Option<Check> {
+        let check = self.pending.take()?;
+        if let Some(feed) = feed {
+            self.feed = Some(feed);
+        } else if check == Check::Background {
+            return None;
+        }
+        Some(check)
+    }
 }
 
 /// 应用交给更新器的回调。
@@ -67,40 +120,17 @@ pub fn start(
     if available() {
         return true;
     }
-    let Some(feeds) = feeds().filter(|f| !f.is_empty()) else {
+    let Some(updater) =
+        feeds().and_then(|feeds| Updater::prepare(feeds, Path::new(&framework_path()?)))
+    else {
         return false;
     };
-    if !load_framework() {
-        return false;
-    }
-    let Some(class) = delegate_class() else {
-        return false;
-    };
-    let Some(controller_class) = AnyClass::get(c"SPUStandardUpdaterController") else {
-        return false;
-    };
-    // SAFETY: 都是公开 API，在主线程调用。`new` 返回 +1 的委托，交给 `Retained`；控制器
-    // `alloc` + `initWithStartingUpdater:…` 返回 +1 的对象，同样交给 `Retained`。控制器只弱引用
-    // 委托，委托由 `Updater` 持有到进程结束。`performSelector:…afterDelay:` 和
-    // `scheduledTimerWithTimeInterval:…` 由运行循环持有委托，计时器重复触发、不需要另外保存。
-    let (controller, delegate) = unsafe {
-        let delegate: *mut AnyObject = msg_send![class, new];
-        let Some(delegate) = Retained::from_raw(delegate) else {
-            return false;
-        };
-        let controller: *mut AnyObject = msg_send![controller_class, alloc];
-        let controller: *mut AnyObject = msg_send![
-            controller,
-            initWithStartingUpdater: Bool::YES,
-            updaterDelegate: &*delegate,
-            userDriverDelegate: &*delegate
-        ];
-        let Some(controller) = Retained::from_raw(controller) else {
-            return false;
-        };
+    let delegate = &*updater.delegate;
+    // SAFETY: 主线程上用公开 API 注册定时器。接收者由 Updater 持有至进程结束。
+    unsafe {
         let nil: *mut AnyObject = std::ptr::null_mut();
         let () = msg_send![
-            &*delegate,
+            delegate,
             performSelector: sel!(wincTick:),
             withObject: nil,
             afterDelay: FIRST_CHECK
@@ -108,27 +138,19 @@ pub fn start(
         let _: *mut AnyObject = msg_send![
             class!(NSTimer),
             scheduledTimerWithTimeInterval: CHECK_INTERVAL,
-            target: &*delegate,
+            target: delegate,
             selector: sel!(wincTick:),
             userInfo: nil,
             repeats: Bool::YES
         ];
-        (controller, delegate)
-    };
-    add_menu_item(&delegate);
+    }
+    add_menu_item(delegate);
     HOOKS.set(Some(Hooks {
         found: Box::new(found),
         state: Box::new(state),
         tick: Box::new(tick),
     }));
-    UPDATER.set(Some(Updater {
-        controller,
-        delegate,
-        feeds,
-        feed: None,
-        racing: false,
-        user: false,
-    }));
+    UPDATER.set(Some(updater));
     report(UpdateState::Idle);
     true
 }
@@ -145,11 +167,9 @@ pub fn available() -> bool {
 pub fn check(user: bool) {
     let start = UPDATER.with_borrow_mut(|updater| {
         let updater = updater.as_mut()?;
-        updater.user |= user;
-        if updater.racing {
+        if !updater.request(user) {
             return None;
         }
-        updater.racing = true;
         let delegate = Retained::as_ptr(&updater.delegate) as usize;
         Some((updater.feeds.clone(), delegate))
     });
@@ -314,33 +334,83 @@ fn feeds() -> Option<Vec<String>> {
     }
 }
 
-/// 加载应用包里的 `Sparkle.framework`，返回是否加载了。
-fn load_framework() -> bool {
-    // SAFETY: `NSBundle` 的公开 API，在主线程调用；取出的路径字符串由主程序包持有，拷贝后不再
-    // 使用。`load` 加载框架里的类，重复调用时直接返回。
+/// 注册菜单和计时器时只确认包里有框架，不加载它。
+fn framework_path() -> Option<String> {
+    // SAFETY: 在主线程调用 NSBundle 的公开 API，立即拷贝返回的路径。
     unsafe {
         let main: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
-        let Some(main) = main.as_ref() else {
-            return false;
-        };
-        let frameworks: *mut AnyObject = msg_send![main, privateFrameworksPath];
-        let Some(frameworks) = frameworks.as_ref().and_then(|p| rust_string(p)) else {
-            return false;
-        };
-        let Some(path) = ns_string(&format!("{frameworks}/Sparkle.framework")) else {
-            return false;
-        };
-        let bundle: *mut AnyObject = msg_send![class!(NSBundle), bundleWithPath: &*path];
-        let Some(bundle) = bundle.as_ref() else {
-            return false;
-        };
-        let loaded: Bool = msg_send![bundle, load];
-        loaded.as_bool()
+        let frameworks: *mut AnyObject = msg_send![main.as_ref()?, privateFrameworksPath];
+        Some(format!(
+            "{}/Sparkle.framework",
+            rust_string(frameworks.as_ref()?)?
+        ))
     }
 }
 
-/// 委托类 `WincUpdateDelegate`：给 Sparkle 选通道、接管后台检查找到新版本时的提示，以及
-/// 本模块自己的定时检查（`wincTick:`）和比通道的结果（`wincRaced:`）。
+fn load_sparkle() -> Option<Sparkle> {
+    let path = ns_string(&framework_path()?)?;
+    // SAFETY: 在主线程用 NSBundle 加载包内的框架。协议和类只有在加载成功后才可用。
+    unsafe {
+        let bundle: *mut AnyObject = msg_send![class!(NSBundle), bundleWithPath: &*path];
+        let loaded: Bool = msg_send![bundle.as_ref()?, load];
+        if !loaded.as_bool() {
+            return None;
+        }
+    }
+    let class = delegate_class()?;
+    let controller_class = AnyClass::get(c"SPUStandardUpdaterController")?;
+    // SAFETY: 在主线程使用 Sparkle 的公开初始化方法。new 和 alloc/init 返回 +1 的对象，
+    // 控制器和它弱引用的委托由 Sparkle 一起持有。
+    unsafe {
+        let delegate: *mut AnyObject = msg_send![class, new];
+        let delegate = Retained::from_raw(delegate)?;
+        let controller: *mut AnyObject = msg_send![controller_class, alloc];
+        let controller: *mut AnyObject = msg_send![
+            controller,
+            initWithStartingUpdater: Bool::YES,
+            updaterDelegate: &*delegate,
+            userDriverDelegate: &*delegate
+        ];
+        Some(Sparkle {
+            controller: Retained::from_raw(controller)?,
+            _delegate: delegate,
+        })
+    }
+}
+
+/// 初始化期间 Sparkle 可同步回调 `feed_url`，不能持有 `UPDATER` 的借用。
+fn controller() -> Option<Retained<AnyObject>> {
+    if let Some(controller) =
+        UPDATER.with_borrow(|u| Some(u.as_ref()?.sparkle.as_ref()?.controller.clone()))
+    {
+        return Some(controller);
+    }
+    let sparkle = load_sparkle()?;
+    UPDATER.with_borrow_mut(|u| {
+        let loaded = u.as_mut()?.sparkle.get_or_insert(sparkle);
+        Some(loaded.controller.clone())
+    })
+}
+
+fn update_target() -> Option<Retained<AnyObject>> {
+    let class = if let Some(class) = AnyClass::get(c"WincUpdateTarget") {
+        class
+    } else {
+        let mut builder = ClassBuilder::new(c"WincUpdateTarget", class!(NSObject))?;
+        type Action = extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject);
+        // SAFETY: 三个选择子均接收一个对象参数，无返回值，在注册前添加。
+        unsafe {
+            builder.add_method(sel!(wincTick:), tick as Action);
+            builder.add_method(sel!(wincCheck:), check_from_menu as Action);
+            builder.add_method(sel!(wincRaced:), raced as Action);
+        }
+        builder.register()
+    };
+    // SAFETY: NSObject 子类的 new 返回 +1 的对象，由更新器持有。
+    unsafe { Retained::from_raw(msg_send![class, new]) }
+}
+
+/// 委托类 `WincUpdateDelegate`：给 Sparkle 选通道，接管后台检查找到新版本时的提示。
 ///
 /// Sparkle 的协议在框架加载以后才有，因此加载以后再注册；注册失败时返回 `None`。
 fn delegate_class() -> Option<&'static AnyClass> {
@@ -388,9 +458,6 @@ fn delegate_class() -> Option<&'static AnyClass> {
         builder.add_method(sel!(updater:didFindValidUpdate:), found_update as Two);
         builder.add_method(sel!(updaterDidNotFindUpdate:), no_update as One);
         builder.add_method(sel!(updater:didAbortWithError:), aborted as Two);
-        builder.add_method(sel!(wincTick:), tick as One);
-        builder.add_method(sel!(wincCheck:), check_from_menu as One);
-        builder.add_method(sel!(wincRaced:), raced as One);
     }
     Some(builder.register())
 }
@@ -560,29 +627,22 @@ extern "C-unwind" fn tick(_this: *mut AnyObject, _cmd: Sel, _timer: *mut AnyObje
 extern "C-unwind" fn raced(_this: *mut AnyObject, _cmd: Sel, feed: *mut AnyObject) {
     // SAFETY: `feed` 为空或是送达期间有效的 NSString。
     let feed = unsafe { feed.as_ref().and_then(|f| rust_string(f)) };
-    let next = UPDATER.with_borrow_mut(|updater| {
-        let updater = updater.as_mut()?;
-        updater.racing = false;
-        if feed.is_some() {
-            updater.feed.clone_from(&feed);
-        }
-        let user = std::mem::take(&mut updater.user);
-        Some((updater.controller.clone(), user))
-    });
-    let Some((controller, user)) = next else {
+    let check = UPDATER.with_borrow_mut(|u| u.as_mut()?.finish(feed));
+    let Some(check) = check else {
+        report(UpdateState::Failed(None));
         return;
     };
-    // 后台检查时各通道都没回应：就此作罢，记为失败。
-    if !user && feed.is_none() {
+    let Some(controller) = controller() else {
         report(UpdateState::Failed(None));
-    }
+        return;
+    };
     // 不在借用 `UPDATER` 时调用 Sparkle：它会同步回调 `feedURLStringForUpdater:`。
     // SAFETY: `controller` 是有效的 `SPUStandardUpdaterController`，在主线程调用它的公开方法。
     unsafe {
-        if user {
+        if check == Check::Manual {
             let nil: *mut AnyObject = std::ptr::null_mut();
             let () = msg_send![&*controller, checkForUpdates: nil];
-        } else if feed.is_some() {
+        } else {
             let updater: *mut AnyObject = msg_send![&*controller, updater];
             if let Some(updater) = updater.as_ref() {
                 let () = msg_send![updater, checkForUpdatesInBackground];

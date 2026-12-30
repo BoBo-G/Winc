@@ -1,6 +1,6 @@
-//! 随 Git、终端模块开关或切换标签而出现、消失的界面元素及其动画。
+//! 随模块开关或切换标签而出现、消失的界面元素及其动画。
 //!
-//! 涉及侧栏视图切换中的「提交」一段、状态栏右端的终端开关和设置分类栏中的「终端」一项、状态栏
+//! 涉及侧栏视图切换中的「提交」一段、状态栏右端的终端开关和设置分类栏中的可选页、状态栏
 //! 左侧的分支名，以及标签栏右端「源代码 / 分栏 / 预览」三个按钮（仅可预览的文件显示）。触发
 //! 变化的来源很多（开关模块、切换目录、仓库状态读取完成、切换标签），因此
 //! [`App::track_modules`] 在每帧绘制前与上一帧比较：新出现的元素淡入并展开，消失的元素淡出并
@@ -75,25 +75,29 @@ impl Presence {
     }
 }
 
-/// Git、终端模块带来的几样东西出现、消失的动画。
+/// 随模块或标签变化的界面元素出现、消失的动画。
 #[derive(Debug, Default)]
 pub struct ModuleFx {
     /// 第一帧只记下有哪些，不做动画：启动时这些元素已经存在。
     primed: bool,
     /// 视图切换里的「提交」一段。
     pub commit_tab: Presence,
-    /// 状态栏右端的终端开关和设置分类栏中的「终端」「调试」两项，随终端模块出现、消失。
+    /// 状态栏右端的终端开关和设置分类栏中的「终端」一项，随终端模块出现、消失。
     pub terminal: Presence,
-    /// 状态栏右端连接远端主机的按钮，随远程模块出现、消失。
+    /// 状态栏右端连接远端主机的按钮和设置分类栏中的「远程」一项，随远程模块出现、消失。
     pub remote: Presence,
     /// 状态栏右端另一侧终端面板的开关：该面板中有终端时出现。
     pub other_terminal: Presence,
     /// 状态栏右端的 Git 面板开关：Git 模块开着、有仓库且日志在 Git 面板中时出现。
     pub git_panel: Presence,
     /// 设置分类栏中的「Git」一项，随 Git 模块出现、消失。
-    pub git: Presence,
-    /// 状态栏右端问题面板的开关，语言服务器可用时出现。
+    git: Presence,
+    /// 状态栏右端问题面板的开关和设置分类栏中的「语言服务器」一项。
     pub lsp: Presence,
+    /// 设置分类栏中的「调试」一项，调试与终端均启用时出现。
+    debug: Presence,
+    /// 设置分类栏中的「插件」一项。
+    plugins: Presence,
     /// 状态栏的分支名。
     pub branch: Presence,
     /// 最近一帧画的分支名：分支名消失（模块关了、仓库状态清掉了）以后淡出用。
@@ -109,15 +113,37 @@ pub struct ModuleFx {
 }
 
 impl ModuleFx {
-    /// 是否有东西正在出现或消失。
-    pub fn moving(&self) -> bool {
-        self.commit_tab.moving()
-            || self.terminal.moving()
+    /// 每个分类的布局与绘制取自同一段动画，布局取显示比例，绘制取不透明度。
+    pub(crate) fn settings_nav<T>(
+        &self,
+        modules: winc_layout::Modules,
+        sample: fn(&Presence, bool) -> T,
+    ) -> winc_layout::Modules<T> {
+        winc_layout::Modules {
+            terminal: sample(&self.terminal, modules.terminal),
+            remote: sample(&self.remote, modules.remote),
+            git: sample(&self.git, modules.git),
+            lsp: sample(&self.lsp, modules.lsp),
+            debug: sample(&self.debug, modules.debug),
+            plugins: sample(&self.plugins, modules.plugins),
+        }
+    }
+
+    fn nav_moving(&self) -> bool {
+        self.terminal.moving()
             || self.remote.moving()
-            || self.other_terminal.moving()
-            || self.git_panel.moving()
             || self.git.moving()
             || self.lsp.moving()
+            || self.debug.moving()
+            || self.plugins.moving()
+    }
+
+    /// 是否有东西正在出现或消失。
+    pub fn moving(&self) -> bool {
+        self.nav_moving()
+            || self.commit_tab.moving()
+            || self.other_terminal.moving()
+            || self.git_panel.moving()
             || self.branch.moving()
             || self.preview.moving()
             || self.browser.moving()
@@ -126,14 +152,11 @@ impl ModuleFx {
 }
 
 impl App {
-    /// 每帧绘制前调用：与上一帧比较「提交」一段、终端开关、分支名、预览切换、「在浏览器中打开」
+    /// 每帧绘制前调用：与上一帧比较设置分类、终端开关、分支名、预览切换、「在浏览器中打开」
     /// 和「运行当前文件」是否出现或消失。
     pub(in crate::app) fn track_modules(&mut self) {
         let commit = self.git.root.is_some();
-        let terminal = self.terminal_enabled();
-        let remote = self.remote_enabled();
-        let git = self.git_enabled();
-        let lsp = self.lsp_enabled();
+        let modules = self.settings_modules();
         let other_terminal = self.other_terminal_button();
         let git_panel = self.git_panel_button();
         let branch = self.git.status.as_ref().is_some_and(|s| s.head.is_some());
@@ -141,13 +164,15 @@ impl App {
         let browser = self.browser_page().is_some();
         let run_file = self.may_run_active_file();
         let fx = &self.motion.module_fx;
-        let changed = fx.commit_tab.shown != commit
-            || fx.terminal.shown != terminal
-            || fx.remote.shown != remote
+        let nav_changed = fx.settings_nav(modules, |p, _| p.shown) != modules;
+        // 浮层打开途中收到插件列表，卡片快照里的分类栏也要更新。退出时保留原快照。
+        if self.settings.open && self.settings.cache.is_some() && (nav_changed || fx.nav_moving()) {
+            self.settings.cache = None;
+        }
+        let changed = nav_changed
+            || fx.commit_tab.shown != commit
             || fx.other_terminal.shown != other_terminal
             || fx.git_panel.shown != git_panel
-            || fx.git.shown != git
-            || fx.lsp.shown != lsp
             || fx.branch.shown != branch
             || fx.preview.shown != preview
             || fx.browser.shown != browser
@@ -161,12 +186,16 @@ impl App {
         };
         let fx = &mut self.motion.module_fx;
         fx.commit_tab.track(commit, clock);
-        fx.terminal.track(terminal, clock);
-        fx.remote.track(remote, clock);
+        fx.terminal.track(modules.terminal, clock);
+        fx.remote.track(modules.remote, clock);
         fx.other_terminal.track(other_terminal, clock);
         fx.git_panel.track(git_panel, clock);
-        fx.git.track(git, clock);
-        fx.lsp.track(lsp, clock);
+        // 只有分类栏用到的动画无须让编辑窗口跟着重绘。
+        let nav_clock = clock.filter(|_| self.settings.open);
+        fx.git.track(modules.git, nav_clock);
+        fx.lsp.track(modules.lsp, clock);
+        fx.debug.track(modules.debug, nav_clock);
+        fx.plugins.track(modules.plugins, nav_clock);
         fx.branch.track(branch, clock);
         if !branch && !fx.branch.moving() {
             fx.branch_label = None;

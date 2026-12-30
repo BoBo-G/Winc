@@ -4,11 +4,13 @@
 //! 坐标和尺寸都是逻辑像素，`s` 是排版用的字号。
 
 use cpui_render::{Rect, Stroke};
-use winc_preview::markdown::mermaid::{Card, Class, Edge, End, Er, Flow, Head, Line, Node, Shape};
+use winc_preview::markdown::mermaid::{
+    Card, Class, Edge, End, Endpoint, Er, Flow, Head, Line, Node, Shape,
+};
 
 use super::super::math::polyline;
 use super::super::{Cx, Item};
-use super::{EDGE_WIDTH, Label, Look, NODE_RADIUS, bounds, closed, dashed, outline};
+use super::{EDGE_WIDTH, Label, Look, NODE_RADIUS, Ports, bounds, closed, dashed, outline};
 
 /// 方框内文字左右的边距与字号之比。
 const PAD_X: f32 = 0.8;
@@ -77,26 +79,35 @@ impl Cx<'_, '_> {
                 [&r.from_card, &r.to_card].map(|t| self.label(t, s * 0.8, look.soft_text, max))
             })
             .collect();
-        let (rects, w, h) = self.boxed(&flow, &sizes, s, wrap, look, out, |cx, k, points, out| {
-            let r = &c.relations[k];
-            let mut line = points.to_vec();
-            let len = s * 0.9;
-            let n = line.len();
-            // 标记盖在线上：先算出线该画到哪里，标记在线之后加入。
-            let mut marks = Vec::new();
-            line[n - 1] = uml_end(r.to_end, line[n - 1], line[n - 2], len, look, &mut marks);
-            line[0] = uml_end(r.from_end, line[0], line[1], len, look, &mut marks);
-            let strokes = if r.dotted {
-                dashed(&line, s * 0.3, s * 0.25)
-            } else {
-                polyline(&line)
-            };
-            out.push(Item::path(strokes, EDGE_WIDTH, look.line));
-            out.append(&mut marks);
-            let [from, to] = &cards[k];
-            cx.near_end(from, points[0], points[1], s, out);
-            cx.near_end(to, points[n - 1], points[n - 2], s, out);
-        });
+        let (rects, w, h) = self.layered(
+            &flow,
+            &sizes,
+            s,
+            wrap,
+            look,
+            out,
+            Ports::Spread,
+            |cx, k, points, out| {
+                let r = &c.relations[k];
+                let n = points.len();
+                let (start, next, end, prev) = (points[0], points[1], points[n - 1], points[n - 2]);
+                let len = s * 0.9;
+                // 标记盖在线上：先算出线该画到哪里，标记在线之后加入。
+                let mut marks = Vec::new();
+                points[n - 1] = uml_end(r.to_end, end, prev, len, look, &mut marks);
+                points[0] = uml_end(r.from_end, start, next, len, look, &mut marks);
+                let strokes = if r.dotted {
+                    dashed(points, s * 0.3, s * 0.25)
+                } else {
+                    polyline(points)
+                };
+                out.push(Item::path(strokes, EDGE_WIDTH, look.line));
+                out.append(&mut marks);
+                let [from, to] = &cards[k];
+                cx.near_end(from, start, next, s, out);
+                cx.near_end(to, end, prev, s, out);
+            },
+        );
         for (rect, (note, name, attrs, methods)) in rects.iter().zip(&boxes) {
             let head = head_height(note.as_ref(), name, s);
             let mut cuts = Vec::new();
@@ -193,19 +204,28 @@ impl Cx<'_, '_> {
                 .collect(),
             groups: Vec::new(),
         };
-        let (rects, w, h) = self.boxed(&flow, &sizes, s, wrap, look, out, |_, k, points, out| {
-            let link = &er.links[k];
-            let strokes = if link.identifying {
-                polyline(points)
-            } else {
-                dashed(points, s * 0.3, s * 0.25)
-            };
-            out.push(Item::path(strokes, EDGE_WIDTH, look.line));
-            let n = points.len();
-            let len = s * 1.1;
-            er_end(link.from_card, points[0], points[1], len, look, out);
-            er_end(link.to_card, points[n - 1], points[n - 2], len, look, out);
-        });
+        let (rects, w, h) = self.layered(
+            &flow,
+            &sizes,
+            s,
+            wrap,
+            look,
+            out,
+            Ports::Spread,
+            |_, k, points, out| {
+                let link = &er.links[k];
+                let strokes = if link.identifying {
+                    polyline(points)
+                } else {
+                    dashed(points, s * 0.3, s * 0.25)
+                };
+                out.push(Item::path(strokes, EDGE_WIDTH, look.line));
+                let n = points.len();
+                let len = s * 1.1;
+                er_end(link.from_card, points[0], points[1], len, look, out);
+                er_end(link.to_card, points[n - 1], points[n - 2], len, look, out);
+            },
+        );
         for (rect, ((name, rows), (cols, heights))) in rects.iter().zip(tables.iter().zip(&grids)) {
             let head = name.h + s * PAD_Y * 2.0;
             let cuts: Vec<f32> = if rows.is_empty() {
@@ -303,8 +323,8 @@ fn plain_node() -> Node {
 /// 只用于分层布局的连线：起点、终点和文字。
 fn plain_edge(from: usize, to: usize, label: &str) -> Edge {
     Edge {
-        from,
-        to,
+        from: Endpoint::Node(from),
+        to: Endpoint::Node(to),
         label: label.to_owned(),
         line: Line::Solid,
         head: Head::None,

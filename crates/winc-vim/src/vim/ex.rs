@@ -569,8 +569,7 @@ impl Vim {
         };
         let (first, last) = counted(host, span, count);
         let lines = last - first + 1;
-        let by = host.indentation().width.max(1).saturating_mul(amount);
-        if !left && lines.saturating_mul(by) > super::MAX_OUTPUT {
+        if !left && !operator::indent_fits(host, lines, amount) {
             return self.fail(host, Message::TooLarge);
         }
         let changes = operator::shift(host, first, last, amount, left);

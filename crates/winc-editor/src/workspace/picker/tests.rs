@@ -4,7 +4,12 @@
 use super::*;
 
 /// 按变化的路径更新文件表，返回新表；表不需要变化时返回 `None`。
-fn updated(root: &Path, base: &Files, paths: &[PathBuf], cancel: &AtomicBool) -> Option<Files> {
+fn updated(
+    root: &Path,
+    base: &Files,
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+) -> Option<Arc<Files>> {
     patch(root, &[], base, paths, cancel)
         .expect("本机的目录总能查看")
         .files
@@ -295,6 +300,21 @@ fn file_index_follows_symlinked_directories_and_skips_cycles() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&ext_a);
     let _ = std::fs::remove_dir_all(&ext_b);
+}
+
+#[test]
+fn remote_history_resolves_same_named_files_without_a_directory_request() {
+    let target = winc_backend::Target::new("history-roots").unwrap();
+    let root = winc_backend::virtual_path(&target, b"/project/app");
+    let extra = winc_backend::virtual_path(&target, b"/libraries/src");
+    let files = [root.join("src/main.rs"), extra.join("main.rs")];
+    let mut index = FileIndex::default();
+    index.prepare_history(&root, &[extra]);
+    let hits = index.search_among("", files.iter().map(PathBuf::as_path));
+    assert_eq!(hits.len(), 2);
+    for (hit, file) in hits.into_iter().zip(files) {
+        assert_eq!(index.absolute(hit), Some(file));
+    }
 }
 
 #[test]

@@ -3,6 +3,62 @@
 
 use super::*;
 
+#[test]
+fn typing_a_wildcard_only_opens_a_file_in_the_requested_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = winc_config::files::canonicalize(dir.path()).unwrap();
+    let current = root.join("main.go.bak");
+    let target = root.join("源码/main.GO");
+    std::fs::create_dir(root.join("源码")).unwrap();
+    std::fs::write(&current, "first\nsecond").unwrap();
+    std::fs::write(&target, "").unwrap();
+
+    let mut app = app_with(&current, false);
+    app.open_picker();
+    app.overlays.picker.input.set_text("a/*.go:2");
+    app.picker_refresh();
+    app.picker_accept();
+    assert!(app.overlays.picker.open);
+    assert_eq!(app.editor.active().unwrap().selection.head, 0);
+
+    for query in [r".\*.go", &format!("{}/*.go", root.display()), "*.g"] {
+        app.overlays.picker.input.set_text(query);
+        app.picker_refresh();
+        assert!(app.overlays.picker.hits.is_empty(), "{query}");
+    }
+    app.overlays.picker.input.set_text("*.go");
+    app.picker_refresh();
+    app.picker_accept();
+    assert_eq!(app.editor.active().unwrap().path.as_ref(), Some(&target));
+}
+
+#[test]
+fn an_absolute_path_in_an_extra_folder_opens_the_exact_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = winc_config::files::canonicalize(dir.path()).unwrap();
+    let main = root.join("main");
+    let other = root.join("other");
+    std::fs::create_dir(&main).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let path = other.join("a b.rs");
+    std::fs::write(&path, "first\nsecond").unwrap();
+    std::fs::write(other.join("ab.rs"), "").unwrap();
+
+    let mut app = app_with(&main, false);
+    app.add_folder(&other);
+    app.open_picker();
+    assert_eq!(app.overlays.picker.index.indexed(&path), Some(true));
+    app.overlays
+        .picker
+        .input
+        .set_text(&format!("{}:2:3", path.display()));
+    app.picker_refresh();
+    app.picker_accept();
+    let doc = app.editor.active().unwrap();
+    assert_eq!(doc.path.as_ref(), Some(&path));
+    assert_eq!(doc.text().pos_to_line_col(doc.selection.head), (1, 2));
+}
+
 /// 选中的是只在最近打开中的文件（被忽略）时后台换了文件表：换表以后仍选中它，回车打开的
 /// 还是它。
 #[test]

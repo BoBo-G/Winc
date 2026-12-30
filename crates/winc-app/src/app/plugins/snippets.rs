@@ -355,8 +355,8 @@ impl SnippetIndex {
 
     /// 按用户和项目的片段文件重建各语言的片段列表，`layers` 按优先级从低到高排列。
     ///
-    /// 同一层中语言文件优先于 `all.json`。名称相同的条目取代插件和优先级更低的条目，并占据
-    /// 被取代条目的位置，值为 `null` 的条目将其隐藏，其余条目排在插件片段之后。
+    /// 同一层中语言文件优先于 `all.json`。名称相同的条目取代插件和优先级更低的条目，值为 `null`
+    /// 的条目将其隐藏。优先级高的条目排在前面，插件片段排在最后。
     pub(super) fn apply_user(
         &mut self,
         layers: &[OverrideLayer],
@@ -411,10 +411,11 @@ impl SnippetIndex {
 
     fn merge_language(&self, language: &'static str, layers: &[OverrideLayer]) -> Bucket {
         let global = language == "*";
-        let mut names: BTreeMap<&str, Option<&Arc<SnippetEntry>>> = BTreeMap::new();
-        for layer in layers {
-            let own = (!global).then(|| layer.get(language)).flatten();
-            for (name, value) in [layer.get(ALL_LANGUAGES), own]
+        let mut own = BTreeSet::new();
+        let mut entries = Vec::new();
+        for layer in layers.iter().rev() {
+            let file = (!global).then(|| layer.get(language)).flatten();
+            for (name, value) in [file, layer.get(ALL_LANGUAGES)]
                 .into_iter()
                 .flatten()
                 .flatten()
@@ -422,27 +423,19 @@ impl SnippetIndex {
                 let applies = value.as_ref().is_none_or(|(_, scope)| {
                     scope.is_empty() || (!global && scope.iter().any(|id| id == language))
                 });
-                if applies {
-                    names.insert(name.as_str(), value.as_ref().map(|(entry, _)| entry));
+                if applies && own.insert(name.as_str()) {
+                    entries.extend(value.as_ref().map(|(entry, _)| Arc::clone(entry)));
                 }
             }
         }
         let plugin = self.languages.get(language).into_iter();
         let plugin = plugin.chain((!global).then(|| self.languages.get("*")).flatten());
-        let mut replaced = BTreeSet::new();
-        let mut entries = Vec::new();
-        for entry in plugin.flat_map(|bucket| &bucket.entries) {
-            match names.get(entry.name.as_str()) {
-                None => entries.push(Arc::clone(entry)),
-                Some(own) => {
-                    if replaced.insert(entry.name.as_str()) {
-                        entries.extend(own.map(Arc::clone));
-                    }
-                }
-            }
-        }
-        let added = names.iter().filter(|(name, _)| !replaced.contains(**name));
-        entries.extend(added.filter_map(|(_, own)| own.map(Arc::clone)));
+        entries.extend(
+            plugin
+                .flat_map(|bucket| &bucket.entries)
+                .filter(|entry| !own.contains(entry.name.as_str()))
+                .cloned(),
+        );
         let mut bucket = Bucket {
             entries,
             prefixes: Vec::new(),

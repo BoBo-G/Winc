@@ -18,13 +18,8 @@ fn valid_env_name(name: &str) -> bool {
 /// 返回在目录 `folder` 中运行 `config` 的临时配置，不写入配置文件。
 fn entry(folder: &Path, config: RunConfig) -> RunEntry {
     RunEntry {
-        folder: folder.to_path_buf(),
-        config,
-        detected: false,
-        install: None,
-        plugin: None,
         debug: true,
-        code: false,
+        ..RunEntry::new(folder.to_path_buf(), config)
     }
 }
 
@@ -127,6 +122,22 @@ impl App {
         if shown {
             self.show_debug_tab();
         }
+    }
+
+    /// 在项目 `folder` 所在的主机上打开名为 `name` 的终端标签，供被调试的程序读写。标签的标题给出
+    /// 终端的设备路径，标签中的命令清空屏幕后不读取输入。Windows 主机没有这样的路径，返回 `false`。
+    pub(in crate::app) fn hold_debug_terminal(&mut self, folder: &Path, name: String) -> bool {
+        let windows = match remote::host_kind(folder) {
+            Some(kind) => matches!(kind, ShellKind::PowerShell | ShellKind::Cmd),
+            None => cfg!(windows),
+        };
+        if windows {
+            return false;
+        }
+        let script = r#"printf '\033[H\033[2J\033]0;%s\007' "$(tty)"; exec sleep 2147483647"#;
+        let args = ["sh", "-c", script].map(str::to_owned);
+        self.run_debuggee(folder, name, &args, ".".to_owned(), Vec::new());
+        true
     }
 
     /// 停止在 `folder` 中运行的名为 `name` 的命令，标签保留，还在等待启动时不再启动。

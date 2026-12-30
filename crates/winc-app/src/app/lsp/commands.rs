@@ -40,7 +40,7 @@ pub(super) struct Problem {
 
 impl App {
     /// 语言服务器模块开启，并且插件或配置提供了该语言的服务器，或官方插件仍在安装。
-    fn lsp_language(&self, doc: &Document) -> bool {
+    pub(super) fn lsp_language(&self, doc: &Document) -> bool {
         let language = doc.highlighter.language().id;
         self.lsp_enabled()
             && !self.lsp_off(language)
@@ -542,6 +542,10 @@ impl App {
                     .find(|(_, sent)| sent.uri == diagnostics.uri)
                     .and_then(|(&id, _)| self.editor.document(id))
                     .filter(|doc| doc.lsp_attached());
+                // 代码框拼成的文档没有对应的文件，诊断显示在代码框中。
+                if open.is_some_and(|doc| self.editor.index_of(doc.id).is_none()) {
+                    continue;
+                }
                 if let Some((doc, path)) = open.and_then(|doc| Some((doc, doc.path.clone()?))) {
                     // 文档的诊断已合并各服务器的结果，使用多个服务器的文档只列一次。
                     if !listed.insert(doc.id) {

@@ -473,9 +473,10 @@ impl App {
             CommitTarget::File(i) if self.git.commit.hits_generation == self.git.generation => {
                 Some(self.commit_entry(i)?.path.clone())
             }
-            CommitTarget::OtherFile(repo, i) | CommitTarget::OtherStagedFile(repo, i) => {
-                self.other_status(repo, |_, status| Some(status.entries.get(i)?.path.clone()))?
-            }
+            CommitTarget::OtherFile(repo, i) | CommitTarget::OtherStagedFile(repo, i) => self
+                .other_hit_status(repo, true, |_, status| {
+                    Some(status.entries.get(i)?.path.clone())
+                })?,
             _ => None,
         }
     }

@@ -30,6 +30,11 @@ fn malformed_or_unsigned_open_requests_are_ignored() {
         "nonce=secret;file;0;1;/a.rs",
         "nonce=secret;file;+1;0;/a.rs",
         "nonce=secret;file;18446744073709551616;0;/a.rs",
+        "nonce=wrong;stdin;0;0;/tmp/winc.aB09xz67Yt/stdin",
+        "nonce=secret;stdin;0;0;/tmp/%2E%2e/winc.aB09xz67Yt/stdin",
+        "nonce=secret;stdin;0;0;/tmp/%2G/winc.aB09xz67Yt/stdin",
+        "nonce=secret;stdin;0;0;/tmp/winc.aB09xz67Yt/other",
+        "nonce=secret;stdin;1;0;/tmp/winc.aB09xz67Yt/stdin",
     ] {
         send(&mut terminal, request);
     }

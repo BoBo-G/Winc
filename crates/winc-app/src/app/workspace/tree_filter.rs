@@ -37,7 +37,10 @@ impl App {
             return;
         }
         self.panels.tree.motion = None;
-        if let Some(ws) = &mut self.editor.workspace {
+        if let Some(ws) = &mut self.editor.workspace
+            && !ws.filter().is_empty()
+        {
+            self.panels.tree.scans.cancel_expansions();
             ws.set_filter("");
         }
         if self.focus == Focus::TreeFilter {
@@ -52,6 +55,7 @@ impl App {
 
     /// 过滤框中的文字变了：按它过滤文件树，选中第一个名字匹配的行。
     pub(in crate::app) fn tree_filter_changed(&mut self) {
+        self.panels.tree.scans.cancel_expansions();
         self.panels.tree.motion = None;
         let text = self.panels.tree.filter.as_ref().map_or("", |f| f.text());
         let Some(ws) = &mut self.editor.workspace else {

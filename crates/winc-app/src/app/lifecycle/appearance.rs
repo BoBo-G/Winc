@@ -67,6 +67,7 @@ impl App {
             .map_or(1.0, |renderer| renderer.scale());
         self.metrics = TextMetrics::of(&self.frame.fonts, &self.fonts, scale);
         self.editor.set_advance(self.metrics.advance);
+        self.code_appearance_changed();
     }
 
     /// 按配置应用新的字号（逻辑像素）。
@@ -186,6 +187,7 @@ impl App {
             window.set_theme(Some(theme));
         }
         self.terminal_theme_changed();
+        self.code_appearance_changed();
 
         if let Some(renderer) = &mut self.frame.renderer {
             renderer.set_background(self.palette.frame_bg);

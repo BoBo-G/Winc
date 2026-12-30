@@ -108,8 +108,23 @@ impl NodeKind {
                 caption(c)
                     + match widget {
                         Widget::Select {
-                            options, selected, ..
-                        } => strings(options) + selected.capacity() * size_of::<u16>(),
+                            options,
+                            groups,
+                            notes,
+                            selected,
+                            ..
+                        } => {
+                            let texts = [groups, notes].into_iter().flatten();
+                            let texts = texts.flat_map(|texts| texts.iter());
+                            strings(options)
+                                + selected.capacity() * size_of::<u16>()
+                                + texts
+                                    .map(|text| {
+                                        size_of::<Option<String>>()
+                                            + text.as_ref().map_or(0, String::capacity)
+                                    })
+                                    .sum::<usize>()
+                        }
                         _ => 0,
                     }
             }

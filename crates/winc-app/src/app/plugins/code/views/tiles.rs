@@ -147,7 +147,7 @@ pub(super) struct Demand {
 }
 
 /// 按绘制顺序记录页底和缓存中的图块。
-pub(super) type Scene = Vec<(Option<Tile>, Rect)>;
+pub(super) type Scene = Vec<(Option<Tile>, Rect, Option<SpanColor>)>;
 
 /// 等待新版本的可见图块全部就绪的最长时间，超过后新版本有一个图块就绪即替换旧画面。
 const HOLD: Duration = Duration::from_secs(1);
@@ -212,17 +212,17 @@ impl Cache {
         &mut self,
         scene: &Scene,
         shift: (f32, f32),
-        mut paint: impl FnMut(Rect, Option<&Pixels>),
+        mut paint: impl FnMut(Rect, Option<&Pixels>, Option<SpanColor>),
     ) {
-        for &(tile, r) in scene {
+        for &(tile, r, paper) in scene {
             let r = Rect::new(r.x + shift.0, r.y + shift.1, r.w, r.h);
             if let Some(t) = tile {
                 if let Some(entry) = self.items.get_mut(&t) {
                     entry.used = self.frame;
-                    paint(r, Some(&entry.pixels));
+                    paint(r, Some(&entry.pixels), paper);
                 }
             } else {
-                paint(r, None);
+                paint(r, None, paper);
             }
         }
     }
@@ -348,7 +348,7 @@ impl Mount {
     pub fn raster(
         &mut self,
         cache: &mut Cache,
-        mut paint: impl FnMut(usize, Rect, Option<&Pixels>),
+        mut paint: impl FnMut(Rect, Option<&Pixels>, Option<SpanColor>),
     ) {
         let Some(book) = &self.book else { return };
         let port = &mut self.port;
@@ -390,10 +390,11 @@ impl Mount {
             let seen = page.bottom() > clip.y && page.y < clip.bottom();
             if seen {
                 port.visible.push(i);
+                let paper = book.pages[i].background;
                 if self.live.is_some() {
-                    port.scene.push((None, page));
+                    port.scene.push((None, page, paper));
                 }
-                paint(i, page, None);
+                paint(page, None, paper);
             }
             let p = book.pages[i];
             let longest = p.width.max(p.height);
@@ -527,10 +528,10 @@ impl Mount {
                         entry.used = cache.frame;
                     }
                     if self.live.is_some() {
-                        port.scene.push((Some(tile), dst));
+                        port.scene.push((Some(tile), dst, None));
                     }
                     drawn += 1;
-                    paint(i, dst, Some(&entry.pixels));
+                    paint(dst, Some(&entry.pixels), None);
                 }
             }
         }

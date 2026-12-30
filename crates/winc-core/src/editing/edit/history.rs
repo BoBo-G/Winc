@@ -34,8 +34,12 @@ pub struct History {
     ///
     /// 最外层分组开始时为假，分组内的第一个事务另起一个撤销单元。
     grouped: bool,
+    /// 分组期间下一个撤销单元撤销之后的选区：主选区与其余选区（见 [`History::note_selections`]）。
+    noted: Option<(Selection, Vec<Selection>, bool)>,
     /// 临时编辑开始时保存的状态；不在临时编辑中时为 `None`（见 [`History::begin_provisional`]）。
     provisional: Option<Box<Provisional>>,
+    /// 文件重新打开时的版本号，历史来自关闭之前（见 [`History::prepare_reopen`]）。
+    reopened: Option<u64>,
 }
 
 /// 临时编辑开始时保存的状态，结束时据此撤回期间的事务，恢复重做栈和合并状态。
@@ -81,7 +85,9 @@ impl Default for History {
             sealed: false,
             groups: 0,
             grouped: false,
+            noted: None,
             provisional: None,
+            reopened: None,
         }
     }
 }
@@ -93,9 +99,31 @@ impl History {
     }
 
     /// 是否有过修改：存在可撤销或可重做的事务。撤销至原始内容后仍为真，清空（[`History::clear`]）
-    /// 后为假。
+    /// 后为假。文件重新打开之后内容仍是打开时的版本时也为假。
     pub fn has_changes(&self) -> bool {
-        !self.undo.is_empty() || !self.redo.is_empty()
+        self.reopened != Some(self.version()) && !self.is_empty()
+    }
+
+    /// 是否没有可撤销和可重做的事务。
+    pub fn is_empty(&self) -> bool {
+        self.undo.is_empty() && self.redo.is_empty()
+    }
+
+    /// 关闭时结束输入分组，释放待记录的选区。重开后以此时的版本判断是否有过修改。
+    pub fn prepare_reopen(&mut self) {
+        self.groups = 0;
+        self.grouped = false;
+        self.noted = None;
+        self.reopened = Some(self.seal());
+    }
+
+    /// 估算撤销栈和重做栈的内存占用（字节），包括事务和多光标选区。
+    pub fn bytes(&self) -> usize {
+        let stacks = (self.undo.capacity() + self.redo.capacity()) * size_of::<Transaction>();
+        self.undo.iter().chain(&self.redo).fold(stacks, |size, t| {
+            let extra = t.extra_before.capacity() + t.extra_after.capacity();
+            size + t.bytes + extra * size_of::<Selection>()
+        })
     }
 
     /// 是否有未保存的修改，即当前版本号与保存时的版本号不一致。
@@ -154,6 +182,9 @@ impl History {
             return;
         }
         self.groups -= 1;
+        if self.groups == 0 {
+            self.noted = None;
+        }
         if self.groups == 0 && self.grouped {
             self.grouped = false;
             self.sealed = true;
@@ -163,6 +194,7 @@ impl History {
     /// 丢弃全部撤销和重做记录，并把当前内容视为已保存；重新加载文件时调用。
     pub fn clear(&mut self) {
         self.provisional = None;
+        self.noted = None;
         self.undo.clear();
         self.redo.clear();
         self.undo_bytes = 0;
@@ -194,6 +226,7 @@ impl History {
         transaction.version = self.next_version;
 
         let grouping = self.groups > 0;
+        let noted = self.noted.take();
         // 临时编辑期间的事务不并入开始之前的撤销单元，否则结束时无法单独撤回。整体替换没有可以
         // 合并的文字，不并入其他事务，也不让其他事务并入。
         let floor = self.provisional.as_ref().map_or(0, |p| p.version);
@@ -209,6 +242,15 @@ impl History {
                     can_merge(last, &transaction)
                 })
         {
+            // 行内的连带修改（如 Markdown 列表重编号）不改变副本的行范围。
+            if matches!(last.kind, EditKind::CopyLines { .. })
+                && (!amend
+                    || transaction.changes.iter().any(|c| {
+                        c.removed.contains(['\n', '\r']) || c.inserted.contains(['\n', '\r'])
+                    }))
+            {
+                last.kind = EditKind::Other;
+            }
             // 紧邻的插入直接追加到上一处修改的 `inserted` 末尾：逐字符各记一处修改，会使每个
             // 字符多占一个 `Change` 和一次堆分配，撤销栈随键入量线性增大。
             // 多光标的修改各在一处，只能整组追加。分组期间不经 `can_merge`，在此判断是否紧邻。
@@ -250,6 +292,11 @@ impl History {
             if transaction.kind != EditKind::Replaced {
                 transaction.bytes = changes_size(&transaction.changes);
             }
+            if let Some((selection, extra, keep_empty)) = noted {
+                transaction.keep_empty_before = keep_empty;
+                transaction.before = selection;
+                transaction.extra_before = extra;
+            }
             self.undo_bytes += transaction.bytes;
             self.sealed = false;
             self.grouped = grouping;
@@ -265,10 +312,22 @@ impl History {
             self.undo_bytes -= self.undo[dropped].bytes;
             dropped += 1;
         }
-        if dropped == 0 {
-            return;
+        if dropped > 0 {
+            self.drop_oldest(dropped);
         }
+    }
 
+    /// 丢弃截至 `version`（含）的一段撤销记录，允许调用方释放相应的磁盘快照。
+    /// 指定版本不在撤销栈中时不做改动。
+    pub fn discard_through(&mut self, version: u64) {
+        if let Ok(index) = self.undo.binary_search_by_key(&version, |t| t.version) {
+            self.undo_bytes -= self.undo[..=index].iter().map(|t| t.bytes).sum::<usize>();
+            self.drop_oldest(index + 1);
+        }
+    }
+
+    /// 移除已经从内存用量中扣除的最早 `dropped` 个事务，更新撤到底的版本和保存标记。
+    fn drop_oldest(&mut self, dropped: usize) {
         self.base_version = self.undo[dropped - 1].version;
         self.undo.drain(..dropped);
         // 撤销栈中的版本号自底向上递增：保存时的版本比撤到底时的还早，说明那时的内容已撤回不到。
@@ -314,6 +373,22 @@ impl History {
         if let Some(last) = self.undo.last_mut() {
             last.after = after;
             last.extra_after = extra_after;
+        }
+    }
+
+    /// 记下分组期间此刻的主选区 `selection` 与其余选区 `extra`：当前分组的撤销单元已有修改时，
+    /// 重做之后回到该选区，否则下一个撤销单元撤销之后回到该选区。不在分组期间时不做任何事。
+    /// `keep_empty` 为真时，撤销要区分空选区与普通光标。
+    pub fn note_selections(
+        &mut self,
+        selection: Selection,
+        extra: Vec<Selection>,
+        keep_empty: bool,
+    ) {
+        if self.is_grouped() && !self.sealed {
+            self.reselect_last_after(selection, extra);
+        } else if self.groups > 0 {
+            self.noted = Some((selection, extra, keep_empty));
         }
     }
 
@@ -442,6 +517,11 @@ impl History {
         )
     }
 
+    /// 下一个撤销单元是否需要按原始端点恢复空选区。
+    pub fn undo_keeps_empty(&self) -> bool {
+        self.undo.last().is_some_and(|t| t.keep_empty_before)
+    }
+
     /// 返回下一次重做的撤销单元执行之前的主选区；重做栈为空时返回 `None`。
     pub fn redo_origin(&self) -> Option<Selection> {
         self.redo.last().map(|transaction| transaction.before)
@@ -450,7 +530,14 @@ impl History {
     /// 版本号为 `version` 的事务是否还在撤销栈或重做栈中：被丢弃、清空或因新的修改不能再重做的
     /// 不在。
     pub fn holds(&self, version: u64) -> bool {
-        (self.undo.iter().chain(&self.redo)).any(|transaction| transaction.version == version)
+        // 每次按键后都可能为磁盘快照核对版本。撤销栈按版本递增，重做栈按版本递减。
+        let in_redo =
+            |stack: &[Transaction]| stack.binary_search_by(|t| version.cmp(&t.version)).is_ok();
+        self.undo
+            .binary_search_by_key(&version, |t| t.version)
+            .is_ok()
+            || in_redo(&self.redo)
+            || self.provisional.as_ref().is_some_and(|p| in_redo(&p.redo))
     }
 
     /// 返回撤销和重做下一步分别处理的事务，没有时为 `None`。

@@ -90,23 +90,22 @@ fn select(item: &Json, icons: &PageIcons) -> Option<Widget> {
     };
     let mut options = Vec::new();
     let mut groups = Vec::new();
-    let mut has_group = false;
+    let mut notes = Vec::new();
     for entry in item.get("options")?.as_array()?.iter().take(limit) {
         if let Some(s) = entry.as_str() {
             options.push(plain(s, MAX_TEXT, false));
             groups.push(None);
+            notes.push(None);
         } else {
             let label = entry.get("label").and_then(Json::as_str)?;
             options.push(plain(label, MAX_TEXT, false));
-            let group = entry
-                .get("group")
-                .and_then(Json::as_str)
-                .map(|g| plain(g, MAX_TEXT, false))
-                .filter(|g| !g.trim().is_empty());
-            if group.is_some() {
-                has_group = true;
-            }
-            groups.push(group);
+            let text = |name| {
+                (entry.get(name).and_then(Json::as_str))
+                    .map(|text| plain(text, MAX_TEXT, false))
+                    .filter(|text| !text.trim().is_empty())
+            };
+            groups.push(text("group"));
+            notes.push(text("note"));
         }
     }
     if options.is_empty() {
@@ -144,10 +143,14 @@ fn select(item: &Json, icons: &PageIcons) -> Option<Widget> {
         .get("icon")
         .filter(|_| compact)
         .and_then(|value| icons.get(value));
+    let shown = |texts: Vec<Option<String>>| {
+        (popup && texts.iter().any(Option::is_some)).then(|| texts.into())
+    };
     Some(Widget::Select {
         kind,
         options: options.into(),
-        groups: (popup && has_group).then(|| groups.into()),
+        groups: shown(groups),
+        notes: shown(notes),
         selected,
         compact,
         icon,

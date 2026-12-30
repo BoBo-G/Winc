@@ -313,6 +313,8 @@ impl Style {
     ///
     /// 可编辑的预览中，光标所在段落内光标接触到的元素显示其标记，以次要色排版（见 [`reveal`]）。
     pub const SYNTAX: u16 = 1 << 11;
+    /// 图中含首尾 `$$` 的公式标签。无法解析时按普通文字显示，保留标记。
+    pub const MATH_LABEL: u16 = 1 << 12;
 
     /// 是否带有标志 `flag`。
     pub fn has(self, flag: u16) -> bool {

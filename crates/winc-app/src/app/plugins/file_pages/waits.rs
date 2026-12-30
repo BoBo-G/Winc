@@ -58,7 +58,10 @@ impl App {
             .iter()
             .enumerate()
             .filter(|(_, doc)| {
-                pages.contains_key(&doc.id) && !doc.is_dirty() && !self.awaiting_text_commit(doc.id)
+                pages.contains_key(&doc.id)
+                    && !doc.is_dirty()
+                    && !self.pending_edits(doc)
+                    && !self.awaiting_text_commit(doc.id)
             })
             .map(|(index, doc)| (doc.id, index))
             .collect();

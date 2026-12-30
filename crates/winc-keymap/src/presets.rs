@@ -234,6 +234,7 @@ pub(super) const COMMON: &[PresetRow] = &[
         &["alt+enter"],
     ),
     row(ClearTerminal, Terminal, &["cmd+k"], &["ctrl+shift+k"]),
+    row(TerminalRecentDirs, Terminal, &["cmd+g"], &[]),
     row(
         TerminalPaste,
         Terminal,

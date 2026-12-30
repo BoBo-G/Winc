@@ -12,7 +12,7 @@ use winc_core::Lines;
 use crate::lines::{LineMatch, search_lines};
 use crate::matcher::Matcher;
 use crate::query::Filter;
-use crate::scan::search_file;
+use crate::scan::search_file_with_skip;
 use crate::walk::{
     dependency_folders, is_listed_file, nested_repositories, walker, walker_with_ignored,
 };
@@ -101,9 +101,11 @@ pub struct Budget {
     count: AtomicUsize,
     /// 已搜索的文件数，由多个线程共用。
     scanned: AtomicUsize,
-    /// 是否因达到上限而停止，即结果不全。
+    /// 是否有匹配超出上限或搜索提前停止。
     truncated: AtomicBool,
-    /// 搜索是否应当停止：被取消，或达到了上限。
+    /// 有文本文件因大小限制而没有搜索，其余文件照常搜索。
+    skipped: AtomicBool,
+    /// 搜索是否应当停止：被取消，或已有匹配超出上限。
     stop: AtomicBool,
 }
 
@@ -115,25 +117,25 @@ impl Budget {
             count: AtomicUsize::new(0),
             scanned: AtomicUsize::new(0),
             truncated: AtomicBool::new(false),
+            skipped: AtomicBool::new(false),
             stop: AtomicBool::new(false),
         }
     }
 
-    /// 返回离上限还差的匹配数（处）；已经达到上限时返回 `None`。
+    /// 单个文件或远端请求最多收取的匹配数（处）。已有匹配超出上限时返回 `None`。
     ///
-    /// 单个文件收满该数量之后不必再往下找：单个文件（例如压缩后的大文件）可能含远多于上限的匹配，
-    /// 每处还带一段预览。
-    pub fn remaining(&self) -> Option<usize> {
-        let left = self.limit.saturating_sub(self.count.load(Relaxed));
-        (left > 0).then_some(left)
+    /// 比剩余容量多取一处，区分恰好收满和确有遗漏。各线程交回结果时统一按实际剩余容量截取。
+    pub fn scan_limit(&self) -> Option<usize> {
+        let left = self.limit.checked_sub(self.count.load(Relaxed))?;
+        Some(left.saturating_add(1))
     }
 
-    /// 记入一个文件的匹配 `matches`，截去超出上限的部分（可能截空）；达到上限时记下结果不全，
+    /// 记入一个文件的匹配 `matches`，截去超出上限的部分（可能截空）；超出上限时记下结果不全，
     /// 让各线程停止，返回 `Break`。
     pub fn take(&self, matches: &mut Vec<LineMatch>) -> ControlFlow<()> {
         let before = self.count.fetch_add(matches.len(), Relaxed);
         let left = self.limit.saturating_sub(before);
-        if matches.len() < left {
+        if matches.len() <= left {
             return ControlFlow::Continue(());
         }
         matches.truncate(left);
@@ -142,14 +144,24 @@ impl Budget {
         ControlFlow::Break(())
     }
 
-    /// 记下结果不全：别处（远端主机上）的搜索达到了上限。
+    /// 记下搜索提前停止，结果不全。
     pub fn mark_truncated(&self) {
         self.truncated.store(true, Relaxed);
     }
 
-    /// 是否因达到上限而停止，即结果不全。
+    /// 是否有匹配超出上限或搜索提前停止。
     pub fn truncated(&self) -> bool {
         self.truncated.load(Relaxed)
+    }
+
+    /// 记下本机或远端有文件未能搜索，继续收取其他文件的结果。
+    pub fn mark_skipped(&self) {
+        self.skipped.store(true, Relaxed);
+    }
+
+    /// 是否有文件因大小限制而没有搜索。
+    pub fn skipped(&self) -> bool {
+        self.skipped.load(Relaxed)
     }
 
     /// 返回 [`search_parallel`] 已搜索的文件数（个），含没有匹配的文件。
@@ -192,23 +204,24 @@ impl<'a> Searcher<'a> {
         }
     }
 
-    /// 搜索磁盘上的文件 `path`，最多收到上限为止；没有匹配、二进制或无法读取时返回 `None`。
+    /// 搜索磁盘上的文件 `path`，最多收取 [`Budget::scan_limit`] 处，没有匹配、二进制或无法读取时返回 `None`。
     /// 第二项表示是否有字节按 U+FFFD 替换字符解码。
     pub fn file(&mut self, path: &Path) -> Option<(Vec<LineMatch>, bool)> {
-        let limit = self.budget.remaining()?;
-        let (matches, lossy) = search_file(
+        let limit = self.budget.scan_limit()?;
+        let (matches, lossy) = search_file_with_skip(
             &self.matcher,
             &mut self.buffer,
             path,
             limit,
             self.budget.stop_flag(),
+            || self.budget.mark_skipped(),
         )?;
         (!matches.is_empty()).then_some((matches, lossy))
     }
 
     /// 搜索内存中的文本（有未保存修改的文档）；没有匹配时返回 `None`。
     pub fn text(&self, text: &impl Lines) -> Option<Vec<LineMatch>> {
-        let matches = search_lines(&self.matcher, text, self.budget.remaining()?);
+        let matches = search_lines(&self.matcher, text, self.budget.scan_limit()?);
         (!matches.is_empty()).then_some(matches)
     }
 }

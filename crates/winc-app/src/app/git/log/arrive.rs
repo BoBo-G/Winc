@@ -98,9 +98,13 @@ impl App {
                     }
                     self.request_redraw();
                 }
-                Loaded::Choices { cancel, result } => {
+                Loaded::Choices {
+                    cancel,
+                    items,
+                    error,
+                } => {
                     if !cancel.is_cancelled() {
-                        self.log_choices_arrived(result);
+                        self.log_choices_arrived(items, error);
                     }
                 }
                 Loaded::GoTo {
@@ -332,6 +336,15 @@ impl App {
                         t!("git-log-file-restore-failed", error = e),
                     ),
                 },
+                Loaded::RepositoryRefs {
+                    root,
+                    cancel,
+                    result,
+                } => {
+                    if !cancel.is_cancelled() {
+                        self.log_refs_arrived(root, result);
+                    }
+                }
                 Loaded::Branches {
                     doc,
                     generation,

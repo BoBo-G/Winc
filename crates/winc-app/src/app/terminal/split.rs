@@ -299,12 +299,16 @@ impl App {
             .iter()
             .flat_map(TermTab::panes)
             .find(|t| t.id == id);
-        !self.terminal.crashed && tab.is_some_and(|t| t.ended.is_none())
+        !self.terminal.crashed && tab.is_some_and(|t| t.ended.is_none() && t.manager().is_none())
     }
 
     /// 拆分当前的终端标签：新终端在当前终端的目录里启动，排在它后面；没有终端时新建一个。
     pub(in crate::app) fn split_terminal(&mut self, axis: Option<Axis>) {
-        let Some(tab) = self.terminal.tab().filter(|t| t.ended.is_none()) else {
+        let Some(tab) = self
+            .terminal
+            .tab()
+            .filter(|t| self.terminal_splittable(t.id))
+        else {
             return self.new_terminal_tab();
         };
         let (id, cwd) = (tab.id, tab.cwd.clone());

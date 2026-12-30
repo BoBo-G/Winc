@@ -21,15 +21,12 @@ impl Formatter {
     ) -> Result<Option<LargeFormatted>, FormatError> {
         use std::io::Write;
 
+        if cancel.is_cancelled() {
+            return Err(FormatError::Cancelled);
+        }
         let plan = &self.resolve(&job.plan)?;
         let tool = plan.tool().into_owned();
-        if plan.args.iter().any(|a| a == ESLINT_DRY_RUN) {
-            return Err(FormatError::Unavailable(
-                t!("format-file-too-large").to_owned(),
-            ));
-        }
-        let remote = winc_backend::is_remote(&plan.file);
-        if remote {
+        if winc_backend::is_remote(&plan.file) || plan.args.iter().any(|a| a == ESLINT_DRY_RUN) {
             return Err(FormatError::Unavailable(
                 t!("format-file-too-large").to_owned(),
             ));
@@ -37,27 +34,25 @@ impl Formatter {
 
         let program = self.locate_program(plan, &tool)?;
 
-        let file = plan.file.clone();
         let temp = if uses_temp_file(&plan.args) {
-            Some(copy_of(plan, &job.text)?)
+            Some(copy_of(plan, &job.text, cancel)?)
         } else {
             None
         };
 
         // 读磁盘文件的命令处理副本，见 `passed.rs`。
         let snapshot = if temp.is_none() && passes_file(&plan.args) {
-            Some(copy_of(plan, &job.text)?)
+            Some(copy_of(plan, &job.text, cancel)?)
         } else {
             None
         };
         let (mut command, args) = self.build_command(
             plan,
             &program,
-            &file,
             temp.as_ref().map(temp::TempFile::path),
             snapshot.as_ref().map(temp::TempFile::path),
             &[],
-        );
+        )?;
 
         let stdin_writer: Option<process::StdinWriter> = if temp.is_some() {
             None
@@ -68,45 +63,38 @@ impl Formatter {
                 .map_err(|e| FormatError::Failed(e.to_string()))?;
             Some(Box::new(move |stdin| {
                 let mut writer = std::io::BufWriter::with_capacity(128 << 10, stdin);
-                let _ = input_text.write_to(&mut writer);
-                let _ = writer.flush();
+                input_text.write_to(&mut writer)?;
+                writer.flush()
             }))
         };
 
         let max_output = job.text.total_bytes().saturating_mul(4).max(256 << 20);
-        let scratch =
-            LargeText::open_formatted_scratch().map_err(|e| FormatError::Failed(e.to_string()))?;
-        let norm = Arc::new(Mutex::new(Some(NormalizeWriter::new(
-            scratch,
-            job.line_ending,
-            max_output,
-        ))));
-        let sink_norm = Arc::clone(&norm);
+        let scratch = budget::scratch(cancel)?;
         let use_temp = temp.is_some();
-        let stdout_sink: process::StdoutSink = if use_temp {
-            Box::new(|_| Ok(()))
-        } else {
-            Box::new(move |chunk| {
-                let mut guard = sink_norm.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(writer) = guard.as_mut() {
-                    writer.push(chunk)?;
+        let (output, written) = process::run_streaming(
+            &mut command,
+            stdin_writer,
+            NormalizeWriter::new(scratch, job.line_ending, max_output),
+            move |writer, chunk| {
+                if use_temp {
+                    writer.account_input(chunk)
+                } else {
+                    writer.push(chunk)
                 }
-                Ok(())
-            })
-        };
+            },
+            job.timeout,
+            cancel,
+        )
+        .map_err(|e| match e {
+            RunError::TooLarge => output_too_large(&tool, max_output),
+            RunError::Spawn(e) if e.kind() == std::io::ErrorKind::StorageFull => {
+                FormatError::Failed(e.to_string())
+            }
+            other => map_run_error(other, &tool, job.timeout),
+        })?;
 
-        let (status, stderr_bytes) =
-            process::run_streaming(&mut command, stdin_writer, stdout_sink, job.timeout, cancel)
-                .map_err(|e| match e {
-                    RunError::TooLarge => FormatError::Failed(t!(
-                        "format-output-too-large",
-                        tool = tool.as_str(),
-                        size = max_output >> 20
-                    )),
-                    other => map_run_error(other, &tool, job.timeout),
-                })?;
-
-        let stderr = winc_backend::local::decode_console_output(&stderr_bytes);
+        let status = output.status;
+        let stderr = winc_backend::local::decode_console_output(&output.stderr);
         let name = display_name(&plan.file);
         let transcript = || build_transcript(&tool, &args, &name, status, &stderr);
 
@@ -114,31 +102,35 @@ impl Formatter {
             return Err(tool_failed(&tool, &name, status, &stderr, transcript()));
         }
 
-        let mut writer = norm
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-            .ok_or_else(|| FormatError::Failed(t!("format-no-output", tool = tool.as_str())))?;
+        // 读取文件副本的命令可以不读标准输入，副本在启动前已写入并刷新。
+        if snapshot.is_none() {
+            written.map_err(|e| input_failed(&tool, &e))?;
+        }
+        let mut writer = output.stdout;
 
         let mut rewritten = None;
         if let Some(snapshot) = &snapshot {
             let mut after = snapshot.open().map_err(|e| temp_file_failed(&e))?;
             let same = job.text.equals_file(&mut after);
-            if !same.map_err(|e| temp_file_failed(&e))? {
+            if same.map_err(|e| temp_file_failed(&e))? {
+                if passed::writes_in_place(&plan.args) {
+                    return Ok(None);
+                }
+            } else {
                 rewritten = Some(snapshot);
                 // 标准输出里是处理情况，结果从副本读。
-                let scratch = LargeText::open_formatted_scratch()
-                    .map_err(|e| FormatError::Failed(e.to_string()))?;
-                writer = NormalizeWriter::new(scratch, job.line_ending, max_output);
+                drop(writer);
+                writer =
+                    NormalizeWriter::new(budget::scratch(cancel)?, job.line_ending, max_output);
             }
         }
         if let Some(result) = temp.as_ref().or(rewritten) {
-            push_file(&mut writer, result, &tool, max_output)?;
+            // 标准输出和文件分别计量，工具的处理报告不占用结果额度。
+            writer.input_bytes = 0;
+            push_file(&mut writer, result, &tool, max_output, cancel)?;
         }
 
-        let (out, bytes, lines, not_utf8) = writer
-            .finish()
-            .map_err(|e| FormatError::Failed(e.to_string()))?;
+        let (out, bytes, lines, not_utf8) = writer.finish();
 
         // 副本没有被改写、输出又不到原文的一半：打印的是处理情况，内容没有变化。
         if snapshot.is_some() && rewritten.is_none() && bytes < job.text.total_bytes() / 2 {
@@ -167,27 +159,25 @@ impl Formatter {
             ));
         }
 
-        let mut out = out;
-        if bytes == job.text.total_bytes() {
-            out.flush()
-                .map_err(|e| FormatError::Failed(e.to_string()))?;
-            let mut file = out
-                .into_inner()
-                .map_err(|e| FormatError::Failed(e.into_error().to_string()))?;
-            if job
+        let mut file = budget::finish(out)?;
+        if bytes == job.text.total_bytes()
+            && job
                 .text
                 .equals_file(&mut file)
                 .map_err(|e| FormatError::Failed(e.to_string()))?
-            {
-                return Ok(None);
-            }
-            out = std::io::BufWriter::with_capacity(128 << 10, file);
+        {
+            return Ok(None);
         }
-
+        if cancel.is_cancelled() {
+            return Err(FormatError::Cancelled);
+        }
         let formatted = job
             .text
-            .finish_formatted(out)
+            .finish_formatted_file(file)
             .map_err(|e| FormatError::Failed(e.to_string()))?;
+        if cancel.is_cancelled() {
+            return Err(FormatError::Cancelled);
+        }
         Ok(Some(LargeFormatted {
             text: formatted,
             lines,
@@ -197,14 +187,17 @@ impl Formatter {
 }
 
 /// 在 `plan` 的文件旁创建内容为 `text` 的临时文件。
-fn copy_of(plan: &Plan, text: &LargeText) -> Result<temp::TempFile, FormatError> {
+fn copy_of(plan: &Plan, text: &LargeText, cancel: &Cancel) -> Result<temp::TempFile, FormatError> {
     use std::io::Write;
 
-    let created = temp::TempFile::create_with(&plan.file, |f| {
-        let mut writer = std::io::BufWriter::with_capacity(128 << 10, f);
+    let created = temp::TempFile::create_with(plan, |f| {
+        let mut writer = budget::copy(f, &plan.file, cancel);
         text.write_to(&mut writer)?;
         writer.flush()
     });
+    if cancel.is_cancelled() {
+        return Err(FormatError::Cancelled);
+    }
     created.map_err(|e| temp_file_failed(&e))
 }
 
@@ -214,24 +207,32 @@ fn push_file<W: std::io::Write>(
     file: &temp::TempFile,
     tool: &str,
     max_output: u64,
+    cancel: &Cancel,
 ) -> Result<(), FormatError> {
     use std::io::Read;
 
     let mut reader = file.open().map_err(|e| temp_file_failed(&e))?;
     let mut buf = vec![0u8; 128 << 10];
     loop {
+        if cancel.is_cancelled() {
+            return Err(FormatError::Cancelled);
+        }
         let n = reader.read(&mut buf).map_err(|e| temp_file_failed(&e))?;
         if n == 0 {
             return Ok(());
         }
-        writer.push(&buf[..n]).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::FileTooLarge {
-                let size = max_output >> 20;
-                FormatError::Failed(t!("format-output-too-large", tool = tool, size = size))
-            } else {
-                FormatError::Failed(e.to_string())
-            }
-        })?;
+        writer
+            .push(&buf[..n])
+            .map_err(|e| output_error(e, tool, max_output))?;
+    }
+}
+
+/// 从文件读回的超限错误与管道输出使用同一提示。
+fn output_error(error: std::io::Error, tool: &str, max_output: u64) -> FormatError {
+    if error.kind() == std::io::ErrorKind::FileTooLarge {
+        output_too_large(tool, max_output)
+    } else {
+        FormatError::Failed(error.to_string())
     }
 }
 
@@ -240,10 +241,12 @@ struct NormalizeWriter<W: std::io::Write> {
     out: W,
     target: &'static [u8],
     max_bytes: u64,
-    bom_pos: u8,
+    input_bytes: u64,
+    first: bool,
     utf8_tail: [u8; 4],
     utf8_tail_len: usize,
     pending_cr: bool,
+    unterminated_line: bool,
     not_utf8: bool,
     bytes: u64,
     lines: u64,
@@ -255,157 +258,149 @@ impl<W: std::io::Write> NormalizeWriter<W> {
             out,
             target: ending.as_str().as_bytes(),
             max_bytes,
-            bom_pos: 0,
+            input_bytes: 0,
+            first: true,
             utf8_tail: [0; 4],
             utf8_tail_len: 0,
             pending_cr: false,
+            unterminated_line: false,
             not_utf8: false,
             bytes: 0,
             lines: 0,
         }
     }
 
+    // 无效 UTF-8、仅含进度的标准输出和会缩短的 CRLF 输入也必须有界。
+    fn account_input(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+        if chunk.len() as u64 > self.max_bytes - self.input_bytes {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        self.input_bytes += chunk.len() as u64;
+        Ok(())
+    }
+
     fn push(&mut self, mut chunk: &[u8]) -> std::io::Result<()> {
+        self.account_input(chunk)?;
         if self.not_utf8 || chunk.is_empty() {
             return Ok(());
         }
-        if self.bom_pos < 3 {
-            const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
-            while !chunk.is_empty() && (self.bom_pos as usize) < 3 {
-                if chunk[0] == BOM[self.bom_pos as usize] {
-                    self.bom_pos += 1;
-                    chunk = &chunk[1..];
-                } else {
-                    let prefix = &BOM[..self.bom_pos as usize];
-                    self.bom_pos = 3;
-                    if !prefix.is_empty() {
-                        self.push_utf8(prefix)?;
-                    }
-                    break;
-                }
-            }
-            if chunk.is_empty() {
+        // 只补齐上块末尾的一个字符。完整块交给标准库一次校验，BOM 同样可以跨块。
+        while self.utf8_tail_len > 0 {
+            let Some((&byte, rest)) = chunk.split_first() else {
                 return Ok(());
-            }
-        }
-        self.push_utf8(chunk)
-    }
-
-    fn push_utf8(&mut self, chunk: &[u8]) -> std::io::Result<()> {
-        let mut slice = chunk;
-        if self.utf8_tail_len > 0 {
-            let mut combined = [0u8; 8];
-            combined[..self.utf8_tail_len].copy_from_slice(&self.utf8_tail[..self.utf8_tail_len]);
-            let take = slice.len().min(4);
-            combined[self.utf8_tail_len..self.utf8_tail_len + take].copy_from_slice(&slice[..take]);
-            let total = self.utf8_tail_len + take;
-            let complete = crate::document::large::complete_prefix(&combined[..total]);
-            if complete == 0 {
-                if total >= 4 {
+            };
+            chunk = rest;
+            let mut tail = self.utf8_tail;
+            tail[self.utf8_tail_len] = byte;
+            self.utf8_tail_len += 1;
+            match std::str::from_utf8(&tail[..self.utf8_tail_len]) {
+                Ok(text) => {
+                    self.utf8_tail_len = 0;
+                    self.write_text(text)?;
+                }
+                Err(e) if e.error_len().is_none() => self.utf8_tail = tail,
+                Err(_) => {
                     self.not_utf8 = true;
                     return Ok(());
                 }
-                self.utf8_tail[..total].copy_from_slice(&combined[..total]);
-                self.utf8_tail_len = total;
-                return Ok(());
             }
-            if std::str::from_utf8(&combined[..complete]).is_err() {
-                self.not_utf8 = true;
-                return Ok(());
-            }
-            self.write_normalized(&combined[..complete])?;
-            let consumed_from_slice = complete.saturating_sub(self.utf8_tail_len);
-            self.utf8_tail_len = 0;
-            slice = &slice[consumed_from_slice..];
         }
-
-        let complete = crate::document::large::complete_prefix(slice);
-        let head = &slice[..complete];
-        let tail = &slice[complete..];
-        if !head.is_empty() {
-            if std::str::from_utf8(head).is_err() {
-                self.not_utf8 = true;
-                return Ok(());
-            }
-            self.write_normalized(head)?;
-        }
-        if !tail.is_empty() {
-            if tail.len() >= 4 {
-                self.not_utf8 = true;
-                return Ok(());
-            }
+        let (head, tail) = chunk.split_at(winc_search::complete_prefix(chunk));
+        if let Ok(text) = std::str::from_utf8(head) {
+            self.write_text(text)?;
             self.utf8_tail[..tail.len()].copy_from_slice(tail);
             self.utf8_tail_len = tail.len();
+        } else {
+            self.not_utf8 = true;
         }
         Ok(())
+    }
+
+    fn write_text(&mut self, text: &str) -> std::io::Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let text = if std::mem::take(&mut self.first) {
+            text.strip_prefix('\u{feff}').unwrap_or(text)
+        } else {
+            text
+        };
+        self.write_normalized(text.as_bytes())
     }
 
     fn write_normalized(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        // CR 当场输出，随后的 LF 即使位于下一块也只算同一次换行。
         let mut start = 0;
-        for (i, &b) in bytes.iter().enumerate() {
-            if self.pending_cr {
-                self.pending_cr = false;
-                if b == b'\n' {
-                    self.emit_newline()?;
-                    start = i + 1;
-                    continue;
-                }
-                self.emit_newline()?;
+        for i in memchr::memchr2_iter(b'\r', b'\n', bytes) {
+            if start < i {
+                self.emit(&bytes[start..i], false)?;
             }
-            if b == b'\r' {
-                if i > start {
-                    self.emit_raw(&bytes[start..i])?;
-                }
-                self.pending_cr = true;
-                start = i + 1;
-            } else if b == b'\n' {
-                if i > start {
-                    self.emit_raw(&bytes[start..i])?;
-                }
-                self.emit_newline()?;
-                start = i + 1;
+            let cr = bytes[i] == b'\r';
+            if cr || start != i || !self.pending_cr {
+                self.emit(self.target, true)?;
             }
+            self.pending_cr = cr;
+            start = i + 1;
         }
         if start < bytes.len() {
-            self.emit_raw(&bytes[start..])?;
+            self.emit(&bytes[start..], false)?;
+            self.pending_cr = false;
         }
         Ok(())
     }
 
-    fn emit_raw(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        let next = self.bytes.saturating_add(bytes.len() as u64);
-        if next > self.max_bytes {
-            return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge));
+    fn emit(&mut self, bytes: &[u8], newline: bool) -> std::io::Result<()> {
+        if bytes.len() as u64 > self.max_bytes - self.bytes {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
         }
         self.out.write_all(bytes)?;
-        self.bytes = next;
+        self.bytes += bytes.len() as u64;
+        self.unterminated_line = !newline;
+        self.lines += u64::from(newline);
         Ok(())
     }
 
-    fn emit_newline(&mut self) -> std::io::Result<()> {
-        let next = self.bytes.saturating_add(self.target.len() as u64);
-        if next > self.max_bytes {
-            return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge));
-        }
-        self.out.write_all(self.target)?;
-        self.bytes = next;
-        self.lines += 1;
-        Ok(())
+    fn finish(self) -> (W, u64, u64, bool) {
+        (
+            self.out,
+            self.bytes,
+            self.lines + u64::from(self.unterminated_line),
+            self.not_utf8 || self.utf8_tail_len != 0,
+        )
     }
+}
 
-    fn finish(mut self) -> std::io::Result<(W, u64, u64, bool)> {
-        if self.bom_pos > 0 && self.bom_pos < 3 {
-            self.not_utf8 = true;
-        }
-        if self.utf8_tail_len > 0 {
-            self.not_utf8 = true;
-        }
-        if !self.not_utf8 && self.pending_cr {
-            self.emit_newline()?;
-        }
-        if self.bytes > 0 {
-            self.lines = self.lines.max(1);
-        }
-        Ok((self.out, self.bytes, self.lines, self.not_utf8))
+#[test]
+fn streaming_limits_both_raw_and_normalized_bytes() {
+    use std::io::ErrorKind;
+
+    for input in [b"\r\n\r\n".as_slice(), b"\xffabc"] {
+        let mut stream = NormalizeWriter::new(Vec::new(), LineEnding::Lf, 4);
+        stream.push(&input[..1]).unwrap();
+        stream.push(&input[1..]).unwrap();
+        assert_eq!(
+            stream.push(b"x").unwrap_err().kind(),
+            ErrorKind::FileTooLarge
+        );
     }
+    let mut stream = NormalizeWriter::new(Vec::new(), LineEnding::CrLf, 4);
+    assert_eq!(
+        stream.push(b"abc\r").unwrap_err().kind(),
+        ErrorKind::FileTooLarge
+    );
+}
+
+#[test]
+fn split_bom_utf8_and_crlf_never_drop_body_bytes() {
+    let mut stream = NormalizeWriter::new(Vec::new(), LineEnding::CrLf, 128);
+    for byte in "\u{feff}你好\r\n💡\r末\n\u{feff}".as_bytes() {
+        stream.push(std::slice::from_ref(byte)).unwrap();
+    }
+    let (body, _, lines, invalid) = stream.finish();
+    assert!(!invalid);
+    assert_eq!(body, "你好\r\n💡\r\n末\r\n\u{feff}".as_bytes());
+    assert_eq!(lines, 4);
+    let mut stream = NormalizeWriter::new(Vec::new(), LineEnding::Lf, 128);
+    stream.push(b"start\xf0\x9f").unwrap();
+    assert!(stream.finish().3);
 }

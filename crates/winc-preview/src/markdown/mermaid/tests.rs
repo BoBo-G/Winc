@@ -36,6 +36,60 @@ fn flowchart_preserves_semicolons_and_entities_in_labels_and_inline_header() {
 }
 
 #[test]
+fn math_labels_keep_tex_commands_and_edge_targets() {
+    use crate::markdown::{Style, math};
+
+    let Some(Diagram::Flow(flow)) = parse(
+        r#"flowchart LR
+           A["`**Q**: $$x*y \neq 0$$`"] -->|$$|x|\;+\sqrt[3]{y}$$| B[$$\sqrt[3]{x}$$]
+           B -->|$$x\neq 0| C -->|$$10\$$$ USD| D
+           D[$$x] --> E[$$y$$]"#,
+    ) else {
+        panic!("节点和边上的公式属于标签");
+    };
+    assert_eq!(flow.edges.len(), 4);
+    assert_eq!(flow.nodes[0].label, r"Q: $$x*y \neq 0$$");
+    assert_eq!(flow.edges[0].label, r"$$|x|\;+\sqrt[3]{y}$$");
+    assert_eq!(flow.nodes[1].label, r"$$\sqrt[3]{x}$$");
+    assert_eq!(flow.edges[1].label, r"$$x\neq 0");
+    assert_eq!(flow.nodes[3].label, "$$x");
+    assert_eq!(flow.nodes[4].label, "$$y$$");
+
+    let inline = label_inline(&flow.nodes[0].label);
+    let (range, style) = inline.runs().nth(1).unwrap();
+    assert!(style.has(Style::MATH_LABEL));
+    assert_eq!(
+        math::parse_label(&inline.text[range]),
+        Some(math::parse(r"x*y \neq 0"))
+    );
+    let price = label_inline(&flow.edges[2].label);
+    let (range, _) = price.runs().next().unwrap();
+    assert_eq!(&price.text[range], r"$$10\$$$");
+    for text in [
+        r"$$\frac{\unknown}{x}$$",
+        r"$$\begin{pmatrix}a\end{bmatrix}$$",
+        r"$$x\end{matrix}$$",
+        r"$$\begin{matrix}x$$",
+    ] {
+        assert!(math::parse_label(text).is_none(), "{text}");
+    }
+}
+
+#[test]
+fn unusable_subgraph_endpoints_leave_the_diagram_as_source() {
+    assert!(parse("flowchart TD; subgraph G; A; end; subgraph G; B; end; X --> G").is_none());
+    assert!(parse("flowchart TD; subgraph G; A --> B; end; B --> G").is_none());
+    // 取出局部方向的 D 后，部分重叠的外框不能再唯一确定 A 的成员。
+    let graph = "flowchart TD
+        subgraph A; X; Y; V; end
+        subgraph B; X; Z; end
+        subgraph C; Y; W; end
+        subgraph D; direction LR; V; D1; D2; D3; end
+        A --> P --> A";
+    assert!(parse(graph).is_none());
+}
+
+#[test]
 fn excessive_nodes_or_subgraph_nesting_returns_none() {
     let nodes = (0..=MAX_NODES)
         .map(|i| format!("N{i}"))

@@ -169,6 +169,7 @@ impl App {
         let name = doc.name().into_owned();
         let path = doc.path.clone();
         let revision = saved.revision();
+        let verify = saved.needs_verification();
         match doc.finish_save(saved) {
             Ok(()) => {
                 if !quiet {
@@ -204,6 +205,11 @@ impl App {
                 }
                 self.run_plugins_after_save(id);
                 self.request_redraw();
+            }
+            // 会话已失效或发布结果不确定。取消排队的再次写入，避免写错目标或重复提交。
+            Err(e) if verify => {
+                self.disk.saves.again.remove(&id);
+                self.notify(NoticeKind::Warning, e.to_string());
             }
             // 自动保存发现远端的文件已被删除：没有写入，按已删除的文件提示。
             Err(_) if quiet && doc.is_deleted_on_disk() => self.auto_save(&[id]),

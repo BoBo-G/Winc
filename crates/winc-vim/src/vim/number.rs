@@ -198,6 +198,21 @@ fn changed(found: Found, old: &[char], by: u64, subtract: bool) -> String {
     out
 }
 
+/// 返回把位置 `pos` 处或同一行上其后的数加上（`subtract` 为假）或减去 `by` 的修改。没有数时
+/// 返回 `None`。
+pub(super) fn added(text: &impl Lines, pos: usize, by: u64, subtract: bool) -> Option<Change> {
+    let line = text::line_of(text, pos);
+    let start = text.line_start(line);
+    let chars: Vec<char> = text.line_content(line).slice().chars().collect();
+    let found = find(&chars, pos - start)?;
+    let old = &chars[found.start..found.end];
+    Some(Change {
+        start: start + found.start,
+        removed: old.iter().collect(),
+        inserted: changed(found, old, by, subtract),
+    })
+}
+
 impl Vim {
     /// `Ctrl-A`、`Ctrl-X`：把光标处或其后的数加上或减去次数，光标移到结果的最后一位。
     pub(super) fn add(
@@ -213,25 +228,16 @@ impl Vim {
         let text = host.text();
         let cursor = self.caret(host);
         let line = text::line_of(text, cursor);
-        let base = text.line_start(line);
-        let chars: Vec<char> = text.line_content(line).slice().chars().collect();
-        let Some(found) = find(&chars, cursor - base) else {
+        let by = command.count.map_or(1, u64::from);
+        let Some(change) = added(text, cursor, by, subtract) else {
             // 空行上没有数不算失败，回放中的宏继续执行。
-            self.failed |= !chars.is_empty();
+            self.failed |= text.line_len(line) > 0;
             return;
         };
-        let by = command.count.map_or(1, u64::from);
-        let old = &chars[found.start..found.end];
-        let new = changed(found, old, by, subtract);
-        let length = new.chars().count();
-        let change = Change {
-            start: base + found.start,
-            removed: old.iter().collect(),
-            inserted: new,
-        };
+        let last = change.start + change.inserted.chars().count().saturating_sub(1);
         if self.edit(host, vec![change], cursor, line) {
             self.remember(shared, command, None);
         }
-        self.settle(host, base + found.start + length.saturating_sub(1));
+        self.settle(host, last);
     }
 }

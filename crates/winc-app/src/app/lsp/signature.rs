@@ -61,7 +61,7 @@ pub(crate) struct SignatureCard<'a> {
 impl App {
     /// 光标仍在调用内时更新签名，离开调用后取消查询并收起。
     pub(super) fn lsp_signature_tick(&mut self, now: Instant) -> Option<Instant> {
-        let position = self.editor.active().map(|doc| Caret {
+        let position = self.typed_document().map(|doc| Caret {
             doc: doc.id,
             revision: doc.revision,
             head: doc.selection.head,
@@ -72,10 +72,10 @@ impl App {
                 old.is_some_and(|old| old.doc == position.doc && old.revision != position.revision);
             let retrigger =
                 self.lsp.signature.call.is_some() && old.is_some_and(|old| old.doc == position.doc);
-            if !self.lsp_any(|caps| caps.interactive.signature.is_some()) {
+            if !self.typed_any(|caps| caps.interactive.signature.is_some()) {
                 return None;
             }
-            let doc = self.editor.active()?;
+            let doc = self.typed_document()?;
             let rope = doc.text().rope()?;
             // 任一服务器声明的触发字符都可以触发，请求交给第一个支持签名帮助的服务器。
             let trigger = position
@@ -85,7 +85,7 @@ impl App {
                 .filter(|ch| {
                     let matches = |item: &String| item.as_str() == ch.encode_utf8(&mut [0; 4]);
                     typed
-                        && self.lsp_any(|caps| {
+                        && self.typed_any(|caps| {
                             caps.interactive.signature.as_ref().is_some_and(|options| {
                                 options.triggers.iter().any(matches)
                                     || retrigger && options.retriggers.iter().any(matches)
@@ -122,7 +122,7 @@ impl App {
             return Some(due);
         }
         self.lsp.signature.due = None;
-        self.request_lsp(Feature::Signature, move |doc, caps| {
+        self.request_lsp_in(position.doc, Feature::Signature, move |doc, caps| {
             caps.interactive.signature.as_ref()?;
             let position = caps
                 .encoding
@@ -180,19 +180,19 @@ impl App {
 
     /// 返回当前调用的卡片文字及强调的参数。
     pub(crate) fn lsp_signature_card(&self) -> Option<SignatureCard<'_>> {
-        let now = self.editor.active().filter(|doc| doc.lsp_attached())?;
+        let now = self.typed_document().filter(|doc| doc.lsp_attached())?;
         let state = &self.lsp.signature;
         let last = state.last?;
         (now.id == last.doc
             && now.revision == last.revision
             && now.selection.head == last.head
             && !state.lines.is_empty()
-            && self.focus == crate::app::Focus::Editor)
-            .then(|| SignatureCard {
-                at: last.head,
-                lines: &state.lines,
-                parameter: state.parameter.clone(),
-            })
+            && self.typing_code())
+        .then(|| SignatureCard {
+            at: last.head,
+            lines: &state.lines,
+            parameter: state.parameter.clone(),
+        })
     }
 }
 

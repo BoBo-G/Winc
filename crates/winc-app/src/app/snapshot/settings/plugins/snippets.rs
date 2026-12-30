@@ -154,6 +154,8 @@ fn customize_snippet_appends_the_entry_and_keeps_existing_entries() {
     let customize = |app: &mut App, project: bool| {
         app.open_path(&file);
         app.open_snippet_picker();
+        app.overlays.picker.input.insert("Helper");
+        app.picker_refresh();
         assert!(app.picker_side(true));
         let commands = menu_commands(app);
         let offered = [false, true].map(|project| (MenuCommand::CustomizeSnippet(project), true));

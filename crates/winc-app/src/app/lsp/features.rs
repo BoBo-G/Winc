@@ -48,6 +48,8 @@ pub(super) enum Lane {
     Rename,
     /// 重命名时符号在文档内的其他出现。
     Highlights,
+    /// 选区所在的各层语法结构。
+    Expand,
     /// 光标处的联动编辑范围。
     Linked,
     /// 完整语义标记及增量。
@@ -86,6 +88,8 @@ pub(in crate::app) enum LspTaskStep {
 /// 收到应答后要执行的操作。
 #[derive(Clone)]
 pub(super) enum Feature {
+    /// 一次调用层级展开，切换方向或重新查询后丢弃旧树的结果。
+    Calls { tree: Rc<()>, node: usize },
     /// 语言服务器格式化或全文修复任务，携带 `FormatState` 分配的唯一序号。
     FormatTask {
         /// 任务在 `FormatState` 中的唯一标识。
@@ -127,6 +131,8 @@ pub(super) enum Feature {
         /// 负责重命名的服务器。
         server: ServerKey,
     },
+    /// 查询各选区所在的语法结构，应答后扩大选区。
+    ExpandSelection,
     /// 查询光标处的联动编辑范围，应答后交给文档同步修改。
     LinkedEditing,
     /// 更新完整语义标记。
@@ -152,6 +158,10 @@ pub(super) enum Feature {
         /// 发起请求时光标所在的名字。
         name: String,
     },
+    /// 查询代码框中名字的定义。
+    BoxDefinition,
+    /// 重命名代码框中的符号，附带发出请求时服务器已收到的各文档的版本。
+    BoxRename(Vec<(DocumentId, u64)>),
     /// 切换 C/C++/Objective-C 头文件与源文件（`textDocument/switchSourceHeader`），无结果时回退到本地查找。
     SwitchSourceHeader,
     /// 代码插件经 `winc/lspRequest` 发出的请求，应答交还给该插件。
@@ -169,13 +179,16 @@ impl Feature {
     /// 返回用于取消同类请求的类别。互不替换的请求返回 `None`，以 [`Lane::Each`] 为键保存。
     fn lane(&self) -> Option<Lane> {
         let lane = match self {
-            Self::Navigate { .. } | Self::SwitchSourceHeader => Lane::Navigation,
+            Self::Navigate { .. } | Self::BoxDefinition | Self::SwitchSourceHeader => {
+                Lane::Navigation
+            }
             Self::Hover => Lane::Hover,
             Self::Signature => Lane::Signature,
             Self::Completion => Lane::Completion,
             Self::FormatTask { .. }
             | Self::ResolveCompletion(_)
             | Self::PullDiagnostics
+            | Self::Calls { .. }
             | Self::Plugin { .. } => {
                 return None;
             }
@@ -184,8 +197,9 @@ impl Feature {
             Self::Actions(_) => Lane::Actions,
             Self::CardActions(..) => Lane::CardActions,
             Self::ResolveAction(_) => Lane::ResolveAction,
-            Self::PrepareRename | Self::Rename => Lane::Rename,
+            Self::PrepareRename | Self::Rename | Self::BoxRename(_) => Lane::Rename,
             Self::Highlights { .. } => Lane::Highlights,
+            Self::ExpandSelection => Lane::Expand,
             Self::LinkedEditing => Lane::Linked,
             Self::SemanticFull => Lane::SemanticFull,
             Self::Symbols => Lane::Symbols,
@@ -366,10 +380,13 @@ impl Pending {
         }
     }
 
-    /// 连接断开后，合并组和格式化任务需收尾，引用查询还可改问其他服务器。
+    /// 连接断开后，合并组、格式化任务和调用层级需收尾，引用查询还可改问其他服务器。
     pub(super) fn needs_disconnect(&self) -> bool {
         self.group.is_some()
-            || matches!(self.feature, Feature::FormatTask { .. })
+            || matches!(
+                self.feature,
+                Feature::FormatTask { .. } | Feature::Calls { .. }
+            )
             || self.reference_origin().is_some()
     }
 
@@ -408,7 +425,14 @@ impl App {
         self.forget_lsp_inlays(id);
         self.forget_lsp_pulls(id);
         self.forget_symbols(id);
-        if self.editor.active().is_some_and(|doc| doc.id == id) || self.lsp.active == Some(id) {
+        if self.lsp.active == Some(id)
+            || (self
+                .editor
+                .active()
+                .into_iter()
+                .chain(self.typed_document()))
+            .any(|doc| doc.id == id)
+        {
             self.forget_detached_hover(id);
             self.lsp.signature = Default::default();
             self.lsp.actions = Default::default();
@@ -430,8 +454,9 @@ impl App {
     ) -> Option<std::time::Instant> {
         let manifest = (self.manifest_tick(now).into_iter())
             .chain(self.lsp_workspace_symbols_tick(now))
-            .chain(self.reference_tick(now))
+            .chain(self.navigation_tick(now))
             .min();
+        self.sync_code_boxes();
         // 就地重命名期间不查询悬停说明、补全等：临时修改不发给服务器。
         if self.lsp_renaming() {
             return manifest;
@@ -451,6 +476,15 @@ impl App {
             linked |= caps.interactive.linked_editing;
             None::<()>
         });
+        hover |= self.lsp.boxes.shown();
+        if let Some(id) = self.code_box_document() {
+            (signature, completion) = (false, false);
+            self.lsp_find_in(id, |_, caps| {
+                signature |= caps.interactive.signature.is_some();
+                completion |= caps.completion.is_some();
+                None::<()>
+            });
+        }
         if !linked && let Some(doc) = self.editor.active_mut() {
             doc.clear_linked();
         }
@@ -480,6 +514,7 @@ impl App {
             .flatten();
         let i = self.lsp_pull_tick(now);
         let k = folding.then(|| self.lsp_folding_tick(now)).flatten();
+        let m = self.lsp_expand_tick(now);
         let l = linked.then(|| self.lsp_linked_tick(now)).flatten();
         a.into_iter()
             .chain(b)
@@ -493,6 +528,7 @@ impl App {
             .chain(i)
             .chain(k)
             .chain(l)
+            .chain(m)
             .chain(manifest)
             .min()
     }
@@ -872,8 +908,7 @@ impl App {
             return;
         }
         if !self
-            .editor
-            .active()
+            .shown_document(pending.doc)
             .is_some_and(|doc| pending.accepts_result(self, doc))
         {
             return;
@@ -904,6 +939,10 @@ impl App {
             result,
         } = part;
         let feature = match pending.feature {
+            Feature::Calls { tree, node } => {
+                self.calls_answered(&tree, node, wake, result);
+                return;
+            }
             Feature::ResolveInlay(spot) => {
                 if let Ok(Response::Interactive(InteractiveResponse::ResolvedInlay(hint))) = result
                 {
@@ -1004,6 +1043,15 @@ impl App {
                 self.lsp_rename_response(wake, pending.doc, edit);
                 return;
             }
+            Feature::BoxRename(synced) => {
+                match result {
+                    Ok(Response::Interactive(InteractiveResponse::Rename(Some(edit)))) => {
+                        self.apply_lsp_workspace(wake, edit, workspace::AfterEdit::Rename(synced));
+                    }
+                    _ => self.hint_at_name(t!("lsp-rename-unavailable")),
+                }
+                return;
+            }
             Feature::FormatTask { token, step } => {
                 self.lsp_format_task_answered(key, token, step, encoding, result);
                 return;
@@ -1045,16 +1093,16 @@ impl App {
             }
             return;
         }
-        if in_diff
+        if in_diff && !self.code_box_owner(pending.doc)
             || !self
-                .editor
-                .active()
+                .shown_document(pending.doc)
                 .is_some_and(|doc| pending.accepts_result(self, doc))
         {
             return;
         }
         match pending.feature {
             Feature::Navigate { .. }
+            | Feature::Calls { .. }
             | Feature::SemanticFull
             | Feature::SemanticRange(_)
             | Feature::Symbols
@@ -1069,6 +1117,7 @@ impl App {
             | Feature::PullDiagnostics
             | Feature::Plugin { .. }
             | Feature::FormatTask { .. }
+            | Feature::BoxRename(_)
             | Feature::Rename => unreachable!(),
             Feature::PrepareRename => {
                 let target = match result {
@@ -1077,6 +1126,7 @@ impl App {
                 };
                 self.lsp_rename_target(key, encoding, target);
             }
+            Feature::ExpandSelection => self.lsp_expand_result(encoding, result),
             Feature::LinkedEditing => {
                 if let Ok(Response::Interactive(InteractiveResponse::LinkedEditing(linked))) =
                     result
@@ -1126,6 +1176,10 @@ impl App {
                 }
             }
 
+            Feature::BoxDefinition => {
+                self.code_box_definition_result(pending.doc, wake, encoding, result);
+            }
+
             Feature::SwitchSourceHeader => {
                 self.switch_header_source_result(result);
             }
@@ -1150,6 +1204,7 @@ impl App {
                 | Response::References(places)
                 | Response::Interactive(InteractiveResponse::Locations(places)),
             ) => places.is_empty(),
+            Ok(Response::Interactive(InteractiveResponse::Calls(items))) => items.is_empty(),
             Ok(Response::Interactive(InteractiveResponse::TypeHierarchyItems(items))) => {
                 items.is_empty()
             }

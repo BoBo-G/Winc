@@ -226,6 +226,17 @@ fn runaway_output_is_cut_off() {
         &Cancel::default(),
     );
     assert!(matches!(result, Err(RunError::TooLarge)), "{result:?}");
+
+    // 流式输出超限时，进程组被终止引起的输入中断不能覆盖超限错误。
+    let result = run_streaming(
+        &mut sh("printf x; cat"),
+        Some(Box::new(|stdin| stdin.write_all(&vec![0; 1 << 20]))),
+        (),
+        |_, _| Err(io::ErrorKind::FileTooLarge.into()),
+        Duration::from_secs(5),
+        &Cancel::default(),
+    );
+    assert!(matches!(result, Err(RunError::TooLarge)), "{result:?}");
 }
 
 /// 后台命令只留末尾时输出多少都不终止，标准错误不计上限；要全部输出时超过上限即失败。

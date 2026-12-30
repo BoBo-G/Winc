@@ -412,9 +412,8 @@ impl App {
     }
 
     /// 程序在终端中运行时，返回终端标签的名字。
-    pub(crate) fn debug_terminal(&self) -> Option<String> {
-        let session = self.debug.sessions.first()?;
-        session.terminal.then(|| debuggee_tab(&session.entry))
+    pub(crate) fn debug_terminal(&self) -> Option<&str> {
+        self.debug.sessions.first()?.terminal.as_deref()
     }
 
     /// 返回第 `index` 个线程的名字，以及它是否选中。

@@ -20,7 +20,11 @@ fn saving_the_api_key_moves_it_out_of_the_config_file() {
     let used = |app: &App| effective(app.config.ai_api_key.clone());
     let row = Setting::AiApiKey;
     app.open_settings();
-    app.settings_show_page(SettingsPage::Git);
+    // 即使未启用 Git 或生成提交信息，搜索仍进入凭据控件，不引导用户在文件中填写密钥。
+    app.settings.search.set_text("ai.apiKey");
+    app.settings_search_changed();
+    app.settings_enter_results();
+    assert_eq!(app.settings.selected, row);
 
     let failed = SecretsDone::app(AppSecret::AiApiKey, true, false, AppSecretChange::Failed);
     app.receive_plugin_secrets(failed);

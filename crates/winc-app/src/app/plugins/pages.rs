@@ -34,9 +34,9 @@ pub(crate) use shown::{
     title_mark,
 };
 pub(crate) use tree::{
-    CodeAction, MAX_CODE_INPUTS, MAX_CONTROLS, MAX_DEPTH, MAX_INPUTS, MAX_METADATA, MAX_NODES,
-    MAX_PAGE_TEXT, MAX_VIEWS, NodeKind, Nodes, PageNode, PageTree, RichText, Span, SpanColor,
-    SpanStyle, TextTarget, Tone, tabs_key,
+    CodeAction, CodeDocument, MAX_CODE_INPUTS, MAX_CONTROLS, MAX_DEPTH, MAX_INPUTS, MAX_METADATA,
+    MAX_NODES, MAX_PAGE_TEXT, MAX_VIEWS, NodeKind, Nodes, PageNode, PageTree, RichText, Span,
+    SpanColor, SpanStyle, TextTarget, Tone, tabs_key,
 };
 pub(super) use typeset::record_controls;
 pub(crate) use typeset::{
@@ -58,7 +58,7 @@ pub(crate) const MAX_LINES: usize = 30;
 pub(crate) const MAX_CODE_TEXT: usize = 100_000;
 
 /// 返回可原样编辑的代码字符数，超长或含不支持的控制字符时拒绝整段文字。
-pub(super) fn code_length(text: &str) -> Option<usize> {
+pub(in crate::app) fn code_length(text: &str) -> Option<usize> {
     if text.len() > 4 * MAX_CODE_TEXT {
         return None;
     }
@@ -288,6 +288,15 @@ pub(crate) struct PluginPage {
     pub controls: Controls,
 }
 
+/// 插件设置输入框文字后的处理方式。
+pub(super) enum InputUpdate {
+    Refused,
+    Replaced,
+    Inserted,
+    Deferred(PageEvent),
+    Unchanged,
+}
+
 /// 页面上一个输入框的状态。
 #[derive(Debug, Clone)]
 pub(crate) struct PageField {
@@ -316,6 +325,16 @@ pub(crate) struct PageField {
 }
 
 impl PageField {
+    /// 只有待定粘贴的文字分支发生变化时，事件等到该分支生效后才投递。
+    pub(super) fn deferred_event(&self) -> PageEvent {
+        let mut value = self.field.field_value();
+        value.deferred_only = true;
+        PageEvent::Input {
+            id: self.id.clone(),
+            value,
+        }
+    }
+
     /// 只有编辑方式不变时，旧输入框的组字、按键和提交才仍适用于新节点。
     pub(super) fn compatible(&self, tree: &PageTree) -> bool {
         matches!(tree.find(&self.id).map(|n| &n.kind),
@@ -507,44 +526,60 @@ impl PluginPage {
     }
 
     /// 把普通输入框 `id` 的文字换成 `value`，尚未发出的改动作废。单行输入框中的换行变为
-    /// 空格。找不到普通输入框时返回空，超出文字限额时返回假。
-    pub(crate) fn set_input(
+    /// 空格。找不到普通输入框时返回空。
+    ///
+    /// `insert` 为真时只替换选区，没有选区时在光标处插入，可以撤销。此时不改动禁用的输入框，
+    /// 改动由调用方记录。
+    pub(super) fn set_input(
         &mut self,
         id: &str,
-        value: &Arc<String>,
-        single: &Arc<String>,
+        (value, single): (&Arc<String>, &Arc<String>),
+        insert: bool,
         window: &mut usize,
         room: usize,
-    ) -> Option<bool> {
+    ) -> Option<InputUpdate> {
         let page = self.static_chars() + self.live_chars();
         let input = self
             .inputs
             .iter_mut()
-            .find(|input| input.id == id && input.language.is_none())?;
+            .find(|input| input.id == id && input.language.is_none())
+            .filter(|input| !insert || !input.disabled)?;
         let input = &mut **input;
-        let chars = value.chars().count();
-        if chars > input.chars
-            && (page - input.chars + chars > MAX_PAGE_TEXT
-                || *window - input.chars + chars > WINDOW_FIELD_CHARS
-                || chars - input.chars > room)
+        let kept = if insert {
+            input.chars - input.field.selected_text().chars().count()
+        } else {
+            0
+        };
+        let chars = kept + value.chars().count();
+        if chars > MAX_FIELD_TEXT
+            || chars > input.chars
+                && (page - input.chars + chars > MAX_PAGE_TEXT
+                    || *window - input.chars + chars > WINDOW_FIELD_CHARS
+                    || chars - input.chars > room)
         {
-            return Some(false);
+            return Some(InputUpdate::Refused);
+        }
+        let multiline = input.field.is_multiline();
+        let text = if multiline { value } else { single };
+        if insert {
+            return Some(match input.field.edit(&|field| field.insert_once(text)) {
+                (true, _) => InputUpdate::Inserted,
+                (false, true) if !input.changed => InputUpdate::Deferred(input.deferred_event()),
+                _ => InputUpdate::Unchanged,
+            });
         }
         *window = *window - input.chars + chars;
         self.live = self.live - input.chars + chars;
         input.chars = chars;
-        let text = if input.field.is_multiline() {
+        if multiline {
             self.view.geometry += 1;
             self.view.revision += 1;
-            value
-        } else {
-            single
-        };
+        }
         input.field.set_shared(text.clone());
         input.edited();
         input.changed = false;
         input.local = false;
-        Some(true)
+        Some(InputUpdate::Replaced)
     }
 
     /// 键盘焦点所在的输入框，焦点不在输入框上时返回 `None`。

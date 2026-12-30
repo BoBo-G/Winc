@@ -55,6 +55,47 @@ pub use memo::Memo;
 pub use memo::{key as memo_key, shift};
 pub use slice::TextSlice;
 
+/// 将图标各笔画从设计网格变换到逻辑坐标。
+///
+/// `center` 是网格中心，`unit` 是每格的逻辑像素数，`angle` 是顺时针旋转的弧度。
+pub fn icon_strokes(
+    parts: impl Iterator<Item = cpui_icons::Shape>,
+    center: (f32, f32),
+    unit: f32,
+    angle: f32,
+) -> impl Iterator<Item = Stroke> {
+    let half = cpui_icons::GRID / 2.0;
+    let (sin, cos) = angle.sin_cos();
+    // 转动绕图标的中心；屏幕坐标的 `y` 轴向下，该旋转在屏幕上表现为顺时针。
+    let at = move |(x, y): (f32, f32)| {
+        let (dx, dy) = ((x - half) * unit, (y - half) * unit);
+        (
+            center.0 + dx * cos - dy * sin,
+            center.1 + dx * sin + dy * cos,
+        )
+    };
+    parts.map(move |part| match part {
+        cpui_icons::Shape::Line { from, to } => {
+            let ((x0, y0), (x1, y1)) = (at(from), at(to));
+            Stroke::Line(x0, y0, x1, y1)
+        }
+        cpui_icons::Shape::Circle { center, radius } => {
+            let (x, y) = at(center);
+            Stroke::Circle(x, y, radius * unit)
+        }
+        cpui_icons::Shape::Arc {
+            center,
+            radius,
+            start,
+            end,
+        } => {
+            let (x, y) = at(center);
+            let (start, end) = (start.to_radians() + angle, end.to_radians() + angle);
+            Stroke::Arc(x, y, radius * unit, start, end)
+        }
+    })
+}
+
 /// 一个排好版的顶层块：要画的项，坐标相对块的左上角。
 #[derive(Default)]
 pub struct LaidBlock {

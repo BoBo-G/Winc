@@ -60,7 +60,7 @@ impl App {
 
     /// 提交视图标题行「⋯」的菜单，自上而下：进行中的操作的继续、跳过和中止；拉取、推送、获取；储藏
     /// 更改、远程仓库（见 [`branch_menu`]），提交、更改、分支、标签、工作树、仓库几个子菜单（更改一
-    /// 项的内容随视图不同）；以树形显示（排成树时打勾）、显示暂存区、显示全部仓库（有多个仓库时
+    /// 项的内容随视图不同）；以树形显示（排成树时打勾）、暂存区布局、显示全部仓库（有多个仓库时
     /// 才有）、全部展开、全部折叠（已经是那样的灰显）；显示 Git 日志、显示 Git 输出。
     pub(in crate::app) fn commit_more_menu(
         &self,
@@ -207,6 +207,8 @@ impl App {
         if self.git.repositories.len() >= 2 {
             let all = MenuCommand::CommitAllRepositories;
             view.push(MenuEntry::Item(all, true));
+            let group = MenuCommand::CommitGroupRepositories;
+            view.push(MenuEntry::Item(group, self.commit_all_repositories()));
         }
         view.extend([
             MenuEntry::Item(MenuCommand::CommitExpandAll, !all_expanded),
@@ -224,7 +226,7 @@ impl App {
 
     /// 「提交 ⌄」拆分按钮右边箭头的菜单：提交并推送（只在卡片里没有并排的「提交并推送…」按钮时
     /// 列出，不重复；合并、变基停着时没有推送这回事，没有要提交的更改时与主按钮一样不能提交，
-    /// 都灰显）；随后是签署和本次跳过钩子两个开关。
+    /// 都灰显）；随后是提交范围、签署和本次跳过钩子等选项。
     pub(in crate::app) fn commit_button_menu(
         &self,
     ) -> Vec<crate::app::input::context_menu::MenuEntry> {
@@ -238,7 +240,7 @@ impl App {
         let idle = !self.git.commit.busy && status.is_none_or(|s| s.operation.is_none());
         let clean = status.is_some_and(|s| s.entries.is_empty());
         let mut entries = Vec::new();
-        let enabled = idle && (!clean || self.git.commit.amend);
+        let enabled = idle && (!clean || self.git.commit.amend || self.commit_scope().is_some());
         // 并入历史提交时提交以后要变基，不再推送、同步。
         let pushes = enabled && self.git.commit.into.is_none();
         if push {
@@ -248,6 +250,13 @@ impl App {
             MenuEntry::Item(MenuCommand::CommitSync, pushes),
             MenuEntry::Separator,
         ]);
+        if self.git.commit.staging() && self.commit_shows_others() {
+            let available = !self.git.commit.pending()
+                && !self.git.commit.amend
+                && self.git.commit.into.is_none()
+                && status.is_some_and(|s| s.operation.is_none());
+            entries.push(MenuEntry::Item(MenuCommand::CommitOtherStaged, available));
+        }
         entries.extend([
             MenuEntry::Item(MenuCommand::CommitSignOff, true),
             MenuEntry::Item(MenuCommand::CommitNoVerify, idle),
@@ -281,6 +290,9 @@ impl App {
             MenuCommand::CommitPush => self.confirm_commit_and_push(),
             MenuCommand::CommitSync => self.confirm_commit_and_sync(),
             MenuCommand::CommitAmend => self.toggle_amend(),
+            MenuCommand::CommitOtherStaged => {
+                self.set_commit_repositories((!self.commit_together()).then_some(true));
+            }
             MenuCommand::CommitSignOff => self.toggle_sign_off(),
             MenuCommand::CommitCheckTodo => self.toggle_check_todo(),
             MenuCommand::CommitReformat => self.toggle_reformat(),
@@ -291,31 +303,6 @@ impl App {
             _ => {}
         }
         self.request_redraw();
-    }
-
-    /// 提交勾上的文件，成功以后继续推送。
-    pub(in crate::app) fn git_commit_and_push(&mut self) {
-        self.git_commit_then(false);
-    }
-
-    /// 提交勾上的文件，成功以后与上游同步（先拉取再推送）。
-    pub(in crate::app) fn git_commit_and_sync(&mut self) {
-        self.git_commit_then(true);
-    }
-
-    /// 提交，成功以后推送（`sync` 时同步）。
-    pub(super) fn git_commit_then(&mut self, sync: bool) {
-        if self.commit_follow_up_blocked() {
-            if !self.git.commit.pending() {
-                self.git.commit.drop_push_intent();
-            }
-            return;
-        }
-        // 并入历史提交时提交以后要变基，不推送。
-        let push = self.git.commit.into.is_none();
-        self.git.commit.push_after = push;
-        self.git.commit.sync_after = sync && push;
-        self.git_commit_resumed();
     }
 
     /// 提交视图是否按目录树显示更改列表：优先读配置 `git.commitTree`，未配置时兼容旧状态文件。
@@ -354,6 +341,7 @@ impl App {
                 }
             }
             MenuCommand::CommitAllRepositories => self.toggle_all_repositories(),
+            MenuCommand::CommitGroupRepositories => self.toggle_repository_groups(),
             MenuCommand::CommitStagingArea | MenuCommand::CommitChangeList => {
                 if self.git.commit.staging() != (command == MenuCommand::CommitStagingArea) {
                     self.toggle_staging_area();
@@ -366,6 +354,7 @@ impl App {
             MenuCommand::CommitPush
             | MenuCommand::CommitSync
             | MenuCommand::CommitAmend
+            | MenuCommand::CommitOtherStaged
             | MenuCommand::CommitSignOff
             | MenuCommand::CommitNoVerify => self.run_commit_button_command(command),
             MenuCommand::CommitUndo => self.run_last_commit_command(command),
@@ -523,6 +512,10 @@ impl App {
                 self.move_paths_to_changelist(root, paths, target)
             }
             MenuCommand::CommitCheck(on) => self.check_commit_paths(&root, &paths, on),
+            MenuCommand::GitAddFile => {
+                let untracked = self.untracked_in(&root, &paths);
+                self.stage_paths_in(&root, &untracked, true);
+            }
             MenuCommand::GitIgnore(file, kind) => self.git_ignore(path, file, kind),
             MenuCommand::CopyPath | MenuCommand::CopyRelativePath => {
                 self.copy_paths(&paths, command == MenuCommand::CopyRelativePath);

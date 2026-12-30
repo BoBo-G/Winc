@@ -35,11 +35,7 @@ pub(super) enum Appended {
         source: loaded::Source,
     },
     /// 行索引已经扩展好的大文件，换掉原来那份。
-    Large {
-        text: Box<LargeText>,
-        len: u64,
-        mtime: Option<Stamp>,
-    },
+    Large(Box<LargeText>, FileVersion),
 }
 
 impl Append {
@@ -47,27 +43,26 @@ impl Append {
     ///
     /// 不是只在末尾追加（原内容对不上、文件变短），或追加部分不是完整的 UTF-8 文字时返回
     /// `None`，由调用方整个重读。
-    pub(super) fn read(self, path: &Path) -> Option<Appended> {
+    pub(super) fn read(self, path: &Path, known_identity: Option<(u64, u64)>) -> Option<Appended> {
         match self {
             Append::Rope {
                 rope,
                 disk_len,
                 bom,
-            } => read_rope(path, rope, disk_len, bom),
+            } => read_rope(path, rope, disk_len, bom, known_identity),
             Append::Large(mut text) => {
                 let (_, metadata) = text.grow()?;
                 // 路径上已换成另一个文件（日志轮转）时，追加的内容属于被改名的旧文件，要整个重读。
-                let inode = |m: &Metadata| m.unix.map(|unix| (unix.dev, unix.ino));
-                let replaced = winc_backend::fs::metadata(path)
-                    .is_ok_and(|now| inode(&now) != inode(&metadata));
-                if replaced || text.has_overlong_lines() {
+                let now = winc_backend::fs::metadata(path).ok()?;
+                // 远端按路径读取。两个检查时刻都可能已经指向轮转后的日志。
+                if known_identity.is_some_and(|id| Some(id) != metadata.identity)
+                    || now.identity != metadata.identity
+                    || winc_backend::is_remote(path) && now != metadata
+                    || text.has_overlong_lines()
+                {
                     return None;
                 }
-                Some(Appended::Large {
-                    text,
-                    len: metadata.len,
-                    mtime: metadata.modified,
-                })
+                Some(Appended::Large(text, (&metadata).into()))
             }
         }
     }
@@ -80,7 +75,13 @@ impl Append {
 ///
 /// - 原内容对不上，或追加部分含非法的 UTF-8 序列、像二进制内容；
 /// - 追加量超过 `MAX_APPEND`，或新文件超过 [`LARGE_FILE`]。
-fn read_rope(path: &Path, mut rope: Rope, disk_len: u64, bom: u64) -> Option<Appended> {
+fn read_rope(
+    path: &Path,
+    mut rope: Rope,
+    disk_len: u64,
+    bom: u64,
+    known_identity: Option<(u64, u64)>,
+) -> Option<Appended> {
     /// 原内容较大时，开头和末尾各比对的字节数（字节，4 KiB）。
     const TAIL: u64 = 4 << 10;
     /// 一次追加的最大字节数（字节，16 MiB）。
@@ -95,9 +96,12 @@ fn read_rope(path: &Path, mut rope: Rope, disk_len: u64, bom: u64) -> Option<App
     /// 末尾，正文中途被改动同样长度的内容时可能判断不出来。1 MiB 是两者之间的折中。
     const FULL_CHECK: usize = 1 << 20;
 
-    // 文件信息与随后各段的读取来自同一次打开。
-    let opened = winc_backend::fs::open(path, 0).ok()?;
+    // 校验和追加均按偏移读取，远端不需要顺序读取的前缀。
+    let opened = winc_backend::fs::open_for_ranges(path).ok()?;
     let metadata = opened.metadata;
+    if known_identity.is_some_and(|id| Some(id) != metadata.identity) {
+        return None;
+    }
     let source = loaded::Source::opened(&opened);
     let file = opened.into_handle();
     let (old, new) = (disk_len, metadata.len);
@@ -152,6 +156,9 @@ fn read_rope(path: &Path, mut rope: Rope, disk_len: u64, bom: u64) -> Option<App
     if added.is_empty() || looks_binary(added.as_bytes()) {
         return None;
     }
+    if winc_backend::is_remote(path) && winc_backend::fs::metadata(path).ok()? != metadata {
+        return None;
+    }
     rope.insert(rope.len_chars(), &added);
     Some(Appended::Rope {
         rope,
@@ -192,6 +199,7 @@ impl Document {
         let line = self.text.line_count() - 1;
         // 最后一行可能变长，其列索引不再可用。
         self.whole.forget();
+        self.observed_version = None;
         match appended {
             Appended::Rope {
                 rope,
@@ -210,9 +218,13 @@ impl Document {
                 self.appended_rope(line);
             }
             // 大文件：原文留在磁盘上，换上行索引向后扩展过的那份。
-            Appended::Large { text, len, mtime } => {
+            Appended::Large(text, version) => {
+                if let Some(source) = &mut self.source {
+                    source.version = version;
+                }
+                // 末尾可能有尚未接入的半个字符，自动保存不得把它当作已经完整读入的版本。
+                (self.disk_mtime, self.disk_len) = text.indexed_stamp();
                 self.text = Content::Large(text);
-                (self.disk_len, self.disk_mtime) = (len, mtime);
                 self.highlighter.invalidate_from(line);
                 self.revision += 1;
             }

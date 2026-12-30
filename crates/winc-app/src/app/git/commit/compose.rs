@@ -93,15 +93,16 @@ impl App {
         if std::mem::take(&mut self.git.commit.todo_passed) || !self.state.commit_check_todo {
             return false;
         }
-        let Some(scopes) = self.commit_scopes() else {
+        let scopes = self.commit_scopes();
+        if scopes.is_empty() {
             return false;
-        };
+        }
         let sender = self.git.commit.results.0.clone();
         self.git.commit.busy = true;
         self.run_git_job(move |git, root| {
             let mut lines = Vec::new();
             for scope in &scopes {
-                let repo = scope.repo.as_deref().unwrap_or(root);
+                let repo = &scope.repo;
                 if scope.staged || !scope.tracked.is_empty() {
                     let added = (git.as_ref().ok())
                         .and_then(|git| git.added_lines(repo, scope.staged, &scope.tracked).ok());
@@ -141,7 +142,7 @@ impl App {
         });
         self.git.commit.todo_asked = shown;
         if !shown {
-            self.git.commit.drop_push_intent();
+            self.git.commit.cancel_commit_attempt();
         }
     }
 
@@ -158,7 +159,7 @@ impl App {
             self.pass_commit_checks();
             self.git_commit_resumed();
         } else {
-            self.git.commit.drop_push_intent();
+            self.git.commit.cancel_commit_attempt();
         }
     }
 
@@ -286,8 +287,8 @@ pub(super) fn has_todo(line: &str) -> bool {
 
 /// 一个仓库中将要提交的范围：提交前检查新增的 TODO 和生成提交信息都按此范围读取改动。
 pub(super) struct PendingScope {
-    /// 仓库的根目录；`None` 是当前仓库。
-    pub(super) repo: Option<PathBuf>,
+    /// 实际参与提交的仓库根目录。
+    pub(super) repo: PathBuf,
     /// 提交暂存区相对 `HEAD` 的改动（暂存区视图）；否则提交 `tracked` 在工作区中的改动。
     pub(super) staged: bool,
     /// 勾选的已跟踪文件。
@@ -296,79 +297,59 @@ pub(super) struct PendingScope {
     pub(super) untracked: Vec<PathBuf>,
 }
 
-impl App {
-    /// 返回将要提交的范围：当前仓库在前，其后是一并提交的其他仓库。尚未读取状态或没有要提交的
-    /// 内容时返回 `None`。
-    pub(super) fn commit_scopes(&self) -> Option<Vec<PendingScope>> {
-        let status = self.git.status.as_ref()?;
-        // 暂存区视图中没有暂存任何内容时，提交的是全部更改。
-        let everything = matches!(self.commit_scope(), Some(CommitScope::All(_)));
-        let staged = self.git.commit.staging() && !everything;
+impl PendingScope {
+    /// 暂存区直接读索引，其他情况按文件读工作区。没有选中文件的仓库不读取。
+    fn from_entries<'a>(
+        repo: &Path,
+        staged: bool,
+        entries: impl Iterator<Item = &'a Entry>,
+    ) -> Option<Self> {
+        let mut entries = entries.peekable();
+        entries.peek()?;
         let (mut tracked, mut untracked) = (Vec::new(), Vec::new());
         if !staged {
-            let entries: Vec<&Entry> = match everything {
-                true => status.entries.iter().filter(|e| !e.conflicted()).collect(),
-                false => self.git.commit.picked_entries(status).collect(),
-            };
             for entry in entries {
-                match entry.untracked() {
-                    true => untracked.push(entry.path.clone()),
-                    false => tracked.push(entry.path.clone()),
+                if entry.untracked() {
+                    untracked.push(entry.path.clone());
+                } else {
+                    tracked.push(entry.path.clone());
                 }
             }
         }
-        let current = PendingScope {
-            repo: None,
+        Some(Self {
+            repo: repo.to_path_buf(),
             staged,
             tracked,
             untracked,
-        };
-        let mut scopes = vec![current];
-        scopes.extend(self.other_scopes());
-        let empty = |s: &PendingScope| !s.staged && s.tracked.is_empty() && s.untracked.is_empty();
-        (!scopes.iter().all(empty)).then_some(scopes)
+        })
     }
+}
 
-    /// 返回一并提交的其他仓库各自的范围：勾选式下为勾选的文件，暂存区视图中为暂存区的内容。修改
-    /// 上一次提交时，以及正在合并或变基的仓库，不一并提交。
-    fn other_scopes(&self) -> Vec<PendingScope> {
-        if !self.commit_includes_others() {
-            return Vec::new();
-        }
-        if self.git.commit.staging() {
-            let roots = self.other_staged_roots().into_iter();
-            return roots
-                .map(|(repo, _)| PendingScope {
-                    repo: Some(repo),
-                    staged: true,
-                    tracked: Vec::new(),
-                    untracked: Vec::new(),
-                })
-                .collect();
-        }
-        let root = self.git.root.as_deref();
-        let summaries = self.git.summaries.lock();
-        let summaries = summaries.unwrap_or_else(std::sync::PoisonError::into_inner);
+impl App {
+    /// 检查和生成提交信息只读取本次参与的仓库；当前仓库参与时排在首位。
+    pub(super) fn commit_scopes(&self) -> Vec<PendingScope> {
         let mut scopes = Vec::new();
-        for repo in (self.git.repositories.iter()).filter(|r| Some(r.as_path()) != root) {
-            let Some(status) = summaries.get(repo).filter(|s| s.operation.is_none()) else {
-                continue;
-            };
-            let picked = status
-                .entries
-                .iter()
-                .filter(|e| self.other_checked(&e.path));
-            let (untracked, tracked): (Vec<&Entry>, Vec<&Entry>) =
-                picked.partition(|e| e.untracked());
-            if tracked.is_empty() && untracked.is_empty() {
-                continue;
-            }
-            let paths = |list: Vec<&Entry>| list.into_iter().map(|e| e.path.clone()).collect();
-            scopes.push(PendingScope {
-                repo: Some(repo.clone()),
-                staged: false,
-                tracked: paths(tracked),
-                untracked: paths(untracked),
+        let (Some(root), Some(status)) = (&self.git.root, &self.git.status) else {
+            return scopes;
+        };
+        let staging = self.git.commit.staging();
+        let everything = matches!(self.commit_scope(), Some(CommitScope::All(_)));
+        let entries = status.entries.iter().filter(|e| match everything {
+            true => !e.conflicted(),
+            false => self.git.commit.checked(e),
+        });
+        scopes.extend(PendingScope::from_entries(
+            root,
+            staging && !everything,
+            entries,
+        ));
+        if !everything {
+            self.each_other_commit_repository(|repo, status| {
+                let entries = status
+                    .entries
+                    .iter()
+                    .filter(|e| self.other_entry_committed(e));
+                scopes.extend(PendingScope::from_entries(repo, staging, entries));
             });
         }
         scopes

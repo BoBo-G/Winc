@@ -52,6 +52,9 @@ impl Session {
                     .flat_map(|search| search.dir.iter_mut()),
             );
         }
+        if let Some(search) = &mut self.search {
+            paths.extend(search.mask_root.iter_mut());
+        }
         for path in paths {
             rebase(path, from, to);
         }

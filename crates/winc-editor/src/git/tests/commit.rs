@@ -435,6 +435,7 @@ fn rollback_spares_a_file_where_a_folder_belongs() {
     let restored = std::slice::from_ref(&file);
     assert!(git.rollback(&root, restored, &[]).is_err());
     assert!(git.discard_unstaged(&root, restored).is_err());
+    assert!(git.restore_from(&root, "HEAD", restored).is_err());
     assert_eq!(std::fs::read_to_string(&folder).unwrap(), "precious\n");
 
     // 改名为上级目录的文件本身在清单中，可以回滚。

@@ -42,49 +42,64 @@ pub fn replace_in_document(
     in_file_search(query, replacement).replace_ranges(doc, &ranges)
 }
 
-/// 替换未打开文件中 `matches` 列出的匹配：读入内容、替换，再原子写回（先写临时文件，再改名），
-/// 返回替换的处数。
-///
-/// 一处都没有替换时不写盘。编码、BOM 和换行符保持原样；含无法解码的字节（文档只读）的文件不修改。
-///
-/// # Errors
-///
-/// 无法打开（不存在、没有权限、是二进制文件或超过大小上限）、含无法解码的字节或写入失败时返回原因。
-pub fn replace_in_file(
-    path: &Path,
-    query: &Query,
-    replacement: &str,
-    matches: &[LineMatch],
-) -> Result<usize, String> {
-    let mut doc = Document::open(DocumentId(u64::MAX), path.to_path_buf())
-        .map_err(|e| Into::<crate::Unsupported>::into(e).to_string())?;
-    let count =
-        replace_in_document(&mut doc, query, replacement, matches).map_err(str::to_owned)?;
+impl SearchSessions {
+    /// 替换未打开文件中 `matches` 列出的匹配：读入内容、替换，再原子写回（先写临时文件，再改名），
+    /// 返回替换的处数。
+    ///
+    /// 一处都没有替换时不写盘。编码、BOM 和换行符保持原样；含无法解码的字节（文档只读）的文件不修改。
+    ///
+    /// # Errors
+    ///
+    /// 无法打开（不存在、没有权限、是二进制文件或超过大小上限）、含无法解码的字节或写入失败时返回原因。
+    pub(super) fn replace_in_file(
+        &self,
+        path: &Path,
+        query: &Query,
+        replacement: &str,
+        matches: &[LineMatch],
+    ) -> Result<usize, String> {
+        let session = match winc_backend::locate(path) {
+            Some(at) => Some(
+                self.0
+                    .get(&at.target)
+                    .filter(|s| s.current())
+                    .ok_or_else(|| winc_i18n::t!("workspace-replace-all-changed").to_owned())?
+                    .clone(),
+            ),
+            None => None,
+        };
+        let mut doc = Document::open(DocumentId(u64::MAX), path.to_path_buf())
+            .map_err(|e| Into::<crate::Unsupported>::into(e).to_string())?;
+        let count =
+            replace_in_document(&mut doc, query, replacement, matches).map_err(str::to_owned)?;
 
-    if count > 0 {
-        doc.save().map_err(|e| e.to_string())?;
+        if count > 0 {
+            doc.save_current(false, session)
+                .map_err(|e| e.to_string())?;
+        }
+
+        Ok(count)
     }
 
-    Ok(count)
-}
+    /// 同时替换的远端文件数（个）。请求只是各自等待应答，取值限制的是同时留在内存中的文件内容。
+    const REPLACE_TOGETHER: usize = 4;
 
-/// 同时替换的远端文件数（个）。请求只是各自等待应答，取值限制的是同时留在内存中的文件内容。
-const REPLACE_TOGETHER: usize = 4;
-
-/// 依次用 `replace_in_file` 替换 `targets` 中的各个文件，返回各自的结果，顺序相同。
-///
-/// 其中有远端的文件时同时替换几个：每个文件的读取和保存各要等一次往返。在后台线程上调用。
-pub fn replace_in_files(
-    targets: &[ReplaceTarget],
-    query: &Query,
-    replacement: &str,
-) -> Vec<Result<usize, String>> {
-    let remote = (targets.iter()).any(|target| winc_backend::is_remote(&target.paths[0]));
-    let limit = if remote { REPLACE_TOGETHER } else { 1 };
-    crate::background::together(targets.len(), limit, |index| {
-        let ReplaceTarget { paths, matches } = &targets[index];
-        replace_in_file(&paths[0], query, replacement, matches)
-    })
+    /// 依次用 `replace_in_file` 替换 `targets` 中的各个文件，返回各自的结果，顺序相同。
+    ///
+    /// 其中有远端的文件时同时替换几个：每个文件的读取和保存各要等一次往返。在后台线程上调用。
+    pub fn replace_in_files(
+        &self,
+        targets: &[ReplaceTarget],
+        query: &Query,
+        replacement: &str,
+    ) -> Vec<Result<usize, String>> {
+        let remote = (targets.iter()).any(|target| winc_backend::is_remote(&target.paths[0]));
+        let limit = if remote { Self::REPLACE_TOGETHER } else { 1 };
+        crate::background::together(targets.len(), limit, |index| {
+            let ReplaceTarget { paths, matches } = &targets[index];
+            self.replace_in_file(&paths[0], query, replacement, matches)
+        })
+    }
 }
 
 /// 替换的一个目标：一个真实文件或一份已打开的文档，以及指向它的各个结果。
@@ -117,9 +132,9 @@ impl ReplaceTarget {
 /// 真实文件的标识，经符号链接或硬链接指向同一个文件的路径得到相同的值。
 #[derive(PartialEq, Eq, Hash)]
 enum RealFile {
-    /// 设备和 inode 编号。
-    Inode(u64, u64),
-    /// 没有 inode 编号时使用规范化后的路径。
+    /// 设备或卷的编号与文件编号。
+    Identity(Option<Target>, (u64, u64)),
+    /// 没有文件标识时使用规范化后的路径。
     Path(PathBuf),
 }
 
@@ -127,8 +142,8 @@ enum RealFile {
 fn real_files(paths: &[&Path]) -> Vec<RealFile> {
     let found = winc_backend::fs::metadata_many(paths);
     (paths.iter().zip(found))
-        .map(|(path, found)| match found.ok().and_then(|m| m.unix) {
-            Some(unix) => RealFile::Inode(unix.dev, unix.ino),
+        .map(|(path, found)| match found.ok().and_then(|m| m.identity) {
+            Some(id) => RealFile::Identity(winc_backend::locate(path).map(|at| at.target), id),
             None => RealFile::Path(crate::canonical_path(path)),
         })
         .collect()
@@ -167,7 +182,7 @@ impl ReplacedFiles {
 /// 指向它们的结果不再写盘。因 `earlier` 中的替换而过时的结果不替换，其处数随返回值给出。
 ///
 /// 在后台线程上调用，等待 `earlier` 中的替换结束。须在写入其中任何文件之前调用：保存可能更换
-/// 文件的 inode。
+/// 文件的标识。
 pub fn replace_targets(
     files: Vec<(PathBuf, Vec<LineMatch>)>,
     open: &[PathBuf],

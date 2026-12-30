@@ -330,7 +330,7 @@ impl Screen<'_> {
         );
         self.draw_whitespace(frame, &row);
         faded.clear();
-        if self.doc.lsp_attached() {
+        if self.doc.lsp_attached() || self.doc.has_diagnostics() {
             self.faded_columns(&row, faded);
         }
         bracket_colors.clear();
@@ -1215,7 +1215,7 @@ impl Screen<'_> {
 
     /// 按起点合并未启用代码和标为未使用的诊断，将本行需淡化的列写入 `out`。
     ///
-    /// 错误和警告本身不引起淡化。列相对 `row.chars`，超长行截断后未显示的部分不计入。
+    /// 淡化与诊断的级别无关。列相对 `row.chars`，超长行截断后未显示的部分不计入。
     fn faded_columns(&self, row: &Row<'_>, out: &mut Vec<Range<usize>>) {
         let len = row.chars.len();
         let mut add = |range: Range<usize>| {
@@ -1234,13 +1234,8 @@ impl Screen<'_> {
             .inactive_regions(row.line_start..row.line_start + len)
             .peekable();
         let line = row.line;
-        for (range, diagnostic) in self.doc.lsp_diagnostics(line..line + 1) {
-            if !diagnostic.tags.unnecessary
-                || !matches!(
-                    diagnostic.severity,
-                    Some(Severity::Information | Severity::Hint)
-                )
-            {
+        for (range, diagnostic) in self.doc.diagnostics(line..line + 1) {
+            if !diagnostic.tags.unnecessary {
                 continue;
             }
             while let Some(region) = inactive.next_if(|region| region.start <= range.start) {

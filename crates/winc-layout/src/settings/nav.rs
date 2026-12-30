@@ -18,14 +18,14 @@ pub(super) struct NavParts {
 
 impl NavParts {
     /// 计算分类栏 `nav` 中各部分的位置：搜索框的左边缘在 `search_x`（关闭按钮在左上角时让到它
-    /// 右边），列表滚动到 `scroll`，`share` 返回每一页的显示比例（模块开关时按比例收放，为 0 时
+    /// 右边），列表滚动到 `scroll`，`shares` 给出各模块的显示比例（模块开关时按比例收放，为 0 时
     /// 不列出）。
     pub(super) fn compute(
         nav: Rect,
         search_x: f32,
         nav_top: f32,
         scroll: f32,
-        share: impl Fn(SettingsPage) -> f32,
+        shares: Modules<f32>,
     ) -> Self {
         let row_inset = if nav_top > 0.0 { 10.0 } else { 8.0 };
         let search_y = if nav_top > 0.0 {
@@ -45,7 +45,7 @@ impl NavParts {
         let mut pages: Vec<_> = SettingsPage::ALL
             .into_iter()
             .filter_map(|page| {
-                let share = share(page);
+                let share = shares.for_page(page, 1.0);
                 let row = Rect::new(
                     nav.x + row_inset,
                     y,

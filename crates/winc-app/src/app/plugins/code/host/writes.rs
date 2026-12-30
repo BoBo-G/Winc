@@ -1,4 +1,4 @@
-//! 普通写入按窗口和路径排队，页面取得写入权后拦截先前受理的写入。
+//! 文件写入按窗口和路径排队，页面取得写入权后拦截先前受理的写入。
 
 use std::io;
 use std::sync::Condvar;
@@ -63,7 +63,7 @@ impl Writes {
         &self,
         received: Instant,
         path: &Path,
-    ) -> Arc<Ordinary> {
+    ) -> Arc<Order> {
         let path = Arc::<Path>::from(path);
         let state = self.0.get_or_init(Arc::default);
         let id = state.next.fetch_add(1, Ordering::Relaxed);
@@ -75,7 +75,7 @@ impl Writes {
             .entry(path.clone())
             .or_default()
             .push_back((id, until));
-        Arc::new(Ordinary {
+        Arc::new(Order {
             received,
             id,
             path,
@@ -84,14 +84,15 @@ impl Writes {
     }
 }
 
-pub(in crate::app::plugins::code) struct Ordinary {
+pub(in crate::app::plugins::code) struct Order {
     received: Instant,
-    id: u64,
+    /// 在同一窗口中受理写入的顺序。
+    pub(super) id: u64,
     path: Arc<Path>,
     state: Arc<State>,
 }
 
-impl Drop for Ordinary {
+impl Drop for Order {
     fn drop(&mut self) {
         let mut queues = self
             .state
@@ -108,7 +109,7 @@ impl Drop for Ordinary {
     }
 }
 
-impl Ordinary {
+impl Order {
     /// 等待时释放队列锁，未收齐的旧分块到期后不得再发布。
     fn wait(&self, access: &fs::FileAccess<'_>) -> io::Result<()> {
         let mut queues = self
@@ -181,23 +182,41 @@ impl Ordinary {
         Ok((epoch, protected))
     }
 
-    /// 发布前补查新增的页面占用，普通写入不绑定旧磁盘版本。
-    ///
-    /// # Errors
-    ///
-    /// 目标被页面占用、请求失效或文件操作失败时返回错误。
-    pub(super) fn write(
+    /// 远端已经收到的路径由发布操作核对。上传期间新增的占用在原连接上按文件身份比较。
+    fn check_remote(
         &self,
-        path: &Path,
-        data: &[u8],
-        reserved: &[PathBuf],
+        session: &Session,
         access: &fs::FileAccess<'_>,
-    ) -> io::Result<Vec<u8>> {
-        self.guarded(path, reserved, access, |guarded, protected| {
-            guarded.write_excluding(path, data, None, protected)
-        })
+        paths: &[PathBuf],
+        protected: &[PathBuf],
+    ) -> io::Result<()> {
+        let mut added = paths
+            .iter()
+            .filter(|path| !protected.contains(path))
+            .peekable();
+        if added.peek().is_none() {
+            return Ok(());
+        }
+        let inode =
+            |path: &Path| match session.metadata(path, true, access.deadline, access.cancelled) {
+                Ok(meta) => meta
+                    .identity
+                    .map(Some)
+                    .ok_or_else(|| io::ErrorKind::Unsupported.into()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            };
+        // 另存的新目标不会与已有文件重合。两条路径均不存在时无法排除父目录别名。
+        let target = inode(&self.path)?;
+        for other in added {
+            if inode(other)? == target {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+        }
+        Ok(())
     }
 
+    /// 等待同一路径的前序写入，在准备和发布时补查新增的页面占用。
     pub(in crate::app::plugins::code) fn guarded<T>(
         &self,
         path: &Path,
@@ -216,10 +235,11 @@ impl Ordinary {
             let Ok((now, paths)) = self.protected(&[]) else {
                 return true;
             };
-            let blocked = if access.session.is_none() {
-                access.check_local_write(path, &paths).is_err()
+            let blocked = if let Some(session) = access.session {
+                self.check_remote(session, access, &paths, &protected)
+                    .is_err()
             } else {
-                paths.iter().any(|p| !protected.contains(p))
+                access.check_local_write(path, &paths).is_err()
             };
             checked.set(now);
             blocked || self.state.epoch.load(Ordering::Acquire) != now

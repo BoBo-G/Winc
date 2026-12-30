@@ -83,7 +83,7 @@ pub(super) fn draw_completion_doc(app: &mut App, frame: &mut Frame<'_>, list: Re
 /// 像素；内容高于可用的高度时在卡片内滚动。
 fn card(app: &App, frame: &mut Frame<'_>, list: Rect, caret: Rect) -> Option<TipHit> {
     let (lines, cache) = app.lsp_completion_doc()?;
-    let slot = slot(list, caret, app.layout.editor)?;
+    let slot = slot(list, caret, super::area(app, caret))?;
     let (max_w, max_h) = slot.max;
     let layout = tip_layout(app, cache, frame, lines, max_w, (false, false));
     if layout.rows.is_empty() {

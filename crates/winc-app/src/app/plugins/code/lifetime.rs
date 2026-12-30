@@ -271,7 +271,7 @@ impl App {
         code.staged.retain(|_, s| s.plugin != plugin);
         process.stop();
         let generation = process.generation;
-        let terminals: Vec<(u16, u64)> = process.terminals.alive().collect();
+        let terminals: Vec<(u16, u64)> = process.terminals.handles().collect();
         let followed = std::mem::take(&mut process.followed);
         let problems = (!process.problems.is_empty()).then(|| process.take_problems());
         self.detach_pages(Some(plugin));
@@ -351,7 +351,7 @@ impl App {
         for (id, process) in &mut plugins.code.running {
             process.stop();
             plugins_stopped.push(id.clone());
-            terminals.extend(process.terminals.alive());
+            terminals.extend(process.terminals.handles());
             usage.extend(plugins.pages.release_assets(id));
         }
         let mut code = std::mem::take(&mut plugins.code);

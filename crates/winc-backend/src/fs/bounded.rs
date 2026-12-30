@@ -1,7 +1,9 @@
 //! 在文件所在的主机上核对访问范围和文件大小。
 
 pub(super) mod anchor;
+mod range;
 pub use anchor::{same_path, strip_root_relative};
+pub use range::Patch;
 
 use std::ffi::OsStr;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -14,11 +16,15 @@ use super::{Metadata, SaveError, SaveOptions, save};
 use crate::remote::Session;
 
 /// 同一真实路径共用发布锁，锁的数量不随写入的文件数增加。
-pub(super) fn publication(path: &Path) -> &'static Mutex<()> {
+pub(super) fn lock_publication(path: &Path) -> std::sync::MutexGuard<'static, ()> {
     static LOCKS: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
     let mut hash = DefaultHasher::new();
+    #[cfg(windows)]
+    let path = anchor::normalized_components(path);
     path.hash(&mut hash);
-    &LOCKS[hash.finish() as usize % LOCKS.len()]
+    LOCKS[hash.finish() as usize % LOCKS.len()]
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// 一次文件请求的限制。远端请求须持有受理时的连接。
@@ -125,9 +131,9 @@ impl FileAccess<'_> {
         crate::ensure_local(path)?;
         let (resolved, anchor) = self.target(path, true)?;
         let target = anchor.as_ref().map_or(&resolved, |a| &a.path);
-        let current = match std::fs::symlink_metadata(target) {
+        let current = match super::inspect(target, false) {
             Ok(metadata) => {
-                if !metadata.is_file() {
+                if !metadata.1.is_file() {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
                 Some(metadata)
@@ -191,20 +197,18 @@ impl FileAccess<'_> {
             };
             anchor::pin(&real, base)?
         };
-        let _guard = publication(&real)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let _guard = lock_publication(&real);
         #[cfg(unix)]
         anchor.check_parent(&real)?;
-        let meta = match std::fs::symlink_metadata(&anchor.path) {
-            Ok(meta) => meta,
+        let meta = match super::inspect(&anchor.path, false) {
+            Ok((_, meta)) => meta,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error),
         };
-        if meta.is_symlink() || !meta.is_file() {
+        if !meta.is_file() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        if expected.is_some_and(|exp| Metadata::from(&meta) != exp) {
+        if expected.is_some_and(|exp| meta != exp) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
         #[cfg(unix)]
@@ -220,7 +224,7 @@ impl FileAccess<'_> {
     fn exclude(
         &self,
         resolved: &Path,
-        current: Option<&std::fs::Metadata>,
+        current: Option<&(std::fs::Metadata, Metadata)>,
         protected: &[PathBuf],
     ) -> io::Result<()> {
         for other in protected {
@@ -247,12 +251,12 @@ impl FileAccess<'_> {
         }
         let (target, anchor) = self.target(path, false)?;
         let file = anchor.as_ref().map_or(&target, |a| &a.path);
-        let metadata = std::fs::symlink_metadata(file)?;
+        let (_, metadata) = super::inspect(file, false)?;
         self.validate(&metadata)?;
         self.check()?;
         #[cfg(windows)]
         let target = crate::host_path::native(&crate::host_path::wire(&target))?;
-        Ok((target, Metadata::from(&metadata)))
+        Ok((target, metadata))
     }
 
     /// 在文件所在的主机上核对范围，返回普通文件的真实路径。
@@ -270,7 +274,7 @@ impl FileAccess<'_> {
         }
         let (target, anchor) = self.target(path, false)?;
         let file = anchor.as_ref().map_or(&target, |a| &a.path);
-        self.validate(&std::fs::symlink_metadata(file)?)?;
+        self.validate(&super::inspect(file, false)?.1)?;
         self.check()?;
         if let Some(root) = self.root {
             let base = canonical(root)?;
@@ -364,7 +368,7 @@ impl FileAccess<'_> {
             }
             Ok(())
         };
-        self.local(path, Some(copy), Some(version), protected, None)
+        self.local(path, Some(copy), Some(version), protected, None, None)
             .map(drop)
     }
 
@@ -385,7 +389,7 @@ impl FileAccess<'_> {
             return session.file(path, self, data, version, protected, out);
         }
         let write = data.map(|bytes| move |out: &mut dyn io::Write| out.write_all(bytes));
-        self.local(path, write, version, protected, out)
+        self.local(path, write, version, protected, out, None)
     }
 
     fn local(
@@ -395,6 +399,7 @@ impl FileAccess<'_> {
         version: Option<&mut Option<Metadata>>,
         protected: &[PathBuf],
         mut out: Option<&mut dyn io::Write>,
+        range: Option<(u64, usize)>,
     ) -> io::Result<Vec<u8>> {
         let writing = write.is_some();
         let (resolved, anchor) = self.target(path, writing)?;
@@ -409,36 +414,33 @@ impl FileAccess<'_> {
             {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            let current = match std::fs::symlink_metadata(target) {
+            let current = match super::inspect(target, false) {
                 Ok(metadata) => {
                     if expected == Some(None) {
                         return Err(io::ErrorKind::AlreadyExists.into());
                     }
-                    self.validate(&metadata)?;
+                    self.validate(&metadata.1)?;
                     Some(metadata)
                 }
                 Err(error) if writing && error.kind() == io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error),
             };
             self.exclude(&resolved, current.as_ref(), protected)?;
-            let current = current.as_ref().map(Metadata::from);
-            if expected.is_some_and(|old| old != current) {
+            let current = current.map(|(_, metadata)| metadata);
+            if let Some(Some(old)) = expected
+                && current != Some(old)
+            {
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
             self.check()?;
             Ok(current)
         };
-        let initial = check()?;
+        check()?;
         if let Some(write) = write {
             let options = SaveOptions::default();
-            let written = save::save_local_bounded(target, &options, write, |tmp, dest| {
-                let _guard = publication(&resolved)
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+            let written = save::save_local_with(target, &options, true, write, |tmp, dest| {
+                let _guard = lock_publication(&resolved);
                 let current = check()?;
-                if expected.is_some() && current != initial {
-                    return Err(io::ErrorKind::AlreadyExists.into());
-                }
                 #[cfg(unix)]
                 if let Some(anchor) = &anchor {
                     anchor.check_parent(&resolved)?;
@@ -457,14 +459,7 @@ impl FileAccess<'_> {
                 }
                 #[cfg(windows)]
                 {
-                    replace_windows_checked(tmp, dest, || {
-                        self.check()?;
-                        let latest = check()?;
-                        if expected.is_some() && latest != initial {
-                            return Err(io::ErrorKind::AlreadyExists.into());
-                        }
-                        Ok(())
-                    })
+                    crate::local::replace_file_within(tmp, dest, 20, false, || check().map(|_| ()))
                 }
                 #[cfg(not(windows))]
                 {
@@ -510,24 +505,25 @@ impl FileAccess<'_> {
             if !cloud_placeholder {
                 options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
             }
-            let file = options.open(target)?;
-            if file.metadata()?.file_type().is_symlink() {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            file
+            options.open(target)?
         };
-        check()?;
-        let metadata = file.metadata()?;
+        let current = check()?;
+        let metadata = Metadata::from_file(&file)?;
+        if metadata.is_symlink() || current.is_none_or(|found| found.identity != metadata.identity)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         self.validate(&metadata)?;
         #[cfg(unix)]
-        if anchor.is_some() {
-            use std::os::unix::fs::MetadataExt;
-            let current = std::fs::symlink_metadata(&resolved)?;
-            if (metadata.dev(), metadata.ino()) != (current.dev(), current.ino()) {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
+        if let Some(anchor) = &anchor {
+            anchor.check_parent(&resolved)?;
         }
-        let mut input = file.take((self.limit as u64).saturating_add(1));
+        let mut length = (self.limit as u64).saturating_add(1);
+        if let Some((offset, len)) = range {
+            io::Seek::seek(&mut &file, io::SeekFrom::Start(offset))?;
+            length = len as u64;
+        }
+        let mut input = file.take(length);
         let mut bytes = Vec::new();
         let mut count = 0;
         let mut buffer = vec![0; 64 << 10];
@@ -536,11 +532,10 @@ impl FileAccess<'_> {
             let len = input.read(&mut buffer)?;
             if len == 0 {
                 if let Some(version) = version {
-                    let before = Metadata::from(&metadata);
-                    if Metadata::from(&input.get_ref().metadata()?) != before {
+                    if Metadata::from_file(input.get_ref())? != metadata {
                         return Err(io::ErrorKind::AlreadyExists.into());
                     }
-                    *version = Some(before);
+                    *version = Some(metadata);
                 }
                 return Ok(bytes);
             }
@@ -556,11 +551,11 @@ impl FileAccess<'_> {
         }
     }
 
-    fn validate(&self, metadata: &std::fs::Metadata) -> io::Result<()> {
+    fn validate(&self, metadata: &Metadata) -> io::Result<()> {
         if !metadata.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        if metadata.len() > self.limit as u64 {
+        if metadata.len > self.limit as u64 {
             return Err(io::ErrorKind::FileTooLarge.into());
         }
         Ok(())
@@ -578,7 +573,11 @@ impl FileAccess<'_> {
 }
 
 /// 同时核对解析后的路径和文件身份，覆盖符号链接、硬链接及大小写别名。
-fn aliases(resolved: &Path, current: Option<&std::fs::Metadata>, other: &Path) -> io::Result<bool> {
+fn aliases(
+    resolved: &Path,
+    current: Option<&(std::fs::Metadata, Metadata)>,
+    other: &Path,
+) -> io::Result<bool> {
     crate::ensure_local(other)?;
     let real = match resolve(other, true) {
         Ok(path) => path,
@@ -602,56 +601,20 @@ fn aliases(resolved: &Path, current: Option<&std::fs::Metadata>, other: &Path) -
         }
         return Ok(false);
     };
-    let metadata = match std::fs::metadata(&real) {
+    let metadata = match super::inspect(&real, true) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok((current.dev(), current.ino()) == (metadata.dev(), metadata.ino()))
-    }
     #[cfg(windows)]
-    {
-        if let (Some(a), Some(b)) = (windows_file_id(resolved), windows_file_id(&real)) {
-            return Ok(a == b);
-        }
+    if current.1.identity.is_none() || metadata.1.identity.is_none() {
         use std::os::windows::fs::MetadataExt;
         // 无法取得文件索引时退回元数据比对。
-        Ok(current.creation_time() == metadata.creation_time()
-            && current.last_write_time() == metadata.last_write_time()
-            && current.file_size() == metadata.file_size())
+        return Ok(current.0.creation_time() == metadata.0.creation_time()
+            && current.0.last_write_time() == metadata.0.last_write_time()
+            && current.0.file_size() == metadata.0.file_size());
     }
-}
-
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn windows_file_id(path: &Path) -> Option<(u32, u32, u32)> {
-    use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, GetFileInformationByHandle,
-    };
-    let file = std::fs::OpenOptions::new()
-        .access_mode(0)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)
-        .ok()?;
-    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-    // SAFETY: `file` 是有效句柄，`info` 指向可写的 `BY_HANDLE_FILE_INFORMATION`。
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } == 0 {
-        return None;
-    }
-    // SAFETY: 上述系统调用成功返回，已完整初始化 `info`。
-    let info = unsafe { info.assume_init() };
-    Some((
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-    ))
+    Ok(current.1.identity == metadata.1.identity)
 }
 
 /// 工作区内的相对路径是否经过 `.git` 目录；Windows 上裁剪尾部点号与空格并忽略大小写。
@@ -720,29 +683,6 @@ pub fn resolve_nested(path: &Path) -> io::Result<PathBuf> {
                 head = head.parent().ok_or(io::ErrorKind::NotFound)?;
             }
             Err(error) => return Err(error),
-        }
-    }
-}
-
-/// Windows 下循环重试原子替换，并在每次重试前执行 `recheck` 校验。
-#[cfg(windows)]
-pub(in crate::fs) fn replace_windows_checked(
-    tmp: &Path,
-    dest: &Path,
-    mut recheck: impl FnMut() -> io::Result<()>,
-) -> io::Result<()> {
-    let mut tries = 0u64;
-    loop {
-        match std::fs::rename(tmp, dest) {
-            Err(e) if crate::local::is_held_open(&e) => {
-                if dest.is_dir() || tries >= 20 {
-                    return Err(e);
-                }
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(5 * tries));
-                recheck()?;
-            }
-            result => return result,
         }
     }
 }
@@ -838,10 +778,8 @@ pub fn save_bounded(
     write: impl FnOnce(&mut dyn io::Write) -> io::Result<()>,
 ) -> Result<Metadata, SaveError> {
     let (_real_root, real, anchor) = pin_bounded(path, root, allow_git, false)?;
-    save::save_local_bounded(&anchor.path, options, write, |tmp, dest| {
-        let _guard = publication(&real)
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    save::save_local_with(&anchor.path, options, true, write, |tmp, dest| {
+        let _guard = lock_publication(&real);
         #[cfg(unix)]
         anchor.check_parent(&real)?;
         save::check_version(dest, options.expected)?;
@@ -854,7 +792,9 @@ pub fn save_bounded(
         #[cfg(unix)]
         return anchor.replace(tmp);
         #[cfg(windows)]
-        return replace_windows_checked(tmp, dest, || save::check_version(dest, options.expected));
+        return crate::local::replace_file_within(tmp, dest, 20, false, || {
+            save::check_version(dest, options.expected)
+        });
         #[cfg(not(any(unix, windows)))]
         return crate::local::replace_file(tmp, dest);
     })

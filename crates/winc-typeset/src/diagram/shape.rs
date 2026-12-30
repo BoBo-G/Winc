@@ -237,34 +237,3 @@ pub(super) fn draw_shape(shape: Shape, r: Rect, look: Look, out: &mut Vec<Item>)
         }),
     }
 }
-
-/// 从形状中心往 `toward` 的方向，和形状边缘的交点。
-pub(super) fn clip(shape: Shape, r: Rect, toward: (f32, f32)) -> (f32, f32) {
-    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-    let (dx, dy) = (toward.0 - cx, toward.1 - cy);
-    let (hw, hh) = (r.w / 2.0, r.h / 2.0);
-    if dx.abs() < 1e-3 && dy.abs() < 1e-3 {
-        return (cx, cy);
-    }
-    let t = match shape {
-        Shape::Diamond => 1.0 / (dx.abs() / hw + dy.abs() / hh),
-        Shape::Circle | Shape::DoubleCircle | Shape::Start | Shape::End => {
-            hw / (dx * dx + dy * dy).sqrt()
-        }
-        _ => {
-            let tx = if dx.abs() > 1e-3 {
-                hw / dx.abs()
-            } else {
-                f32::MAX
-            };
-            let ty = if dy.abs() > 1e-3 {
-                hh / dy.abs()
-            } else {
-                f32::MAX
-            };
-            tx.min(ty)
-        }
-    };
-    let t = t.min(1.0);
-    (cx + dx * t, cy + dy * t)
-}

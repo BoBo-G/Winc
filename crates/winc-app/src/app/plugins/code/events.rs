@@ -39,6 +39,7 @@ fn vim_state(vim: &Vim) -> Json {
         (_, Some(VisualKind::Char)) => "visual",
         (_, Some(VisualKind::Line)) => "visualLine",
         (_, Some(VisualKind::Block)) => "visualBlock",
+        (Mode::Visual, None) => "visual",
         _ if vim.is_operator_pending() => "operatorPending",
         _ => "normal",
     };
@@ -231,15 +232,17 @@ impl App {
         self.vim_engine().map_or(Json::Null, vim_state)
     }
 
-    /// 当前文本文档或 Vim 层的状态变化时发出 `winc/modeChanged`。
+    /// 当前文本文档或 Vim 层的状态变化时发出 `winc/modeChanged`。焦点在页面的代码框中时没有文档，
+    /// 状态是该代码框的。
     /// 新启动的进程随即收到一次。没有进程时立即返回。
     pub(super) fn code_mode_tick(&mut self) {
         if (self.plugins.as_ref()).is_none_or(|plugins| plugins.code.running.is_empty()) {
             return;
         }
-        let doc = self.editor.active().filter(|doc| text_document(doc));
+        let in_field = self.vim_in_field();
+        let doc = (self.editor.active()).filter(|doc| !in_field && text_document(doc));
         let document = doc.map_or(Json::Null, |doc| Json::Number(doc.id.0 as f64));
-        let vim = if doc.is_some() {
+        let vim = if in_field || doc.is_some() {
             self.code_vim()
         } else {
             Json::Null

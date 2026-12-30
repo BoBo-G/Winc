@@ -24,6 +24,119 @@ pub(super) fn two_repositories(name: &str, dark: bool) -> Option<(App, PathBuf, 
     Some((app, dir.join("a"), dir.join("b")))
 }
 
+/// 暂存区显示其他仓库时，草稿和同名文件的提交仍按仓库分开，直到明确选择一并提交。
+#[test]
+fn showing_staged_files_does_not_share_drafts_or_commit_other_repositories() {
+    let Some((mut app, a, b)) = two_repositories("git-staging-scope", false) else {
+        return;
+    };
+    app.git.commit.set_staging(true);
+    app.run_action(Action::ShowCommit);
+    assert!(app.commit_shows_others());
+    app.git.commit.message.set_text("only a");
+    app.git_switch_repository(1);
+    assert_eq!(app.git.commit.message.text(), "");
+    app.git.commit.message.set_text("only b");
+
+    // 在 b 开始一并提交，切回 a 后修改共用信息。关闭一并提交不能把它记到 a 名下。
+    app.run_commit_button_command(MenuCommand::CommitOtherStaged);
+    app.git_switch_repository(0);
+    assert_eq!(app.git.commit.message.text(), "only b");
+    app.git.commit.message.set_text("both");
+    app.run_commit_button_command(MenuCommand::CommitOtherStaged);
+    assert_eq!(app.git.commit.message.text(), "only a");
+    app.git_switch_repository(1);
+    assert_eq!(app.git.commit.message.text(), "only b");
+    app.git_switch_repository(0);
+
+    app.stage_paths(&[a.join("src/main.rs")], true);
+    paint(&mut app);
+    app.press_commit(CommitTarget::OtherStage(1, 0, true));
+    git_wait(&mut app, |app| !app.git.commit.other_staging_active());
+    assert_eq!(app.commit_scope(), Some(CommitScope::Staged(1)));
+    app.toggle_all_repositories();
+    assert!(!app.commit_shows_others());
+    app.toggle_all_repositories();
+    assert!(app.other_commit_names().is_empty());
+    let before = last_message(&b);
+    app.git_commit();
+    assert_eq!(last_message(&a), "only a");
+    assert_eq!(last_message(&b), before);
+
+    app.run_commit_button_command(MenuCommand::CommitOtherStaged);
+    assert_eq!(app.other_commit_names(), ["b"]);
+    // 打开确认框时仅 b 有暂存内容。等待确认时 a 的暂存区发生变化，不能自动扩大提交范围。
+    app.confirm_commit_and_sync();
+    app.stage_paths(&[a.join("src/new.rs")], true);
+    press_alert(&mut app, 0);
+    assert_eq!(last_message(&a), "only a");
+    assert_eq!(last_message(&b), before);
+    assert_eq!(
+        app.commit_scope(),
+        Some(CommitScope::StagedIn {
+            files: 2,
+            repositories: 2
+        })
+    );
+    assert_eq!(app.git.commit.message.text(), "both");
+    app.git_switch_repository(1);
+    app.git_commit();
+    assert_eq!(last_message(&a), "both");
+    assert_eq!(last_message(&b), "both");
+
+    // 提交后共用信息已清空。隐藏其他仓库仍能恢复 b 的单独草稿，a 已提交的草稿不会重现。
+    app.toggle_all_repositories();
+    assert_eq!(app.git.commit.message.text(), "only b");
+    app.git_switch_repository(0);
+    assert_eq!(app.git.commit.message.text(), "");
+    app.git_switch_repository(1);
+    assert_eq!(app.git.commit.message.text(), "only b");
+    let _ = std::fs::remove_dir_all(a.parent().unwrap());
+}
+
+/// 只有子仓库参与时，不得把当前仓库之前的本地提交推送到上游。
+#[test]
+fn commit_and_push_excludes_the_unstaged_repository() {
+    let Some((mut app, a, b)) = two_repositories("git-staging-push-scope", false) else {
+        return;
+    };
+    let remotes = search_folder("git-staging-push-remotes");
+    let remote_a = remotes.join("a.git");
+    let remote_b = remotes.join("b.git");
+    for (repo, remote) in [(&a, &remote_a), (&b, &remote_b)] {
+        git_in(
+            &remotes,
+            &[
+                "clone",
+                "--bare",
+                repo.to_str().unwrap(),
+                remote.to_str().unwrap(),
+            ],
+        );
+        git_in(repo, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git_in(repo, &["push", "-u", "origin", "HEAD"]);
+    }
+    let before = last_message(&remote_a);
+    git_in(&a, &["commit", "--allow-empty", "-m", "stay local"]);
+    app.git.commit.set_staging(true);
+    app.run_action(Action::ShowCommit);
+    app.git_refresh();
+    app.run_commit_button_command(MenuCommand::CommitOtherStaged);
+    paint(&mut app);
+    app.press_commit(CommitTarget::OtherStage(1, 0, true));
+    git_wait(&mut app, |app| !app.git.commit.other_staging_active());
+    app.git.commit.message.set_text("push b");
+    app.confirm_commit_and_push();
+    press_alert(&mut app, 0);
+    git_wait(&mut app, |app| {
+        !app.git.commit.busy && app.git.branch.running.is_none()
+    });
+    assert_eq!(last_message(&remote_b), "push b");
+    assert_eq!(last_message(&remote_a), before);
+    std::fs::remove_dir_all(remotes).unwrap();
+    std::fs::remove_dir_all(a.parent().unwrap()).unwrap();
+}
+
 /// 勾选式下其他仓库的文件有勾选框，默认不勾；勾上的文件随当前仓库的一起提交，各自提交到所在
 /// 的仓库，用同一条提交信息。点勾选框不切换仓库。
 #[test]
@@ -35,16 +148,7 @@ fn checked_files_of_other_repositories_are_committed_alongside() {
     paint(&mut app);
     assert_eq!(app.other_group_state(1, None), None);
     assert_eq!(app.other_checked_count(), 0);
-    let subject = |repo: &Path| {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(["log", "-1", "--format=%s"])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).trim().to_owned()
-    };
-    let before = subject(&b);
+    let before = last_message(&b);
 
     // 勾上另一个仓库改过的文件：仓库的勾选框成为部分勾选，当前仓库不变，按钮的文件数加一。
     let hit = |app: &App, t: CommitTarget| app.hits.commit.iter().find(|(_, h)| *h == t).unwrap().0;
@@ -69,9 +173,9 @@ fn checked_files_of_other_repositories_are_committed_alongside() {
 
     app.git.commit.message.set_text("两个仓库一起提交");
     app.git_commit();
-    assert_eq!(subject(&a), "两个仓库一起提交");
-    assert_eq!(subject(&b), "两个仓库一起提交");
-    assert_ne!(before, subject(&b));
+    assert_eq!(last_message(&a), "两个仓库一起提交");
+    assert_eq!(last_message(&b), "两个仓库一起提交");
+    assert_ne!(before, last_message(&b));
     assert_eq!(app.other_checked_count(), 0);
 
     // 没勾的文件留在另一个仓库里，没有被提交。
@@ -150,16 +254,7 @@ fn staging_a_selection_in_another_repository_keeps_the_current_index() {
     right_click(&mut app, last);
     app.run_menu_command(MenuCommand::CommitCheck(true));
     git_wait(&mut app, |app| !app.git.commit.other_staging_active());
-    let staged = |root: &Path| {
-        let output = Command::new(git_program())
-            .arg("-C")
-            .arg(root)
-            .args(["diff", "--cached", "--name-only"])
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        String::from_utf8(output.stdout).unwrap()
-    };
+    let staged = |root: &Path| git_output(root, &["diff", "--cached", "--name-only"]);
     assert_eq!(
         staged(&b).lines().collect::<Vec<_>>(),
         ["src/main.rs", "src/new.rs"]

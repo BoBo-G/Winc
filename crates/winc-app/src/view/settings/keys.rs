@@ -25,9 +25,14 @@ pub(super) fn draw(app: &mut App, frame: &mut Frame<'_>, body: Rect) -> Option<R
     let shown = (keys.max_scroll() > 0.0).then_some(keys.list);
     let look = app.scrollbar_look(ScrollArea::Settings, page, app.settings.scroll, shown);
     let mut parts = Vec::new();
-    frame.within(keys.list, |frame| {
+    let reset_tip = frame.within(keys.list, |frame| {
         draw_list(app, frame, &keys, look, &mut parts)
     });
+    if let Some(anchor) = reset_tip
+        && app.settings_tips_visible()
+    {
+        super::super::tooltip::draw_field_tip(app, frame, anchor, t!("settings-keys-reset"));
+    }
     app.hits.keys_parts = parts;
     caret
 }
@@ -105,14 +110,14 @@ pub(super) fn outline(frame: &mut Frame<'_>, color: Color, rect: Rect) {
 
 /// 绘制快捷键的分组列表：每组上方有小标题，组内一行一个命令，名称之后以淡色说明在哪种上下文
 /// 可用、是否改过，右侧是键帽；`look` 是滚动条滑块的显示状态。绘制出的链接、按钮和 × 的位置
-/// 记入 `parts`。
+/// 记入 `parts`。返回悬停的恢复图标的提示位置，在列表裁剪结束后再画提示。
 fn draw_list(
     app: &App,
     frame: &mut Frame<'_>,
     keys: &KeysLayout,
     look: ThumbLook,
     parts: &mut Vec<(Rect, SettingsPart)>,
-) {
+) -> Option<Rect> {
     let p = &*app.palette;
     let list = keys.list;
 
@@ -129,7 +134,7 @@ fn draw_list(
             t!("settings-keys-no-match")
         };
         ui_text(frame, app, row.x, row, message, p.text_dim, list);
-        return;
+        return None;
     }
 
     for &(rect, title) in &keys.headings {
@@ -142,6 +147,7 @@ fn draw_list(
         frame.rect_clipped(line, 0.0, p.separator, list);
     }
 
+    let mut reset_tip = None;
     let editing = app.settings.key_edit.as_ref();
     for (rect, row) in keys.rows() {
         if rect.bottom() < list.y || rect.y > list.bottom() {
@@ -191,20 +197,27 @@ fn draw_list(
         let top = Rect::new(rect.x, rect.y, rect.w, KEYS_ROW);
         let mut right = draw_keys(app, frame, top, &row.keys, hovered, list);
         if hovered {
-            let mut links = Vec::new();
             if !fixed {
-                links.push((t!("settings-keys-edit"), SettingsPart::KeyEdit(id)));
+                let part = SettingsPart::KeyEdit(id);
+                let link = draw_link(app, frame, top, right, t!("settings-keys-edit"), part, list);
+                parts.push((link, part));
+                right = link.x - 4.0;
             }
-            if app.row_customized(id) {
-                links.push((t!("settings-keys-reset"), SettingsPart::KeyReset(id)));
+            if changed.is_some() {
+                let part = SettingsPart::KeyReset(id);
+                let y = (top.y + (top.h - BUTTON_SMALL) / 2.0).round();
+                let area = Rect::new(right - BUTTON_SMALL, y, BUTTON_SMALL, BUTTON_SMALL);
+                if super::title::draw_reset_icon(app, frame, area, list, part, false) {
+                    reset_tip = Some(super::title::tip_anchor(top, area));
+                }
+                parts.push((area, part));
+                right = area.x - 4.0;
             }
             // 被 Vim 占用、列在「快捷键冲突」中的键：链到它的那一行。
             let listed = |c: &char| app.settings.listed.vim_keys.contains(c);
             if let Some(c) = app.vim_taken_key(&row.keys).filter(listed) {
-                links.push((t!("settings-keys-vim"), SettingsPart::KeyVim(id, c)));
-            }
-            for (label, part) in links {
-                let link = draw_link(app, frame, top, right, label, part, list);
+                let part = SettingsPart::KeyVim(id, c);
+                let link = draw_link(app, frame, top, right, t!("settings-keys-vim"), part, list);
                 parts.push((link, part));
                 right = link.x - 4.0;
             }
@@ -216,6 +229,7 @@ fn draw_list(
         let color = look.color(p.scrollbar, p.scrollbar_active);
         frame.rounded(thumb, 2.0, color);
     }
+    reset_tip
 }
 
 /// 键帽和文字链接的高度。
@@ -425,11 +439,12 @@ fn draw_edit_controls(
         right = button.x - 8.0;
     }
 
-    // 第三行：操作说明，或者新键与其他命令冲突时的说明。
+    // 第三行：操作说明、冲突提示或更窄范围内优先执行的命令。
     let third = line(KEYS_ROW + 38.0, KEYS_EDIT_H - KEYS_ROW - 38.0 - 4.0);
-    let conflicts = app.key_edit_conflict_names();
+    let matched = edit.matches(&winc_keymap::current());
+    let conflicts = app.key_edit_conflict_names(&matched.conflicts);
     let (message, color) = match edit.recorded {
-        Some(keys) if app.key_edit_takes_typing() => {
+        Some(keys) if edit.takes_typing() => {
             let key = keys_label(keys);
             (t!("settings-keys-takes-typing", key = key), p.warning)
         }
@@ -441,6 +456,26 @@ fn draw_edit_controls(
             let key = keys_label(keys);
             (
                 t!("settings-keys-conflict", key = key, names = names),
+                p.warning,
+            )
+        }
+        Some(keys) if !matched.priorities.is_empty() => {
+            let key = keys_label(keys);
+            let names: Vec<_> = matched
+                .priorities
+                .into_iter()
+                .filter_map(|(action, when)| {
+                    let scope = when.note()?;
+                    Some(t!(
+                        "settings-keys-scoped-command",
+                        name = action.title(),
+                        scope = scope
+                    ))
+                })
+                .collect();
+            let names = names.join(t!("workspace-list-separator"));
+            (
+                t!("settings-keys-priority", key = key, names = names),
                 p.warning,
             )
         }

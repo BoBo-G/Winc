@@ -101,7 +101,6 @@ impl App {
         if self.config.sticky_scroll == Some(false) {
             return Vec::new();
         }
-        let max = self.sticky_max();
         let tab_width = self.editor.active_tab_width();
         let Some(doc) = self
             .editor
@@ -114,6 +113,12 @@ impl App {
         // 同一个行号会重复，因此之后去重。
         let scroll = doc.scroll_line.max(0.0);
         let first = scroll.floor() as usize;
+        // 末行滚到顶部时，固定行及其点击区域不能遮住末行。
+        let remaining = doc.row_count().saturating_sub(scroll.ceil() as usize);
+        let max = self.sticky_max().min(remaining.saturating_sub(1));
+        if max == 0 {
+            return Vec::new();
+        }
         let mut rows: Vec<usize> = doc
             .folds()
             .segments(first, max + 1, doc.text().line_count())
@@ -196,7 +201,7 @@ impl App {
         let editor = self.layout.editor;
         if !self.active_shows_text()
             || !editor.contains(x, y)
-            || x >= editor.right() - SCROLLBAR_HIT
+            || x >= editor.right() - self.layout.scrollbar_hit()
             || self.layout.search.contains(x, y)
         {
             return None;

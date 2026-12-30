@@ -557,8 +557,8 @@ fn the_server_is_uploaded_once_and_started_from_the_upload_directory() {
     assert_eq!(std::fs::read_dir(home.join("0af3")).unwrap().count(), 1);
     remote::disconnect(&target);
 
-    // 上传目录中的其他内容：旧版本的程序、带有其他文件的版本目录、名字不是摘要的目录和文件。
-    for old in ["aaaa", "bbbb", "notes"] {
+    // 带有其他文件的版本目录、名字不是摘要的目录和文件都要保留。
+    for old in ["bbbb", "notes"] {
         std::fs::create_dir(home.join(old)).unwrap();
         std::fs::write(home.join(old).join("winc-server"), "old").unwrap();
     }
@@ -584,7 +584,15 @@ fn the_server_is_uploaded_once_and_started_from_the_upload_directory() {
     assert!(std::fs::read(&installed).unwrap() == program);
     // 等服务进程退出：它还在运行时程序文件不能改写。
     connection.close();
-    // 已有的程序残缺（字节数不符）：重新上传后仍然启动。
+    // 看起来像旧版本的目录链接不能让清理越过上传目录。
+    let outside = dir.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("winc-server"), "keep").unwrap();
+    std::fs::write(outside.join(gone), "keep").unwrap();
+    std::os::unix::fs::symlink(&outside, home.join("dead")).unwrap();
+    // 只有旧摘要下有同样大小的可执行程序，本版只剩残缺文件，必须重新上传到本版目录。
+    std::fs::create_dir(home.join("aaaa")).unwrap();
+    std::fs::rename(&installed, home.join("aaaa/winc-server")).unwrap();
     std::fs::write(&installed, "damaged").unwrap();
     std::fs::set_permissions(&installed, PermissionsExt::from_mode(0o700)).unwrap();
     drop(Connection::deploy(bootstrap(&deploy), &deploy, &remote::Abort::default()).unwrap());
@@ -598,7 +606,8 @@ fn the_server_is_uploaded_once_and_started_from_the_upload_directory() {
         names.sort();
         names
     };
-    assert_eq!(names(&home), ["0af3", "bbbb", "notes", "readme"]);
+    assert_eq!(names(&home), ["0af3", "bbbb", "dead", "notes", "readme"]);
+    assert_eq!(names(&outside), ["winc-server", gone]);
     assert_eq!(
         names(&home.join("0af3")),
         ["winc-server".to_owned(), running]
@@ -711,16 +720,34 @@ fn a_connection_that_cannot_start_the_server_reports_why() {
 
 #[test]
 fn a_connection_that_ends_unexpectedly_is_reported_once() {
+    use std::io::Read;
+    use std::process::Stdio;
+
     let target = Target::new("ended").unwrap();
-    let server = Command::new(env!("CARGO_BIN_EXE_winc-server"));
-    let connection = Connection::spawn(server).unwrap();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_winc-server"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let connection =
+        Connection::over(server.stdout.take().unwrap(), server.stdin.take().unwrap()).unwrap();
     let (sender, ended) = std::sync::mpsc::channel();
     connection.on_close(move || sender.send(()).unwrap());
     remote::register(target.clone(), connection);
     assert!(remote::is_connected(&target));
 
-    // 对端被强制结束（命令的父进程就是服务进程）：通知一次，此后该目标不再算已连接，请求立即失败。
-    let killed = run(&virtual_path(&target, b"/"), &sh("kill -9 $PPID")).unwrap_err();
+    // 收到首字节后，命令仍在等输入。由测试进程终止服务，避免发信号的命令先正常返回。
+    let mut pending = remote::spawn(
+        &virtual_path(&target, b"/"),
+        &sh("printf x; exec cat").keep_stdin(),
+    )
+    .unwrap();
+    let mut byte = [0];
+    pending.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, *b"x");
+    server.kill().unwrap();
+    server.wait().unwrap();
+    let killed = pending.read(&mut byte).unwrap_err();
     assert_eq!(killed.kind(), io::ErrorKind::BrokenPipe);
     ended.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(!remote::is_connected(&target));

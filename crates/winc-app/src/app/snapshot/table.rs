@@ -234,6 +234,46 @@ fn cell_center(app: &App, row: usize, column: usize) -> (f32, f32) {
 }
 
 #[test]
+fn copied_cell_text_tracks_the_sheet_and_ignores_soft_wraps() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("销售.xlsx");
+    std::fs::write(&path, workbook(4, "202612290001")).unwrap();
+    let mut app = app_with(&path, false);
+    app.wait_for_tables();
+    let drag = |app: &mut App, from: (f32, f32), to: (f32, f32)| {
+        app.on_mouse_move(from.0, from.1);
+        app.on_mouse_down(MouseButton::Left);
+        app.on_mouse_move(to.0, to.1);
+        app.on_mouse_up(MouseButton::Left);
+        app.copy(false);
+    };
+
+    // 从右向左拖选编号的末四位；切表后同一位置不再沿用原来的字节偏移。
+    app.select_table_sheet(1);
+    paint(&mut app);
+    let row = app.preview.table_layout.cell_line((0, 0)).unwrap().bounds;
+    let y = row.y + row.h * 0.5;
+    let font = cpui_render::Font::ui(app.fonts.ui);
+    let x = row.x + app.fonts().measure(font, "20261229");
+    drag(&mut app, (row.right(), y), (x, y));
+    assert_eq!(app.clipboard.copied.as_deref(), Some("0001"));
+    app.select_table_sheet(0);
+    app.copy(false);
+    assert_eq!(app.clipboard.copied.as_deref(), Some("城市"));
+
+    // 合并格的卡片中选择前两行，排版折行不写入剪贴板。
+    paint(&mut app);
+    let at = cell_center(&app, 1, 2);
+    click(&mut app, at);
+    paint(&mut app);
+    let row = app.preview.table_layout.card_first;
+    let end = app.preview.table_layout.card_lines.as_ref().unwrap().1[1].end;
+    drag(&mut app, (row.x, row.y), (row.right(), row.y + row.h * 1.5));
+    let copied = app.clipboard.copied.as_deref().unwrap();
+    assert_eq!(copied, &"第一段很长的说明文字，".repeat(60)[..end]);
+}
+
+#[test]
 fn cells_are_selected_copied_and_merged_cells_read_in_full() {
     use winit::keyboard::NamedKey::*;
 

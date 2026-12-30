@@ -49,6 +49,11 @@ pub enum EditKind {
     /// 连续删除（退格、向后删除，无选区）：删除的文字首尾相接、不跨行时可以和上一次合并成一个
     /// 撤销单元。
     Deleting,
+    /// 复制整行，重做时按同一方向复制行内的折叠块。
+    CopyLines {
+        /// 副本是否放在原行下方。
+        down: bool,
+    },
     /// 其他编辑，各自是独立的撤销单元。
     Other,
     /// 整体换成了另一份文本：事务不记录修改的文字，撤销、重做时由调用方换回自己保存的文本（见
@@ -63,6 +68,8 @@ pub struct Transaction {
     pub changes: Vec<Change>,
     /// 操作前的选区。
     pub before: Selection,
+    /// 撤销时是否保留零宽选区。文本对象内部为空时，端点相同的选区不代表普通光标。
+    keep_empty_before: bool,
     /// 操作后的选区。
     pub after: Selection,
     /// 多光标编辑时，操作前主选区以外的其余选区（按位置排序）；单光标时为空。
@@ -90,6 +97,7 @@ impl Transaction {
             changes,
             before,
             after,
+            keep_empty_before: false,
             extra_before: Vec::new(),
             extra_after: Vec::new(),
             kind,
@@ -109,7 +117,7 @@ impl Transaction {
     }
 
     /// 是整体替换（[`EditKind::Replaced`]）时返回版本号。
-    fn replaced_version(&self) -> Option<u64> {
+    pub fn replaced_version(&self) -> Option<u64> {
         (self.kind == EditKind::Replaced).then_some(self.version)
     }
 
@@ -1343,7 +1351,7 @@ pub fn copy_line_block(
         }],
         selection,
         after,
-        EditKind::Other,
+        EditKind::CopyLines { down },
     )
 }
 

@@ -2,6 +2,47 @@
 
 use super::*;
 
+impl App {
+    /// 在两次运行中复用请求标识和序号，让旧应答先进入新进程的应答箱。
+    #[cfg(unix)]
+    pub(in crate::app) fn check_late_reply(&mut self, plugin: &str, id: Json) {
+        let start = |app: &mut App, value| {
+            let process = app.code_process_mut(plugin).unwrap();
+            process.jobs.push(Job {
+                request: None,
+                token: 1,
+                run: true,
+                stage: None,
+                cancel: Cancel::default(),
+            });
+            Reply {
+                page_save: false,
+                token: 1,
+                generation: process.generation,
+                receipt: Receipt::default(),
+                id: id.clone(),
+                method: "winc/run",
+                result: Ok(Payload::File(Json::Number(value))),
+            }
+        };
+        let late = start(self, 1.0);
+        self.code_fake_stop(plugin);
+        self.code_fake_start(plugin, "python3 main.py");
+        let fresh = start(self, 2.0);
+        assert_ne!(late.generation, fresh.generation);
+        let process = self.code_process_mut(plugin).unwrap();
+        process.replies.push(late);
+        process.replies.push(fresh);
+        self.code_wake(plugin);
+        assert!(self.code_fake_sent(plugin).is_empty());
+        self.code_wake(plugin);
+        assert_eq!(
+            self.code_fake_sent(plugin),
+            [messages::response(id, Json::Number(2.0))]
+        );
+    }
+}
+
 #[test]
 fn pending_write_cannot_replace_a_moved_dirty_page() {
     let dir = tempfile::tempdir().unwrap();
@@ -19,8 +60,8 @@ fn pending_write_cannot_replace_a_moved_dirty_page() {
         .open_page_tab(plugin, "grid", Some(&from), "grid")
         .unwrap();
     app.page_dirty(plugin, "grid", tab, true, (None, None), None);
-    let pending = PageFile::write(&app, plugin, &to, None, Instant::now()).unwrap();
-    let unrelated = PageFile::write(&app, plugin, &other, None, Instant::now()).unwrap();
+    let pending = PageFile::write(&mut app, plugin, &to, None, Instant::now(), None).unwrap();
+    let unrelated = PageFile::write(&mut app, plugin, &other, None, Instant::now(), None).unwrap();
     std::fs::rename(&from, &to).unwrap();
     app.page_files_moved(&from, &to);
     assert_eq!(app.plugin_page_file(tab), Some(to.as_path()));
@@ -70,10 +111,11 @@ fn moved_source_revokes_an_issued_save_as() {
         .unwrap()
         .as_str()
         .unwrap();
-    let pending = PageFile::write(&app, plugin, &copy, Some(token), Instant::now()).unwrap();
+    let pending =
+        PageFile::write(&mut app, plugin, &copy, Some(token), Instant::now(), None).unwrap();
     let destination = fs::Destination::rename(&from, moved.clone(), false).unwrap();
     app.renamed_on_disk(&from, &destination);
-    assert!(PageFile::write(&app, plugin, &copy, Some(token), Instant::now()).is_err());
+    assert!(PageFile::write(&mut app, plugin, &copy, Some(token), Instant::now(), None).is_err());
     let access = fs::FileAccess {
         root: None,
         limit: 1024,
@@ -165,7 +207,8 @@ fn a_deleted_dirty_page_can_recreate_only_a_missing_file() {
             .unwrap()
             .as_str()
             .unwrap();
-        let pending = PageFile::write(&app, plugin, &file, Some(token), Instant::now()).unwrap();
+        let pending =
+            PageFile::write(&mut app, plugin, &file, Some(token), Instant::now(), None).unwrap();
         let result = pending.bytes(&file, Some(b"edited\n"), &access);
         assert_eq!(result.is_err(), replaced);
         let expected: &[u8] = if replaced { b"external\n" } else { b"edited\n" };
@@ -246,7 +289,7 @@ fn ordinary_writes_cannot_overwrite_a_completed_save() {
         .unwrap()
         .bytes(&path, None, &access)
         .unwrap();
-    let ordinary = PageFile::write(&app, plugin, &path, None, Instant::now()).unwrap();
+    let ordinary = PageFile::write(&mut app, plugin, &path, None, Instant::now(), None).unwrap();
     let transfers = Transfers::default();
     let part = |page: &PageFile, offset| {
         transfers.part(
@@ -267,7 +310,7 @@ fn ordinary_writes_cannot_overwrite_a_completed_save() {
         .get("saveToken")
         .unwrap()
         .as_str();
-    let owner = PageFile::write(&app, plugin, &path, token, Instant::now()).unwrap();
+    let owner = PageFile::write(&mut app, plugin, &path, token, Instant::now(), None).unwrap();
     owner.bytes(&path, Some(b"saved"), &access).unwrap();
     app.page_reply(
         plugin,
@@ -280,7 +323,7 @@ fn ordinary_writes_cannot_overwrite_a_completed_save() {
         ordinary.bytes(&path, Some(b"late"), &access).unwrap_err().0,
         CONFLICT
     );
-    let later = PageFile::write(&app, plugin, &path, None, Instant::now()).unwrap();
+    let later = PageFile::write(&mut app, plugin, &path, None, Instant::now(), None).unwrap();
     assert_eq!(part(&later, 1).unwrap_err().0, CONFLICT);
     assert_eq!(fs::read(&path).unwrap(), b"saved");
     later.bytes(&path, Some(b"fresh"), &access).unwrap();
@@ -296,7 +339,8 @@ fn ordinary_writes_publish_in_order_across_a_chunked_transfer() {
         .join("write-order");
     let mut app = App::for_test(Editor::default(), Config::default());
     app.plugins = Some(Box::default());
-    let request = || PageFile::write(&app, "acme.a", &path, None, Instant::now()).unwrap();
+    let request =
+        |app: &mut App| PageFile::write(app, "acme.a", &path, None, Instant::now(), None).unwrap();
     let access = || fs::FileAccess {
         root: None,
         limit: 1024,
@@ -307,9 +351,9 @@ fn ordinary_writes_publish_in_order_across_a_chunked_transfer() {
     let transfers = Transfers::default();
     let chunk = |offset| Chunk { offset, length: 2 };
     transfers
-        .part(&path, Some(b"a"), chunk(0), &request(), &access())
+        .part(&path, Some(b"a"), chunk(0), &request(&mut app), &access())
         .unwrap();
-    let next = request();
+    let next = request(&mut app);
     Writes::default().changed(&path);
     std::thread::scope(|scope| {
         let (started, ready) = std::sync::mpsc::channel();
@@ -326,7 +370,7 @@ fn ordinary_writes_publish_in_order_across_a_chunked_transfer() {
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         transfers
-            .part(&path, Some(b"b"), chunk(1), &request(), &access())
+            .part(&path, Some(b"b"), chunk(1), &request(&mut app), &access())
             .unwrap();
     });
     assert_eq!(fs::read(&path).unwrap(), b"last");
@@ -357,13 +401,13 @@ fn expired_or_foreign_page_save_cannot_write() {
         .get("saveToken")
         .unwrap()
         .as_str();
-    let write = |app: &App, plugin: &str, file: &Path, token| {
-        PageFile::write(app, plugin, file, token, Instant::now())
+    let write = |app: &mut App, plugin: &str, file: &Path, token| {
+        PageFile::write(app, plugin, file, token, Instant::now(), None)
     };
-    assert!(write(&app, "acme.b", &dest, token).is_err());
-    assert!(write(&app, plugin, &path, token).is_err());
-    assert!(write(&app, plugin, &dest, None).is_err());
-    let pending = write(&app, plugin, &dest, token).unwrap();
+    assert!(write(&mut app, "acme.b", &dest, token).is_err());
+    assert!(write(&mut app, plugin, &path, token).is_err());
+    assert!(write(&mut app, plugin, &dest, None).is_err());
+    let pending = write(&mut app, plugin, &dest, token).unwrap();
     app.page_save_tick(pending.save.as_ref().unwrap().until);
     let access = fs::FileAccess {
         root: None,
@@ -374,10 +418,35 @@ fn expired_or_foreign_page_save_cannot_write() {
     };
     assert!(pending.bytes(&dest, Some(b"late"), &access).is_err());
     fs::create_new(&dest, b"other").unwrap();
-    assert!(write(&app, plugin, &dest, token).is_err());
-    assert!(write(&app, plugin, &path, None).is_err());
-    assert!(write(&app, plugin, &dest, None).is_ok());
+    assert!(write(&mut app, plugin, &dest, token).is_err());
+    assert!(write(&mut app, plugin, &path, None).is_err());
+    assert!(write(&mut app, plugin, &dest, None).is_ok());
     assert_eq!(fs::read(&dest).unwrap(), b"other");
+
+    // 有自行写入权限的插件选择宿主保存后，缺少首块的写入不能靠成功应答清除修改。
+    app.code_fake_grants(plugin, &[Permission::AllFiles]);
+    app.save_page(tab, None, None);
+    let save = Json::parse(&app.code_fake_sent(plugin).pop().unwrap()).unwrap();
+    let token = save
+        .get("params")
+        .unwrap()
+        .get("saveToken")
+        .unwrap()
+        .as_str();
+    let chunk = Chunk {
+        offset: 1,
+        length: 2,
+    };
+    let page =
+        PageFile::write(&mut app, plugin, &path, token, Instant::now(), Some(chunk)).unwrap();
+    assert!(
+        Transfers::default()
+            .part(&path, Some(b"x"), chunk, &page, &access)
+            .is_err()
+    );
+    let id = save.get("id").unwrap().as_number().unwrap() as u64;
+    app.page_reply(plugin, id, true, Instant::now());
+    assert!(app.editor.document(tab).unwrap().is_dirty());
 }
 
 /// 同类请求允许同时达到 `MAX_JOBS`，仅在待发应答达到 `REPLY_BYTES` 时才因积压返回 `-32005`。

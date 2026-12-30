@@ -21,6 +21,8 @@ pub(crate) struct RunningCommand {
     pub(crate) title: String,
     /// 命令是否声明在终端中运行，因终端模块关闭而在后台运行。
     pub(crate) terminal: bool,
+    /// 这次运行正在生成预览产物的 LaTeX 主文件。
+    pub(in crate::app) latex_root: Option<Arc<Path>>,
     /// 取消这次运行的句柄。
     cancel: Cancel,
     /// 运行途中读到、尚未写入输出记录的输出。
@@ -59,6 +61,7 @@ impl Running {
         title: &str,
         terminal: bool,
         live: LiveOutput,
+        latex_root: Option<Arc<Path>>,
     ) -> (u64, Cancel) {
         self.next += 1;
         let cancel = Cancel::default();
@@ -68,6 +71,7 @@ impl Running {
             command: command.to_owned(),
             title: title.to_owned(),
             terminal,
+            latex_root,
             cancel: cancel.clone(),
             live,
             saved: self.saving.clone(),

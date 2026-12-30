@@ -24,7 +24,6 @@ fn language(id: &str) -> &'static Language {
 }
 
 /// 创建 `PATH` 依次为 `bin` 和系统目录的 `Formatter`（模拟工具的脚本里要用 `tr`、`cat`）。
-#[cfg_attr(not(unix), allow(dead_code))] // 只有 Unix 上的测试用到
 fn formatter(bin: &Path) -> Formatter {
     let path = std::env::join_paths([bin, Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
     Formatter::with_vars(vec![
@@ -113,9 +112,15 @@ fn a_tool_that_rewrites_its_file_gets_a_copy_and_its_report_is_not_the_result() 
     let formatter = formatter(&bin);
 
     // 改写文件后在标准输出里打印提示：结果取改写后的内容，原文件不变。
-    let rewrite = "printf 'a = 1\\n' > \"$1\"; echo \"Processing $1\"";
+    let rewrite = "printf 'a = 1\\n' > \"$3\"; echo \"Processing $3\"";
     fake_tool(&bin, "inplace", rewrite);
-    let result = format(&formatter, &file, "inplace {file}", text).unwrap();
+    let result = format(
+        &formatter,
+        &file,
+        "inplace --write --single-quote {file}",
+        text,
+    )
+    .unwrap();
     assert_eq!(result, "a = 1\n");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
 
@@ -123,7 +128,62 @@ fn a_tool_that_rewrites_its_file_gets_a_copy_and_its_report_is_not_the_result() 
     fake_tool(&bin, "report", "echo \"Processed $1 in 0.1 seconds\"");
     let result = format(&formatter, &file, "report {file}", text).unwrap();
     assert_eq!(result, text);
+    // 报告与原文含有相同的词，不能依赖词重合度区分原地改写和宽度选项。
+    fake_tool(&bin, "width", "printf 'a = 1\nb = 2\nc = 3\n'");
+    assert_eq!(
+        format(&formatter, &file, "width -w {file}", text).unwrap(),
+        text
+    );
+    assert_eq!(
+        format(&formatter, &file, "width -w 80 {file}", text).unwrap(),
+        "a = 1\nb = 2\nc = 3\n"
+    );
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_successful_exit_does_not_validate_partial_formatter_input() {
+    let dir = scratch("partial-input");
+    let file = dir.join("a.py");
+    // 输入超过管道容量。工具只复制第一个字节，成功退出时仍有内容未写入。
+    let text = "a = 1\n".repeat(200_000);
+    std::fs::write(&file, &text).unwrap();
+    let formatter = formatter(&dir);
+    let large = LargeText::open(std::fs::File::open(&file).unwrap()).unwrap();
+    let run_large = |command| {
+        let job = LargeJob {
+            plan: Plan::new(language("python"), &file, None, Some(command)).unwrap(),
+            text: large.try_clone().unwrap(),
+            line_ending: LineEnding::Lf,
+            timeout: TOOL_TIMEOUT,
+        };
+        formatter.run_large(job, &Cancel::default())
+    };
+    let errors = |command| {
+        [
+            format(&formatter, &file, command, &text).err(),
+            run_large(command).err(),
+        ]
+    };
+    for error in errors("dd bs=1 count=1") {
+        assert!(
+            matches!(&error, Some(FormatError::Failed(msg)) if msg.contains("已忽略输出")),
+            "{error:?}"
+        );
+    }
+    // 工具拒绝输入后退出时保留工具的错误，避免管道关闭的提示掩盖原因。
+    for error in errors("sh -c 'echo invalid >&2; exit 7'") {
+        assert!(
+            matches!(&error, Some(FormatError::Tool { output, .. })
+            if output.contains("invalid") && output.contains("退出码 7")),
+            "{error:?}"
+        );
+    }
+
+    // 读取副本时允许工具关闭标准输入，副本未变化且仅打印处理情况。
+    assert!(run_large("sh -c 'echo ok' _ {file}").unwrap().is_none());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
 }
 
 #[cfg(unix)] // 用不带扩展名的脚本冒充工具；Windows 上程序要带 PATHEXT 中的扩展名
@@ -207,6 +267,92 @@ fn failures_leave_the_text_alone_and_say_why() {
     assert_eq!(format(&formatter, &file, "noisy", "x\n").unwrap(), "y\n");
 }
 
+#[test]
+fn a_remote_formatter_never_falls_back_to_a_local_working_directory() {
+    let target = crate::test_util::loopback("formatter-cwd");
+    let local = scratch("formatter-cwd");
+    let root = winc_backend::virtual_path(&target, &winc_backend::host_path::wire(&local));
+    let file = root.join("missing").join("a.py");
+    let plan = Plan::new(language("python"), &file, Some(&root), Some("./fmt")).unwrap();
+    let formatter = formatter(&local);
+    let build = || formatter.build_command(&plan, Path::new("fmt"), None, None, &[]);
+    // 文件目录不存在时，可以使用同一主机上的上级目录。
+    let (command, _) = build().unwrap();
+    assert_eq!(command.get_current_dir(), Some(root.as_path()));
+
+    // 已定位程序、尚未启动时断连，不能用本机目录运行远端命令。
+    winc_backend::remote::disconnect(&target);
+    assert!(matches!(build(), Err(FormatError::Failed(_))));
+}
+
+#[test]
+fn rust_edition_inherits_from_the_remote_workspace_only() {
+    let target = crate::test_util::loopback("formatter-edition");
+    let root = scratch("formatter-edition");
+    let member = root.join("member");
+    std::fs::create_dir(&member).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[workspace.package]\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nedition.workspace = true\n",
+    )
+    .unwrap();
+    let dir = winc_backend::virtual_path(&target, &winc_backend::host_path::wire(&member));
+    assert_eq!(tools::rust_edition(&dir).as_deref(), Some("2024"));
+    assert_eq!(
+        tools::same_host_ancestors(&dir).last(),
+        Some(winc_backend::virtual_path(&target, b"/").as_path())
+    );
+    winc_backend::remote::disconnect(&target);
+}
+
+#[test]
+fn only_prettier_presets_use_document_language_and_indentation() {
+    let root = scratch("prettier");
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"devDependencies":{"prettier":"3"}}"#,
+    )
+    .unwrap();
+    let formatter = formatter(&root);
+    let args = |file: &Path, command| {
+        let mut plan = Plan::new(language("json"), file, Some(&root), command).unwrap();
+        plan.set_indent(Indent::Spaces(4), 2);
+        let (_, args) = formatter
+            .build_command(&plan, Path::new("prettier"), None, None, &[])
+            .unwrap();
+        args
+    };
+    let file = root.join("jsontext");
+    let mut expected = vec![
+        OsString::from("--stdin-filepath"),
+        file.as_os_str().to_owned(),
+    ];
+    assert_eq!(
+        args(&file, Some("./prettier --stdin-filepath {file}")),
+        expected
+    );
+    expected.extend([
+        OsString::from("--config-precedence=file-override"),
+        OsString::from("--parser=json"),
+        OsString::from("--tab-width=4"),
+        OsString::from("--use-tabs=false"),
+    ]);
+    assert_eq!(args(&file, None), expected);
+    assert_eq!(
+        args(&file, Some("prettier --stdin-filepath {file}")),
+        expected
+    );
+
+    // Winc 将 JSON5 归在 JSON 下，保留扩展名交由 Prettier 选择对应的解析器。
+    let named = args(&root.join("a.json5"), None);
+    assert!(!named.contains(&OsString::from("--parser=json")));
+}
+
 #[cfg(unix)] // 用不带扩展名的脚本冒充工具；Windows 上程序要带 PATHEXT 中的扩展名
 #[test]
 fn plans_prefer_the_projects_own_programs() {
@@ -275,7 +421,11 @@ fn plans_prefer_the_projects_own_programs() {
 fn only_tools_that_can_format_part_of_a_file_are_restricted() {
     let dir = scratch("range");
     let bin = dir.join("bin");
-    fake_tool(&bin, "clang-format", "printf '%s ' \"$@\"; echo");
+    fake_tool(
+        &bin,
+        "clang-format",
+        "cat >/dev/null; printf '%s ' \"$@\"; echo",
+    );
     let formatter = formatter(&bin);
     let file = dir.join("a.c");
     let text = Rope::from_str("int a;\nint b;\nint c;\n");
@@ -435,7 +585,7 @@ fn eslint_fixes_come_from_its_json_results() {
     let dir = scratch("fix-eslint");
     let bin = dir.join("bin");
     let formatter = formatter(&bin);
-    let file = dir.join("a.js");
+    let file = dir.join("a");
     let fix = |text: &str| {
         let command = "eslint --stdin --stdin-filename {file} --fix-dry-run --format json";
         let job = Job {
@@ -454,11 +604,15 @@ fn eslint_fixes_come_from_its_json_results() {
         formatter.run(job, &Cancel::default())
     };
 
+    // ESLint 按原文件名匹配项目规则，不能给无后缀文件补上 .js。
     // 已修复，但仍有无法自动修复的问题（退出码 1）：使用 `output`。
     fake_tool(
         &bin,
         "eslint",
-        r#"cat >/dev/null; printf '[{"filePath":"a.js","messages":[{"ruleId":"no-undef","severity":2}],"output":"let a = 1;\\n"}]'; exit 1"#,
+        r#"[ "$3" = "$WINC_FILE" ] && [ "${3##*/}" = a ] || exit 2
+cat >/dev/null
+printf '[{"filePath":"a","messages":[{"ruleId":"no-undef","severity":2}],"output":"let a = 1;\\n"}]'
+exit 1"#,
     );
     let fixed = fix("var a = 1;\n").unwrap();
     assert_eq!((fixed.lines, fixed.tool.as_str()), (1, "eslint"));
@@ -468,7 +622,7 @@ fn eslint_fixes_come_from_its_json_results() {
     fake_tool(
         &bin,
         "eslint",
-        r#"cat >/dev/null; printf '[{"filePath":"a.js","messages":[]}]'"#,
+        r#"cat >/dev/null; printf '[{"filePath":"a","messages":[]}]'"#,
     );
     assert!(fix("let a = 1;\n").unwrap().changes.is_empty());
 
@@ -526,4 +680,19 @@ fn markdown_selection_uses_fragment_instead_of_prettier_range_args() {
         .unwrap();
     assert!(!out.changes.is_empty());
     assert_eq!(out.changes[0].inserted, "| a | b |\n");
+}
+
+#[test]
+fn json_budget_counts_all_selections_and_detects_bad_input() {
+    use crate::DocumentId;
+    use winc_core::transform::{JsonError, JsonLayout};
+
+    let mut doc = Document::from_text(DocumentId(1), "[ 1 ]\n[ \"中\" ]\n[1,]");
+    doc.set_selections(vec![Selection::new(0, 5), Selection::new(6, 13)], 1);
+    assert_eq!(doc.json_output_bytes(JsonLayout::Compact), Ok(10));
+    doc.add_selection(Selection::new(14, 18));
+    assert_eq!(
+        doc.json_output_bytes(JsonLayout::Compact),
+        Err(JsonError::Invalid(17))
+    );
 }

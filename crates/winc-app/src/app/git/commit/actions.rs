@@ -4,7 +4,7 @@ mod push;
 
 use std::sync::PoisonError;
 
-use winc_editor::git::{Change, Git};
+use winc_editor::git::{Change, CommitOptions, Git};
 use winc_i18n::t;
 
 use super::picks::{PartialFile, discarded_content};
@@ -28,6 +28,14 @@ pub(crate) enum RollbackTo {
 ///
 /// 短于状态栏提示的显示时长，足以让用户确认提交已完成。
 pub(in crate::app) const COMMITTED_SHOWN: Duration = Duration::from_millis(1600);
+
+/// 只在当前仓库的提交状态中有效，切换仓库时与提交状态一起清空。
+pub(super) struct CommitTargets {
+    head: Option<Head>,
+    own: bool,
+    others: Vec<(PathBuf, Option<Head>)>,
+    scope: Option<CommitScope>,
+}
 
 impl App {
     /// 提交并推送：可以提交时用提示框询问，写明提交多少文件、推到哪个分支；不能提交时由提交的入口
@@ -54,31 +62,50 @@ impl App {
 
     /// 「提交并推送」（`sync` 为假）或「提交并同步」的询问。
     fn confirm_commit_then(&mut self, sync: bool) {
-        if self.commit_follow_up_blocked() {
+        if self.git.commit.pending() || self.commit_follow_up_blocked() {
             return;
         }
-        let ready = !self.git.commit.busy
-            && (self.git.status.as_ref())
-                .is_some_and(|status| self.commit_blocker(status).is_none());
-        if !ready {
-            self.git_commit_then(sync);
+        let Some(status) = self.git.status.as_ref() else {
+            return;
+        };
+        if let Some(reason) = self.commit_blocker(status) {
+            if self.git.commit.message_unwritten() {
+                self.set_focus(Focus::CommitMessage);
+            }
+            self.flash(reason);
             return;
         }
-        let branch = self
-            .git
-            .branches
-            .iter()
-            .find(|b| b.current)
-            .map(|b| b.name.clone());
-        let count = self.commit_scope().map(|scope| match scope {
+        let branch = match &status.head {
+            Some(Head::Branch(name)) => Some(name.as_str()),
+            _ => None,
+        };
+        let targets = self.commit_targets(status);
+        let count = targets.scope.map(|scope| match scope {
             CommitScope::Staged(count) | CommitScope::All(count) => count,
+            CommitScope::StagedIn { files, .. } => files,
             CommitScope::Nothing => 0,
         });
         // 说明里写明了要暂存全部更改时，确认以后不再另行询问。
-        let stages = branch.is_some() && matches!(self.commit_scope(), Some(CommitScope::All(_)));
+        let stages = branch.is_some() && matches!(targets.scope, Some(CommitScope::All(_)));
+        // 其他仓库只推送、不拉取。提示和实际提交核对同一组仓库。
+        let others = self.other_commit_names_for(targets.others.iter().map(|(root, _)| root));
+        let names = others.join(t!("common-list-separator"));
+        let only_others = !targets.own;
+        let sync = sync && !only_others;
         let detail = match (count, branch) {
+            (Some(count), _) if only_others => {
+                t!(
+                    "git-commit-push-only-others",
+                    count = count,
+                    names = names.as_str()
+                )
+            }
             (Some(count), Some(branch)) => {
-                let branch = branch.as_str();
+                let count = if others.is_empty() {
+                    count
+                } else {
+                    self.git.commit.current_commit_count(status)
+                };
                 match (stages, sync) {
                     (false, false) => t!(
                         "git-commit-push-confirm-scope",
@@ -106,11 +133,9 @@ impl App {
             _ => t!("git-commit-push-confirm-detail").to_owned(),
         };
         // 一并提交的其他仓库也会推送出去：写明是哪几个。
-        let others = self.other_commit_names();
-        let detail = match others.is_empty() {
+        let detail = match others.is_empty() || only_others {
             true => detail,
             false => {
-                let names = others.join(t!("common-list-separator"));
                 let extra = t!(
                     "git-commit-push-others",
                     count = others.len(),
@@ -133,35 +158,97 @@ impl App {
             AlertButton::new(button),
             AlertButton::cancel(t!("common-cancel")),
         ];
-        self.show_alert(message, &detail, buttons, None, move |choice, _| {
-            (choice == 0).then_some(match sync {
-                false => UserEvent::GitCommitAndPush(stages),
-                true => UserEvent::GitCommitAndSync(stages),
-            })
-        });
+        if self.show_alert(message, &detail, buttons, None, |choice, _| {
+            Some(UserEvent::GitCommitPushConfirmed(choice == 0))
+        }) {
+            let commit = &mut self.git.commit;
+            commit.targets = Some(targets);
+            commit.sync_after = sync;
+            if stages {
+                commit.stage_all = StageAll::Agreed;
+            }
+        }
     }
 
-    /// 提交暂存区的内容；没有暂存任何内容时先暂存全部更改（见 [`App::stage_all_first`]）。
-    ///
-    /// 没写提交信息、没有可以提交的内容时在状态栏说明，不提交。冲突已解决（不再有冲突标记）的
-    /// 文件随提交加入暂存区。
-    pub(in crate::app) fn git_commit(&mut self) {
-        if self.git.commit.into.is_some() && self.commit_follow_up_blocked() {
+    pub(in crate::app) fn commit_push_confirmed(&mut self, ok: bool) {
+        if !ok || self.commit_follow_up_blocked() {
+            self.git.commit.cancel_commit_attempt();
             return;
         }
-        // 这是一次新的、不推送的提交；已有提交在进行或等待时不改它的意图。
-        if !self.git.commit.pending() {
-            self.git.commit.drop_push_intent();
-        }
+        self.git.commit.push_after = self.git.commit.into.is_none();
         self.git_commit_resumed();
+    }
+
+    fn commit_targets(&self, status: &Status) -> CommitTargets {
+        let mut others = Vec::new();
+        let counts = self.count_other_commits(|root, other| {
+            others.push((root.to_path_buf(), other.head.clone()));
+        });
+        CommitTargets {
+            head: status.head.clone(),
+            own: others.is_empty() || self.git.commit.current_commit_count(status) > 0,
+            others,
+            scope: self.commit_scope_for(status, counts),
+        }
+    }
+
+    /// 最终以实际要交给 Git 的仓库为准，不能在确认之后追加刚刚读到的仓库。
+    pub(super) fn commit_targets_changed<'a>(
+        &mut self,
+        own: bool,
+        others: impl Iterator<Item = &'a Path>,
+    ) -> bool {
+        let changed = self.git.commit.targets.take().is_none_or(|expected| {
+            expected.own != own
+                || !others.eq(expected.others.iter().map(|(root, _)| root.as_path()))
+        });
+        if changed {
+            self.flash(t!("git-commit-target-changed"));
+        }
+        changed
+    }
+
+    /// 开始一次普通提交，不改写正在进行或等待中的提交意图。
+    pub(in crate::app) fn git_commit(&mut self) {
+        if self.git.commit.pending()
+            || (self.git.commit.into.is_some() && self.commit_follow_up_blocked())
+        {
+            return;
+        }
+        let Some(status) = self.git.status.as_ref() else {
+            return;
+        };
+        self.git.commit.cancel_commit_attempt();
+        self.git.commit.targets = Some(self.commit_targets(status));
+        self.try_commit();
     }
 
     /// 开始或继续进行提交（暂存写完、整理或检查做完之后），「提交以后推送」的意图保留；
     /// 提交没有开始、也没有在等待时放弃该意图。
     pub(super) fn git_commit_resumed(&mut self) {
+        let (Some(targets), Some(status)) = (&self.git.commit.targets, &self.git.status) else {
+            self.git.commit.cancel_commit_attempt();
+            return;
+        };
+        // 确认或等待期间有仓库改变，须在保存、格式化或写入暂存区之前停止。
+        let current = self.commit_targets(status);
+        if current.own != targets.own
+            || current.others != targets.others
+            || (targets.own && current.head != targets.head)
+            || (matches!(current.scope, Some(CommitScope::All(_)))
+                && !matches!(targets.scope, Some(CommitScope::All(_))))
+        {
+            self.git.commit.cancel_commit_attempt();
+            self.flash(t!("git-commit-target-changed"));
+            return;
+        }
+        self.try_commit();
+    }
+
+    fn try_commit(&mut self) {
         self.commit_attempt();
         if !self.git.commit.pending() {
-            self.git.commit.drop_push_intent();
+            self.git.commit.cancel_commit_attempt();
         }
     }
 
@@ -183,9 +270,6 @@ impl App {
         if self.reformat_first() || self.check_todo_first() {
             return;
         }
-        if !self.git.commit.staging() {
-            return self.git_commit_picked();
-        }
         let message = self.git.commit.commit_message();
         let Some(status) = self.git.status.as_ref() else {
             return;
@@ -196,15 +280,14 @@ impl App {
             self.set_focus(Focus::CommitMessage);
             return;
         }
+        if !self.git.commit.staging() {
+            return self.git_commit_picked(message, rebasing);
+        }
         let amend = self.git.commit.amend;
         let scope = CommitScope::of(status);
         // 修改上次提交、合并或变基暂停时只动当前仓库。
         let held = amend || status.operation.is_some();
-        let others = if held {
-            Vec::new()
-        } else {
-            self.other_staged_roots()
-        };
+        let others = self.other_commit_roots();
         let conflicted: Vec<PathBuf> = (status.entries.iter())
             .filter(|e| e.conflicted())
             .map(|e| e.path.clone())
@@ -212,6 +295,9 @@ impl App {
         let own = held || !conflicted.is_empty() || matches!(scope, CommitScope::Staged(_));
         if !own && others.is_empty() {
             self.flash(t!("git-commit-nothing-staged"));
+            return;
+        }
+        if self.commit_targets_changed(own, others.iter().map(PathBuf::as_path)) {
             return;
         }
         // 冲突的文件先保存：下面检查的是磁盘上的内容。
@@ -238,40 +324,96 @@ impl App {
             });
             return;
         }
-        let options = winc_editor::git::CommitOptions {
-            amend,
-            sign_off: self.commit_signs_off(),
-            no_verify: self.git.commit.no_verify,
+        let others = others.into_iter().map(|root| (root, Vec::new())).collect();
+        self.submit_commits(
+            message,
+            own.then_some(conflicted),
+            others,
+            |git, root, (message, options), conflicts| {
+                super::picks::stage_resolved(git, root, conflicts)?;
+                git.commit_with(root, message, options)
+            },
+        );
+    }
+
+    /// 暂存区和勾选式只在各仓库的写入方式上有区别。当前仓库优先，失败时说明已经写入的仓库。
+    pub(super) fn submit_commits<T: Send + 'static>(
+        &mut self,
+        message: String,
+        own: Option<T>,
+        others: Vec<(PathBuf, T)>,
+        write: impl Fn(&Git, &Path, (&str, CommitOptions), &T) -> Result<String, String>
+        + Send
+        + 'static,
+    ) {
+        let Some(current) = self.git.root.clone() else {
+            return;
         };
-        let committed: Vec<PathBuf> = others.iter().map(|(root, _)| root.clone()).collect();
+        let committed: Vec<_> = others.iter().map(|(path, _)| path.clone()).collect();
         self.git.commit.others_left = self.others_left(&committed);
         self.git.commit.committed_with = committed;
-        let sender = self.git.commit.results.0.clone();
-        self.git.commit.busy = true;
-        self.git.commit.stage_all = StageAll::Unasked;
-        self.git.commit.unmarked_agreed.clear();
-        let pushes = self.git.commit.push_after;
+        let shared = self.commit_shares_draft();
+        let commit = &mut self.git.commit;
+        let plans: Vec<_> = own
+            .map(|plan| (current.clone(), plan))
+            .into_iter()
+            .chain(others)
+            .map(|(root, plan)| {
+                let options = CommitOptions {
+                    amend: commit.amend && root == current,
+                    sign_off: self.state.sign_off_repos.contains(&root),
+                    no_verify: commit.no_verify,
+                };
+                (root, plan, options)
+            })
+            .collect();
+        let sender = commit.results.0.clone();
+        let pushes = commit.push_after;
+        let view_id = commit.view_id;
+        commit.busy = true;
+        commit.stage_all = StageAll::Unasked;
+        commit.unmarked_agreed.clear();
         self.run_git_job(move |git, root| {
-            // 先提交当前仓库，再依次提交其他仓库暂存的内容；其中一个失败就停下，已经提交的保留。
             let result = git.and_then(|git| {
-                let mut done = super::others::CommittedIn::default();
-                if own {
-                    super::picks::stage_resolved(git, root, &conflicted)?;
-                    done.add(root, git.commit_with(root, &message, options)?);
-                }
-                for (other, sign_off) in &others {
-                    let options = winc_editor::git::CommitOptions {
-                        amend: false,
-                        sign_off: *sign_off,
-                        ..options
+                let mut completed = Vec::new();
+                let mut first = None;
+                for (repo, plan, options) in &plans {
+                    // 嵌套仓库被移除后 git 会沿目录向上查找，不能让父仓库接收本次写入。
+                    let result = if winc_editor::git::is_repository(repo) {
+                        write(git, repo, (&message, *options), plan)
+                    } else {
+                        Err(t!("git-not-a-repository").to_owned())
                     };
-                    let oid = git.commit_with(other, &message, options);
-                    done.add(other, oid.map_err(|error| done.failed(other, &error))?);
+                    let oid = result.map_err(|error| {
+                        let name = winc_editor::display_name(repo);
+                        if completed.is_empty() {
+                            return if repo == root {
+                                error
+                            } else {
+                                format!("{name}: {error}")
+                            };
+                        }
+                        let done = completed.join(t!("common-list-separator"));
+                        t!(
+                            "git-commit-partial",
+                            done = done,
+                            name = name,
+                            error = error
+                        )
+                    })?;
+                    first.get_or_insert_with(|| (repo.clone(), oid));
+                    completed.push(winc_editor::display_name(repo).into_owned());
                 }
-                Ok(done.first.unwrap_or_default())
+                first.ok_or_else(|| t!("git-commit-target-changed").to_owned())
             });
-            let root = root.to_path_buf();
-            let _ = sender.send(Outcome::Committed(result, message, root, pushes));
+            let _ = sender.send(Outcome::Committed {
+                result,
+                message,
+                root: root.to_owned(),
+                view_id,
+                shared,
+                pushes,
+            });
         });
     }
 
@@ -680,21 +822,35 @@ impl App {
                         commit.message.set_caret(message.len(), false);
                     }
                 }
-                Outcome::Committed(result, message, root, pushes) => {
-                    // 提交的时候已经换到了别的仓库：只说一声结果，不推送（会推到现在这个仓库），
-                    // 现在这个仓库的提交视图除带过来的提交信息外不动（换的时候已经清过，见
-                    // `reset_commit_view`）。
-                    if self.git.root.as_deref() != Some(root.as_path()) {
-                        let name = winc_editor::display_name(&root);
+                Outcome::Committed {
+                    result,
+                    message,
+                    root,
+                    view_id,
+                    shared,
+                    pushes,
+                } => {
+                    let same_root = self.git.root.as_ref() == Some(&root);
+                    let current = same_root && self.git.commit.view_id == view_id;
+                    if result.is_ok() {
+                        // 单仓和共用草稿可能恰好写了相同的信息。只清掉提交时那份仍未改动的草稿。
+                        let shown = shared == self.commit_shares_draft() && (shared || same_root);
+                        if !shown {
+                            self.git
+                                .commit
+                                .forget_draft((!shared).then(|| root.clone()), &message);
+                        } else if (current || !self.git.commit.busy)
+                            && self.git.commit.commit_message() == message
+                        {
+                            self.git.commit.message.remember();
+                            self.git.commit.message.set_text("");
+                        }
+                    }
+                    // 切走后即使又回到同一路径，也不能结束新提交或触发它的推送。
+                    if !current {
                         match result {
-                            Ok(oid) => {
-                                self.git.commit.forget_draft(&root, &message);
-                                // 多仓库时换仓库带着提交信息：已经提交的清掉。
-                                if self.commit_shows_others()
-                                    && self.git.commit.commit_message() == message
-                                {
-                                    self.git.commit.message.set_text("");
-                                }
+                            Ok((first, oid)) => {
+                                let name = winc_editor::display_name(&first);
                                 if pushes {
                                     let text = t!("git-commit-not-pushed-in", name = name);
                                     self.notify(NoticeKind::Warning, text);
@@ -703,6 +859,7 @@ impl App {
                                 }
                             }
                             Err(e) => {
+                                let name = winc_editor::display_name(&root);
                                 let message = t!("git-commit-failed-in", name = name, error = e);
                                 let action = self.git_trust_action(Some(&root));
                                 let action = action.unwrap_or(NoticeAction::GitOutput);
@@ -713,7 +870,9 @@ impl App {
                     }
                     self.git.commit.busy = false;
                     match result {
-                        Ok(oid) => {
+                        Ok((first, oid)) => {
+                            // 当前仓库参与时总是第一个提交。只提交了其他仓库时，不能推送当前分支。
+                            let own = first == root;
                             // 一并提交了的其他仓库：清掉它们的勾选，重读状态。没有一并提交的勾选
                             // 留着，并说明一声。
                             let others = self.git.commit.committed_with.clone();
@@ -722,12 +881,7 @@ impl App {
                                 self.clear_committed_checks();
                                 self.git_read_summaries();
                             }
-                            // 提交期间用户又改了信息，就留着改过的，不清空。
                             self.remember_commit_message(&message);
-                            if self.git.commit.commit_message() == message {
-                                self.git.commit.message.remember();
-                                self.git.commit.message.set_text("");
-                            }
                             self.git.commit.template_used();
                             // 拣选、还原的其余提交再次中断时，重新填入那次中断的提交信息。
                             self.git.commit.prefilled = None;
@@ -742,13 +896,15 @@ impl App {
                             let sync = std::mem::take(&mut self.git.commit.sync_after);
                             let push_after = std::mem::take(&mut self.git.commit.push_after);
                             if push_after {
-                                match self.push_intent() {
+                                let intent = if own { self.push_intent() } else { None };
+                                match intent {
                                     Some(PushIntent::Push) if sync => {
                                         self.run_git_sync_with(others, false)
                                     }
                                     Some(intent) => self.run_push_with(intent, others),
-                                    // 当前仓库没有远程，已经说明：只推送其他仓库。
+                                    // 当前仓库未参与或没有远程，只推送其他仓库。
                                     None if !others.is_empty() => {
+                                        let dir = others[0].clone();
                                         let what = t!("git-op-push").into();
                                         let push = move |git: &Git, _: &Path, declined: &_| {
                                             let failed = push::push_others(git, &others, declined);
@@ -759,7 +915,7 @@ impl App {
                                                 }
                                             }
                                         };
-                                        self.git_operate_declinable(root.clone(), what, push)
+                                        self.git_operate_declinable(dir, what, push)
                                     }
                                     None => {}
                                 }
@@ -773,7 +929,9 @@ impl App {
                                 let partial =
                                     std::mem::take(&mut self.git.commit.committed_partial);
                                 self.git.commit.picks.committed(&committed, &partial);
-                                self.git.commit.own_head = Some(oid.clone());
+                                if own {
+                                    self.git.commit.own_head = Some(oid.clone());
+                                }
                                 self.git.commit.restore_other_checks();
                             } else {
                                 self.git.commit.reset_checks();
@@ -798,11 +956,6 @@ impl App {
                             }
                             if blocked && pushes {
                                 self.notify(NoticeKind::Warning, t!("git-commit-not-pushed"));
-                            } else if pushes && !push_after {
-                                // 提交期间换过仓库又换回来，推送的打算已随状态清掉。
-                                let name = winc_editor::display_name(&root);
-                                let text = t!("git-commit-not-pushed-in", name = name);
-                                self.notify(NoticeKind::Warning, text);
                             } else if blocked && folds {
                                 self.notify(NoticeKind::Warning, t!("git-commit-not-folded"));
                             }
@@ -812,7 +965,7 @@ impl App {
                         }
                         Err(e) => {
                             self.git.commit.committed_paths.clear();
-                            self.git.commit.drop_push_intent();
+                            self.git.commit.cancel_commit_attempt();
                             self.git.commit.committed_with.clear();
                             self.git.commit.others_left = 0;
                             let action = self.git_trust_action(Some(&root));
@@ -911,6 +1064,7 @@ impl App {
     pub(in crate::app::git) fn reset_commit_view(&mut self) {
         let old = std::mem::take(&mut self.git.commit);
         self.git.commit.results = old.results;
+        self.git.commit.view_id = old.view_id + 1;
         // 查看储藏、提交的请求序号延续下去：此前仓库仍在进行的请求结束时按序号丢弃。
         self.git.commit.peek_request = old.peek_request;
         self.git.commit.flat = old.flat;

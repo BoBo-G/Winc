@@ -380,6 +380,7 @@ impl Action {
             ToggleBreakpoint => t!("cmd-toggle-breakpoint"),
             ShowDebugPanel => t!("cmd-show-debug-panel"),
             ClearTerminal => t!("cmd-clear-terminal"),
+            TerminalRecentDirs => t!("cmd-terminal-recent-dirs"),
             TerminalCopy => t!("cmd-terminal-copy"),
             TerminalPaste => t!("cmd-terminal-paste"),
             NewTerminal => t!("cmd-new-terminal"),

@@ -31,3 +31,35 @@ fn save_defaults_fill_in_what_editorconfig_leaves_unset() {
     assert_eq!(tidied("b.py", "a = \nb"), "a = \nb");
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn save_checks_only_the_ranges_in_the_matching_alternative() {
+    let dir = crate::test_util::scratch("editorconfig-range-alternatives");
+    fs::write(
+        dir.join(".editorconfig"),
+        "root = true\n[*]\ntrim_trailing_whitespace = true\n\
+         [{README,chapter{1..3},appendix{4..6}}.md]\ntrim_trailing_whitespace = false\n",
+    )
+    .unwrap();
+    for (name, preserve) in [
+        ("README.md", true),
+        ("chapter2.md", true),
+        ("appendix5.md", true),
+        ("chapter5.md", false),
+        ("appendix2.md", false),
+    ] {
+        let path = dir.join(name);
+        let original = "first  \nsecond\n";
+        fs::write(&path, original).unwrap();
+        let mut doc = crate::Document::open(crate::DocumentId(1), path.clone()).unwrap();
+        doc.tidy_for_save(None, false, SaveDefaults::default());
+        doc.save().unwrap();
+        let expected = if preserve {
+            original
+        } else {
+            "first\nsecond\n"
+        };
+        assert_eq!(fs::read_to_string(path).unwrap(), expected, "{name}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

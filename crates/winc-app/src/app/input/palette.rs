@@ -283,6 +283,9 @@ impl App {
                 if page.preview.is_some() && !self.matches_preview(plugin, &page.id) {
                     continue;
                 }
+                if page.project_files.is_some() && self.plugin_view_of(plugin, &page.id).is_none() {
+                    continue;
+                }
                 let title = t!(
                     "settings-plugin-page-palette",
                     name = code.name.as_ref(),

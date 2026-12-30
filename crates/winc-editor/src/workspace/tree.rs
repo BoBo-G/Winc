@@ -529,8 +529,43 @@ impl Workspace {
         self.apply_scan(listing)
     }
 
+    /// 可见目录是否都已收起。隐藏的根目录、合并行的上级目录不参与判断。
+    pub fn all_collapsed(&self) -> bool {
+        let mut any = false;
+        // 同级目录排在文件之前。遇到首个文件时，要么只有顶层目录，要么已遇到展开的上级。
+        for row in self
+            .rows
+            .iter()
+            .take_while(|row| row.kind == EntryKind::Dir)
+        {
+            if row.expanded {
+                return false;
+            }
+            any |= !row.symlink;
+        }
+        any
+    }
+
+    /// 一次展开后台找出的各级目录。过滤期间的操作只改当前结果，不写入普通目录的展开状态。
+    pub fn expand_all(&mut self, dirs: Vec<PathBuf>) {
+        if self.filter.is_empty() {
+            self.expanded.extend(dirs);
+        } else {
+            for open in self.filter_folds.values_mut() {
+                *open = true;
+            }
+            for row in &self.rows {
+                if row.kind == EntryKind::Dir && !row.symlink {
+                    self.filter_folds.insert(row.path.clone(), true);
+                }
+            }
+        }
+        self.rebuild();
+    }
+
     /// 折叠全部目录；单目录工作区保留根目录展开，多目录工作区连同顶层目录一并折叠。
     pub fn collapse_all(&mut self) {
+        self.missing.reveal = None;
         if !self.filter.is_empty() {
             self.collapse_filtered(0..self.rows.len());
         } else if self.extra.is_empty() {
@@ -1068,21 +1103,12 @@ fn flatten(
     }
 }
 
-/// 在工作区 `root` 里的目录 `dir` 中新建文件（内容为 `contents`）或目录 `name`，返回其路径；规则见
-/// [`Workspace::create`]。
-///
-/// 只访问磁盘、不改文件树，可以在后台线程上调用；完成后把路径交给 [`Workspace::created`]。
+/// 校验文件树中输入的相对名称，返回目录内的新条目路径。
 ///
 /// # Errors
 ///
-/// 同 [`Workspace::create`]。
-pub fn create_at(
-    root: &Path,
-    dir: &Path,
-    name: &str,
-    kind: EntryKind,
-    contents: &[u8],
-) -> io::Result<PathBuf> {
+/// 名字无效或路径超出指定目录时返回错误。
+pub fn new_entry_path(root: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
     let name = name.trim().trim_matches('/');
     let invalid = name.is_empty()
         || name
@@ -1105,6 +1131,25 @@ pub fn create_at(
         ));
     }
 
+    Ok(path)
+}
+
+/// 在工作区 `root` 里的目录 `dir` 中新建文件（内容为 `contents`）或目录 `name`，返回其路径；规则见
+/// [`Workspace::create`]。
+///
+/// 只访问磁盘、不改文件树，可以在后台线程上调用；完成后把路径交给 [`Workspace::created`]。
+///
+/// # Errors
+///
+/// 同 [`Workspace::create`]。
+pub fn create_at(
+    root: &Path,
+    dir: &Path,
+    name: &str,
+    kind: EntryKind,
+    contents: &[u8],
+) -> io::Result<PathBuf> {
+    let path = new_entry_path(root, dir, name)?;
     if winc_backend::fs::exists(&path) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -1204,12 +1249,7 @@ pub fn rename_at(
         ));
     }
 
-    let resolve = crate::document::lsp::followed_under(path);
-    if case_only {
-        rename_case(path, target, resolve)
-    } else {
-        Destination::rename(path, target, resolve)
-    }
+    move_entry(path, target, case_only)
 }
 
 /// 把 `path` 移动到工作区 `root` 里的目录 `dir` 中，名字不变，返回新路径；规则见
@@ -1243,13 +1283,25 @@ pub fn move_at(root: &Path, path: &Path, dir: &Path) -> io::Result<winc_backend:
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, message));
     }
 
-    let resolve = crate::document::lsp::followed_under(path);
-    winc_backend::fs::Destination::rename(path, target, resolve).map_err(|error| {
+    move_entry(path, target, false).map_err(|error| {
         if error.kind() == io::ErrorKind::CrossesDevices {
             return io::Error::new(error.kind(), t!("workspace-tree-move-across-disks"));
         }
         error
     })
+}
+
+fn move_entry(
+    path: &Path,
+    target: PathBuf,
+    case_only: bool,
+) -> io::Result<winc_backend::fs::Destination> {
+    let resolve = winc_backend::is_remote(path) && crate::document::lsp::followed_under(path);
+    if case_only {
+        rename_case(path, target, resolve)
+    } else {
+        winc_backend::fs::Destination::rename(path, target, resolve)
+    }
 }
 
 /// 只改大小写的改名：先改成同一目录下的临时名字，再改成 `target`。
@@ -1267,7 +1319,7 @@ fn rename_case(
         .map(|n| n.to_string_lossy())
         .unwrap_or_default();
     let temp = path.with_file_name(format!(".{name}.{}.rename", std::process::id()));
-    winc_backend::fs::rename(path, &temp)?;
+    let first = winc_backend::fs::Destination::rename(path, temp.clone(), false)?;
     let renamed = if occupied(&target) {
         Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -1276,10 +1328,20 @@ fn rename_case(
     } else {
         winc_backend::fs::Destination::rename(&temp, target, resolve)
     };
-    if renamed.is_err() {
+    let mut moved = renamed.inspect_err(|_| {
         let _ = winc_backend::fs::rename(&temp, path);
-    }
-    renamed
+    })?;
+    // 两次操作之间发生的改写不能被当成改名本身引起的时间变化。
+    moved.previous_change = first.previous_change.filter(|_| {
+        first.resolved.is_some_and(|(_, middle)| {
+            middle.changed == moved.previous_change
+                && moved
+                    .resolved
+                    .as_ref()
+                    .is_some_and(|(_, after)| middle.identity == after.identity)
+        })
+    });
+    Ok(moved)
 }
 
 /// 是否 `path` 上已有任何条目。
@@ -1347,14 +1409,14 @@ pub(super) fn free_name(dir: &Path, name: &Path) -> PathBuf {
 /// 是否两个路径指向磁盘上的同一项：不区分大小写的文件系统上，`a` 和 `A` 就是同一项。
 ///
 /// 区分大小写的文件系统上它们是两个文件，把其中一个改成另一个的名字会覆盖对方。没有
-/// 设备号和文件号可比时只比较名字，只有大小写不同就返回 `true`，由 [`rename_case`] 再确认。
+/// 文件标识可比时只比较名字，只有大小写不同就返回 `true`，由 [`rename_case`] 再确认。
 fn same_entry(a: &Path, b: &Path) -> bool {
     let metadata = winc_backend::fs::symlink_metadata;
     let (Ok(x), Ok(y)) = (metadata(a), metadata(b)) else {
         return false;
     };
-    if let (Some(x), Some(y)) = (x.unix, y.unix) {
-        return (x.dev, x.ino) == (y.dev, y.ino);
+    if let (Some(x), Some(y)) = (x.identity, y.identity) {
+        return x == y;
     }
     let lower = |p: &Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
     a.parent() == b.parent() && lower(a) == lower(b)

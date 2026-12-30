@@ -3,9 +3,8 @@
 //! 每个连接目标至多一个连接，登记在进程级的表中，[`fs`](crate::fs) 中的函数遇到虚拟路径时按
 //! 目标取用。连接是一个子进程（通常是 `ssh`）的标准输入输出，对端是服务进程（[`serve`]）。
 //!
-//! 请求是同步的：发出后等待应答。同一连接上可以同时有多个请求，各自等待自己的应答。会等待
-//! 网络的调用不能发生在界面线程上，见 [`forbid_blocking`]。除文件操作外，还可以在远端运行
-//! 命令，见 [`exec`]。
+//! 同一连接允许多个同步请求，各自等待应答。界面线程不得等待网络，见 [`forbid_blocking`]。
+//! 除文件操作外，还可以在远端运行命令，见 [`exec`]。
 
 mod deploy;
 mod docker;
@@ -14,6 +13,7 @@ mod forward;
 mod host;
 mod registry;
 mod running;
+mod schedule;
 mod server;
 mod session;
 mod terminal;
@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 pub use deploy::{Abort, ConnectError, Deploy, Program, Stage, encode_powershell};
 pub use docker::{Container, list_containers, set_docker_environment};
+pub use files::save_unconfirmed;
 pub use forward::{
     Origin, PortForward, forward_manual, forward_port, is_loopback, open_port, port_forwards,
     stop_port_forward, stop_port_forwards,
@@ -47,7 +48,8 @@ pub use registry::{
     disconnect_all, is_connected, is_save_overdue, is_stalled, probe_after_resume, register,
     requests,
 };
-pub use running::{Feed, Running, Stopper, spawn};
+pub use running::{Feed, Running, Stopper, spawn, with_listing};
+pub use schedule::{read_window, with_read_window};
 #[cfg(feature = "test-support")]
 pub use server::{Builtin, register_builtin};
 pub use server::{answer_from_server, serve, set_askpass_display};
@@ -55,6 +57,7 @@ pub use session::Session;
 #[cfg(unix)]
 pub use terminal::serve_terminal;
 pub use terminal::{TerminalInput, TerminalSize, open_terminal};
+pub use wire::FILES;
 pub(crate) use wire::MAX_READ;
 use wire::{Frame, Reader, Writer, kind};
 
@@ -86,6 +89,8 @@ struct Link {
     /// 写请求的一端；连接中断后为 `None`。
     output: Mutex<Option<BufWriter<Box<dyn Write + Send>>>>,
     waiting: Mutex<Waiting>,
+    writes: schedule::Turns,
+    reads: std::sync::OnceLock<Arc<schedule::Reads>>,
     queued: std::sync::OnceLock<mpsc::SyncSender<session::Pending>>,
     login_env: std::sync::OnceLock<Vec<(String, String)>>,
     /// 承载连接的子进程；连接建立在其他字节流上时（见 [`Connection::over`]）没有。
@@ -173,6 +178,9 @@ impl Link {
         if self.closed() {
             return Err(unavailable(Unavailable::Lost));
         }
+        let _turn = self
+            .writes
+            .acquire(schedule::bulk_frame(kind, payload.len()));
         let mut output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(output) = output.as_mut() else {
             return Err(unavailable(Unavailable::Lost));
@@ -187,6 +195,11 @@ impl Link {
         id: u32,
         payload: &[u8],
     ) -> io::Result<()> {
+        // 排队期间可能已经断连。另一帧占用写锁时 close 无法取走输出端，
+        // 所以拿到锁并不代表还能继续发送（尤其是提交保存的 SAVE_END）。
+        if self.closed() {
+            return Err(unavailable(Unavailable::Lost));
+        }
         let writing = || self.writing.lock().unwrap_or_else(PoisonError::into_inner);
         *writing() = Some(Instant::now());
         let result =
@@ -362,6 +375,9 @@ impl Link {
             // 丢弃发送端，等待中的线程从接收端得到「已断开」。
             waiting.replies.clear();
         }
+        if let Some(reads) = self.reads.get() {
+            reads.wake();
+        }
         self.close_output();
     }
 
@@ -424,7 +440,7 @@ impl Connection {
         child: Option<Child>,
     ) -> io::Result<Self> {
         let connection = Self::attach(input, output, child);
-        connection.hello()?;
+        connection.hello(None)?;
         Ok(connection)
     }
 
@@ -439,6 +455,8 @@ impl Connection {
             serial: NEXT.fetch_add(1, Ordering::Relaxed),
             output: Mutex::new(Some(BufWriter::new(Box::new(output)))),
             waiting: Mutex::default(),
+            writes: Default::default(),
+            reads: Default::default(),
             queued: Default::default(),
             login_env: Default::default(),
             child: Mutex::new(child),
@@ -470,18 +488,15 @@ impl Connection {
         self.host
     }
 
-    /// 与对端交换协议版本。
-    fn hello(&self) -> io::Result<()> {
-        let hello = Writer::default().u32(wire::VERSION).finish();
-        let reply = self.request(kind::HELLO, &hello)?;
-        let mut reply = Reader::new(&reply);
-        if reply.u32()? != wire::VERSION {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "protocol version mismatch",
-            ));
+    /// 引导脚本报告启动后，在安装时限内核对随包发布的协议版本。
+    fn hello(&self, deadline: Option<Instant>) -> io::Result<()> {
+        let version = wire::VERSION.to_le_bytes();
+        let (_, replies) = self.link.send(kind::HELLO, &version)?;
+        let reply = finish(session::wait_reply(&replies, deadline, None)?)?;
+        if reply != version {
+            return Err(wire::version_mismatch());
         }
-        reply.finish()
+        Ok(())
     }
 
     /// 设置连接意外中断（对端退出、`ssh` 中断、唤醒探测超时）时调用的函数，在后台线程上
@@ -825,66 +840,7 @@ fn spawn_or_return<F: FnOnce() + Send + 'static>(job: F) -> Result<(), F> {
 /// 每段是一帧，发送期间占用连接的写入一端；取值使其他请求在两段之间最多等待一段的发送时间，
 /// 同时不让 16 MiB 的文档拆成过多的帧（64 帧）。
 const UPLOAD_CHUNK: usize = 256 << 10;
-
-/// 保存的内容的写入端：攒够 [`UPLOAD_CHUNK`] 就作为一帧发出。
-struct Upload<'a> {
-    link: &'a Link,
-    id: u32,
-    pending: Vec<u8>,
-    replies: &'a mpsc::Receiver<Frame>,
-    bytes: usize,
-    outstanding: usize,
-}
-
-impl Upload<'_> {
-    fn acknowledge(&mut self) -> io::Result<()> {
-        let frame = self
-            .replies
-            .recv()
-            .map_err(|_| unavailable(Unavailable::Lost))?;
-        if frame.kind != kind::CHUNK || !frame.payload.is_empty() {
-            finish(frame)?;
-            return Err(wire::invalid("missing upload acknowledgement"));
-        }
-        self.outstanding -= 1;
-        Ok(())
-    }
-    fn send_part(&mut self) -> io::Result<()> {
-        if self.outstanding == 4 {
-            self.acknowledge()?;
-        }
-        self.link.write(kind::SAVE_DATA, self.id, &self.pending)?;
-        self.bytes += self.pending.len();
-        if self.bytes > wire::UPLOAD_MAX {
-            self.outstanding += 1;
-        }
-        Ok(())
-    }
-}
-
-impl Write for Upload<'_> {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let n = data.len().min(UPLOAD_CHUNK - self.pending.len());
-        self.pending.extend_from_slice(&data[..n]);
-        if self.pending.len() == UPLOAD_CHUNK {
-            self.send_part()?;
-            self.pending.clear();
-        }
-        Ok(n)
-    }
-
-    /// 发出尚未攒够一段的内容。
-    fn flush(&mut self) -> io::Result<()> {
-        if !self.pending.is_empty() {
-            self.send_part()?;
-            self.pending.clear();
-        }
-        while self.outstanding != 0 {
-            self.acknowledge()?;
-        }
-        Ok(())
-    }
-}
+const UPLOAD_WINDOW: usize = 4;
 
 /// 同一个连接上的两个远端路径：连接、第一个路径、第二个路径。
 pub(crate) type Pair = (Arc<Connection>, Vec<u8>, Vec<u8>);

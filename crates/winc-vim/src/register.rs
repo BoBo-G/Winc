@@ -23,9 +23,47 @@ pub struct Content {
     pub kind: Kind,
     /// 文本，换行记为 `\n`；按行的内容不含最后一行之后的换行符。
     pub text: String,
+    /// 多个光标写入时，分隔相邻两段的换行符的字节偏移。段内的换行不计入。
+    breaks: Vec<usize>,
 }
 
 impl Content {
+    /// 单段寄存器内容。
+    pub fn new(kind: Kind, text: String) -> Self {
+        Self {
+            kind,
+            text,
+            breaks: Vec::new(),
+        }
+    }
+
+    /// 按光标顺序合并各段，记录分界以供逐个粘贴。
+    pub(crate) fn join(kind: Kind, mut pieces: impl Iterator<Item = String>) -> Self {
+        let mut content = Self::new(kind, pieces.next().unwrap_or_default());
+        for piece in pieces {
+            content.breaks.push(content.text.len());
+            content.text.push('\n');
+            content.text.push_str(&piece);
+        }
+        content
+    }
+
+    /// 写入时的段数。
+    pub(crate) fn piece_count(&self) -> usize {
+        self.breaks.len() + 1
+    }
+
+    /// 返回第 `index` 段，不含分隔相邻两段的换行符。
+    pub(crate) fn piece(&self, index: usize) -> &str {
+        let from = if index == 0 {
+            0
+        } else {
+            self.breaks[index - 1] + 1
+        };
+        let to = self.breaks.get(index).copied().unwrap_or(self.text.len());
+        &self.text[from..to]
+    }
+
     /// 返回内容的各行。
     pub fn lines(&self) -> impl Iterator<Item = &str> {
         self.text.split('\n')
@@ -97,25 +135,19 @@ impl Registers {
 
     /// 把只读寄存器 `name`（`.`、`:`、`/`）的内容设为按字符的 `text`。
     pub(crate) fn set_special(&mut self, name: char, text: String) {
-        let kind = Kind::Charwise;
-        self.slots.insert(name, Content { kind, text });
+        self.slots.insert(name, Content::new(Kind::Charwise, text));
     }
 
     /// 把宏 `text` 存入寄存器 `name`，无名寄存器与编号寄存器不变，大写字母表示追加。返回存入之后
     /// 寄存器中的文本。
     pub(crate) fn set_macro(&mut self, name: char, text: String) -> &str {
         let slot = self.slots.entry(name.to_ascii_lowercase());
-        let content = slot.or_insert_with(|| Content {
-            kind: Kind::Charwise,
-            text: String::new(),
-        });
+        let content = slot.or_insert_with(|| Content::new(Kind::Charwise, String::new()));
         if name.is_ascii_uppercase() {
+            content.breaks.clear();
             content.text.push_str(&text);
         } else {
-            *content = Content {
-                kind: Kind::Charwise,
-                text,
-            };
+            *content = Content::new(Kind::Charwise, text);
         }
         &content.text
     }
@@ -130,14 +162,8 @@ impl Registers {
             return last.clone();
         }
         match text.strip_suffix('\n') {
-            Some(lines) => Content {
-                kind: Kind::Linewise,
-                text: lines.to_owned(),
-            },
-            None => Content {
-                kind: Kind::Charwise,
-                text,
-            },
+            Some(lines) => Content::new(Kind::Linewise, lines.to_owned()),
+            None => Content::new(Kind::Charwise, text),
         }
     }
 
@@ -214,6 +240,7 @@ impl Registers {
                 if existing.kind != Kind::Charwise {
                     existing.text.push('\n');
                 }
+                existing.breaks.clear();
                 existing.text.push_str(&content.text);
             }
         }

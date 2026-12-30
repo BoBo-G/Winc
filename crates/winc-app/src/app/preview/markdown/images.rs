@@ -46,7 +46,7 @@ impl App {
         let path = path.to_path_buf();
         let data_url = image::is_data_url(url).then(|| url.to_owned());
         let remote = is_remote(url).then(|| url.to_owned());
-        let embedded = self.preview.markdown.embedded.get(&path).cloned();
+        let embedded = self.preview.markdown.embedded_image(&path).cloned();
         // 插件说明中的本地图片：读取前确认仍在插件目录之内且不经过符号链接。
         let root = self
             .plugin_doc_root()

@@ -40,6 +40,16 @@ pub struct When {
 // 条件中的数值均为有限数，比较满足自反性。
 impl Eq for When {}
 
+/// 读取条件对象 `when` 的 `projectFiles` 字段，没有时为 `None`。
+fn read_project_files(when: &Json) -> Result<Option<Vec<String>>, Issue> {
+    let paths = strings(when, "projectFiles")?;
+    if let Some(index) = paths.iter().position(|path| !valid_project_file(path)) {
+        let reason = Reason::BadProjectFile(paths[index].clone(), MAX_PROJECT_FILE_SEGMENTS);
+        return Err(Issue::from(reason).index(index).at("projectFiles"));
+    }
+    Ok(when.get("projectFiles").map(|_| paths))
+}
+
 impl When {
     /// 判断两组条件是否因文件属性、设置、远端状态或平台而互斥。
     pub fn excludes(&self, other: &Self) -> bool {
@@ -119,6 +129,26 @@ impl When {
         })
     }
 
+    /// 读取侧栏页面的 `when` 字段，只接受 `projectFiles`，其他键作为未知键报告并忽略。问题的位置
+    /// 相对于条目。
+    pub(super) fn parse_project_files(
+        item: &Json,
+        notes: &mut Vec<Issue>,
+    ) -> Result<Option<Vec<String>>, Issue> {
+        let Some(when) = item.get("when") else {
+            return Ok(None);
+        };
+        if when.as_object().is_none() {
+            return Err(Issue::from(Reason::Type(Expected::Object)).at("when"));
+        }
+        notes.extend(
+            unknown_keys(when, &["projectFiles"])
+                .into_iter()
+                .map(|issue| issue.at("when")),
+        );
+        read_project_files(when).map_err(|issue| issue.at("when"))
+    }
+
     /// 读取对话框行的 `when` 字段，接受 `values`。问题的位置相对于行。
     pub(super) fn parse_row(item: &Json, notes: &mut Vec<Issue>) -> Result<Self, Issue> {
         item.get("when").map_or_else(
@@ -174,10 +204,6 @@ impl When {
         let file_name = |name: &str| {
             (!super::valid_file_name(name)).then(|| Reason::BadFileName(name.to_owned()))
         };
-        let project_file = |path: &str| {
-            (!valid_project_file(path))
-                .then(|| Reason::BadProjectFile(path.to_owned(), MAX_PROJECT_FILE_SEGMENTS))
-        };
         let host = |host: &str| {
             (git_host_setting(host).is_none() && !valid_host_pattern(host))
                 .then(|| Reason::BadHost(host.to_owned()))
@@ -186,7 +212,7 @@ impl When {
             languages: list("languages", &language)?,
             extensions: list("extensions", &extension)?,
             file_names: list("fileNames", &file_name)?,
-            project_files: list("projectFiles", &project_file)?,
+            project_files: read_project_files(when)?,
             git_hosts: list("gitHosts", &host)?,
             settings: value_map(when.get("settings")).map_err(|issue| issue.at("settings"))?,
             values: if allow_values {

@@ -53,6 +53,7 @@ impl App {
     /// 「搜索」标签第一次显示时才重新搜索。书签标签显示时按工作区的书签列出，记下的文件已打开时
     /// 它的书签排在最前。
     pub(in crate::app) fn restore_result_tabs(&mut self, session: Option<&AuxSession>) {
+        self.close_calls();
         self.list_results();
         let first = session
             .and_then(|s| s.bookmarks.as_deref())

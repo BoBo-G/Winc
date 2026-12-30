@@ -219,11 +219,12 @@ impl App {
                     .get(token_idx)
                     .filter(|t| t.start <= offset && offset < t.end)
                     .map_or(TokenKind::Text, |t| t.kind);
+                let token_style =
+                    crate::view::resolved_token_style(&self.palette, kind, italic_comments);
                 let style = RunStyle {
                     rgb: color_rgb(self.palette.token(kind)),
-                    italic: (italic_comments && kind == TokenKind::Comment)
-                        || kind == TokenKind::Emphasis,
-                    bold: kind == TokenKind::Strong,
+                    italic: token_style.italic || kind == TokenKind::Emphasis,
+                    bold: token_style.bold || kind == TokenKind::Strong,
                 };
                 if open_style != Some(style) {
                     if open_style.is_some_and(|s| s != default_style) {
