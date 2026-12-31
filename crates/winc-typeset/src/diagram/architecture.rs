@@ -105,6 +105,7 @@ impl Cx<'_, '_> {
             Self::edge(
                 Line::Solid,
                 [head(e.from.arrow), head(e.to.arrow)],
+                Default::default(),
                 &mut line,
                 s,
                 look,
@@ -145,7 +146,7 @@ impl Cx<'_, '_> {
                 }
                 Kind::Group => (r.x + s, r.y + s * 0.9 + h / 2.0, look.title),
                 Kind::Service => {
-                    draw_shape(Shape::Rect, r, look, out);
+                    draw_shape(Shape::Rect, r, look, Default::default(), out);
                     (r.x + (r.w - w) / 2.0, r.y + r.h / 2.0, look.soft_text)
                 }
             };

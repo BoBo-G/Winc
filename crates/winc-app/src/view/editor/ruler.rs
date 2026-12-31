@@ -17,11 +17,23 @@ use winc_layout::hscrollbar_thumb;
 pub(super) fn draw_editor_scrollbar(app: &mut App, frame: &mut Frame<'_>, index: usize) {
     let searched = app.bars.search.is_for(&app.editor.documents[index]);
     let show_matches = (app.layout.search.h > 0.0 || app.vim_highlights()) && searched;
-    // 重命名时标注服务器给出的各处出现，不标注选中文字的其他出现。
-    let renamed = app.lsp_rename_marks(&app.editor.documents[index]);
+    // 重命名时标注服务器给出的各处出现；其次优先标注语义引用高亮，避免与纯文本出现混杂。
+    let doc = &app.editor.documents[index];
+    let renamed = app.lsp_rename_marks(doc);
+    let lsp_hl = (!show_matches && renamed.is_none())
+        .then(|| app.lsp_document_highlights(doc))
+        .flatten()
+        .map(|cache| {
+            (
+                Arc::clone(&cache.read_lines),
+                Arc::clone(&cache.write_lines),
+            )
+        });
+    let suppress_textual = lsp_hl.is_some() || app.lsp_highlights_suppress_textual(doc);
     let occurrences = match renamed {
         _ if show_matches => None,
         Some(marks) => Some(Arc::clone(&marks.lines)),
+        None if suppress_textual => None,
         None => document_occurrences(app, index),
     };
 
@@ -78,6 +90,9 @@ pub(super) fn draw_editor_scrollbar(app: &mut App, frame: &mut Frame<'_>, index:
     };
     if show_matches {
         marks(app.bars.search.lines(), p.search_ruler);
+    } else if let Some((read, write)) = lsp_hl {
+        marks(&read, p.ruler_occurrence);
+        marks(&write, p.ruler_occurrence_write);
     } else if let Some(lines) = occurrences {
         marks(&lines, p.ruler_occurrence);
     }

@@ -193,13 +193,13 @@ impl App {
         server: ServerKey,
         span: Range<usize>,
         encoding: PositionEncoding,
-        ranges: Vec<winc_lsp::Range>,
+        ranges: Vec<winc_lsp::DocumentHighlight>,
     ) {
         let Some(rope) = self.editor.active().and_then(|doc| doc.text().rope()) else {
             return;
         };
         let ranges = (ranges.into_iter())
-            .filter_map(|range| encoding.char_range(rope, range))
+            .filter_map(|item| encoding.char_range(rope, item.range))
             .collect();
         self.begin_lsp_rename(server, span, ranges);
     }

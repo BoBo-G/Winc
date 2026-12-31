@@ -166,3 +166,83 @@ fn remote_stdin_rejects_files_and_releases_the_reader_on_close_or_save() {
     assert_eq!(std::fs::read(root.join("early.txt")).unwrap(), b"");
     remote::disconnect(&target);
 }
+
+#[test]
+fn remote_open_wait_blocks_until_tab_closes_and_rejects_directories() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::time::Duration;
+
+    let _connections = remote_test();
+    let target = loopback("app-remote-wait");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let msg = root.join("COMMIT_EDITMSG");
+    std::fs::write(&msg, "initial").unwrap();
+
+    let mut app = blank_app(false);
+    let mut tab = TermTab::new(7, Size::default());
+    tab.set_remote_target(Some(target.clone()));
+    app.terminal.tabs.push(tab);
+
+    // 创建一个 `winc.XXXXXXXXXX/wait` FIFO，模拟 `winc-editor.sh` 等待端。
+    let fifo_dir = root.join("winc.Wait012345");
+    std::fs::create_dir(&fifo_dir).unwrap();
+    let fifo = fifo_dir.join("wait");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let fifo_reader_path = fifo.clone();
+    std::thread::spawn(move || {
+        let file = std::fs::File::open(&fifo_reader_path).unwrap();
+        let _ = std::fs::remove_file(&fifo_reader_path);
+        let _ = std::fs::remove_dir(fifo_reader_path.parent().unwrap());
+        let mut reader = BufReader::new(file);
+        let mut ack = String::new();
+        reader.read_line(&mut ack).unwrap();
+        let _ = ready_tx.send(ack);
+        let mut rest = String::new();
+        reader.read_to_string(&mut rest).unwrap();
+        let _ = done_tx.send(rest);
+    });
+
+    app.terminal_message(FromHelper::Event {
+        tab: 7,
+        event: Event::OpenWait {
+            fifo: fifo.as_os_str().as_bytes().to_vec(),
+            files: vec![(msg.as_os_str().as_bytes().to_vec(), 1, 1)],
+        },
+    });
+    // 标签仍打开时仅收到确认行 `.\n`，不会提前结束等待。
+    assert_eq!(
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        ".\n"
+    );
+    assert!(done_rx.try_recv().is_err());
+
+    let doc_id = app.editor.active().unwrap().id;
+    app.discard_tab(doc_id);
+    app.check_waiting();
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "ok\n"
+    );
+
+    // 传入目录时 `winc-editor.sh` 应直接以非零退出。
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../winc-pty/shell/winc-editor.sh");
+    let status = std::process::Command::new("sh")
+        .arg(&script)
+        .arg(&root)
+        .env("WINC_EDITOR_NONCE", "0123456789abcdef")
+        .status()
+        .unwrap();
+    assert!(!status.success());
+
+    remote::disconnect(&target);
+}

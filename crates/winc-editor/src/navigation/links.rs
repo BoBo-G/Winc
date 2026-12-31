@@ -31,7 +31,7 @@ pub fn link_at(line: &str, col: usize, markdown: bool) -> Option<Link> {
     }
     let found = (markdown.then(|| wiki_at(&chars, col)).flatten())
         .or_else(|| markdown.then(|| inline_at(&chars, col)).flatten())
-        .or_else(|| url_at(&chars, col));
+        .or_else(|| url_at(line, col));
     found.filter(|link| match &link.target {
         Target::Address(address) | Target::Wiki(address) => !address.is_empty(),
     })
@@ -129,41 +129,73 @@ fn inline_at(chars: &[char], col: usize) -> Option<Link> {
     None
 }
 
-/// 返回包住第 `col` 列的 `http://` 或 `https://` 网址。
+/// 返回 `text` 中所有 `http://` 或 `https://` 网址的字节范围（不区分大小写）。
 ///
-/// 网址到空白、引号、尖括号、反引号或非 ASCII 字符为止；末尾的标点和没有配对的右括号不计入。
-fn url_at(chars: &[char], col: usize) -> Option<Link> {
-    let ends = |c: char| c.is_whitespace() || !c.is_ascii() || "\"'<>`".contains(c);
+/// 网址到空白、控制字符、引号、尖括号、反引号、反斜杠或非 ASCII 字符为止；末尾的标点和没有配对的
+/// 右括号（`)`、`]`、`}`）不计入。
+pub fn http_url_ranges(text: &str) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
     let mut from = 0;
-    while let Some(scheme) = find(chars, from, &[':', '/', '/']) {
+    while from + 3 <= bytes.len() {
+        let Some(rel) = bytes[from..].windows(3).position(|w| w == b"://") else {
+            break;
+        };
+        let scheme = from + rel;
         from = scheme + 3;
-        let start = ["https", "http"].iter().find_map(|name| {
-            let start = scheme.checked_sub(name.len())?;
-            let word: String = chars[start..scheme].iter().collect();
-            let boundary = start == 0 || !chars[start - 1].is_ascii_alphanumeric();
-            (word.eq_ignore_ascii_case(name) && boundary).then_some(start)
-        });
+        let start = [b"https".as_slice(), b"http".as_slice()]
+            .iter()
+            .find_map(|name| {
+                let start = scheme.checked_sub(name.len())?;
+                let boundary = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+                (boundary && bytes[start..scheme].eq_ignore_ascii_case(name)).then_some(start)
+            });
         let Some(start) = start else {
             continue;
         };
-        let mut end = (scheme + 3..chars.len())
-            .find(|&i| ends(chars[i]))
-            .unwrap_or(chars.len());
+        let tail = &text[scheme + 3..];
+        let mut end = text.len();
+        for (i, ch) in tail.char_indices() {
+            if !ch.is_ascii()
+                || ch.is_whitespace()
+                || ch.is_control()
+                || matches!(ch, '"' | '\'' | '<' | '>' | '`' | '\\')
+            {
+                end = scheme + 3 + i;
+                break;
+            }
+        }
+        let next_from = end;
         while end > scheme + 3 {
-            let last = chars[end - 1];
-            let count = |c: char| chars[start..end].iter().filter(|&&x| x == c).count();
-            let extra = |open: char, close: char| last == close && count(close) > count(open);
-            let unpaired = extra('(', ')') || extra('[', ']');
+            let last = bytes[end - 1] as char;
+            let raw = &text[start..end];
+            let extra = |open: char, close: char| {
+                last == close && raw.matches(close).count() > raw.matches(open).count()
+            };
+            let unpaired = extra('(', ')') || extra('[', ']') || extra('{', '}');
             if ".,;:!?*_~".contains(last) || unpaired {
                 end -= 1;
             } else {
                 break;
             }
         }
-        if (start..end).contains(&col) && end > scheme + 3 {
+        if end > scheme + 3 {
+            ranges.push(start..end);
+        }
+        from = next_from.max(scheme + 3);
+    }
+    ranges
+}
+
+/// 返回包住第 `col` 列的 `http://` 或 `https://` 网址。
+fn url_at(line: &str, col: usize) -> Option<Link> {
+    for range in http_url_ranges(line) {
+        let start = line[..range.start].chars().count();
+        let end = start + line[range.clone()].chars().count();
+        if (start..end).contains(&col) {
             return Some(Link {
                 cols: start..end,
-                target: Target::Address(chars[start..end].iter().collect()),
+                target: Target::Address(line[range].to_owned()),
             });
         }
     }

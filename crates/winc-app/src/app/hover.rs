@@ -294,6 +294,7 @@ impl Hover {
                     git::log::LogTarget::CopyOid
                         | git::log::LogTarget::CompareTarget
                         | git::log::LogTarget::CompareSwap
+                        | git::log::LogTarget::CloseCompare
                         | git::log::LogTarget::ToggleMessage
                         | git::log::LogTarget::Refresh
                         | git::log::LogTarget::Fetch
@@ -302,6 +303,7 @@ impl Hover {
                         | git::log::LogTarget::LocateHead
                         | git::log::LogTarget::BranchesToggle
                         | git::log::LogTarget::DetailsToggle
+                        | git::log::LogTarget::ToggleCommitInfo
                         | git::log::LogTarget::Columns
                         | git::log::LogTarget::BranchesExpandAll
                         | git::log::LogTarget::BranchesCollapseAll

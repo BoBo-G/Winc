@@ -31,6 +31,8 @@ pub(super) mod kind {
     pub const SPAWN_REMOTE: u8 = 12;
     /// 远端终端的变化。
     pub const REMOTE_EVENT: u8 = 13;
+    /// 是否保留终端。
+    pub const KEEP: u8 = 14;
 
     /// 握手，辅助进程启动后的第一条消息。
     pub const HELLO: u8 = 64;
@@ -54,6 +56,8 @@ pub(super) mod kind {
     pub const DISCONNECTED: u8 = 72;
     /// 对远端终端的请求。
     pub const REMOTE_REQUEST: u8 = 73;
+    /// 终端是否保留。
+    pub const KEPT: u8 = 74;
 }
 
 impl Message for ToHelper {
@@ -74,6 +78,7 @@ impl Message for ToHelper {
                 banner,
                 replay,
                 record,
+                keep,
             } => {
                 w.u8(kind::SPAWN);
                 w.u16(*tab);
@@ -95,6 +100,7 @@ impl Message for ToHelper {
                 w.bytes(banner);
                 w.bytes(replay);
                 w.opt_bytes(record.as_deref());
+                w.opt_bytes(keep.as_deref());
             }
             ToHelper::Input { tab, bytes, rest } => {
                 w.u8(kind::INPUT);
@@ -179,6 +185,11 @@ impl Message for ToHelper {
                 w.bytes(replay);
                 w.opt_bytes(record.as_deref());
             }
+            ToHelper::Keep { tab, endpoint } => {
+                w.u8(kind::KEEP);
+                w.u16(*tab);
+                w.opt_bytes(endpoint.as_deref());
+            }
             ToHelper::Remote { tab, event } => {
                 w.u8(kind::REMOTE_EVENT);
                 w.u16(*tab);
@@ -195,6 +206,26 @@ impl Message for ToHelper {
                         w.u8(2);
                         w.bool(code.is_some());
                         w.i32(code.unwrap_or_default());
+                    }
+                    RemoteEvent::Attached {
+                        size,
+                        nonces,
+                        repaints,
+                        program,
+                        screen,
+                    } => {
+                        w.u8(3);
+                        w.size(*size);
+                        for nonce in nonces {
+                            w.opt_bytes(nonce.as_ref().map(String::as_bytes));
+                        }
+                        w.bool(*repaints);
+                        w.bytes(program);
+                        w.bytes(screen);
+                    }
+                    RemoteEvent::Process(name) => {
+                        w.u8(4);
+                        w.bytes(name.as_bytes());
                     }
                 }
             }
@@ -230,6 +261,7 @@ impl Message for ToHelper {
                     banner: r.bytes()?.to_vec(),
                     replay: r.bytes()?.to_vec(),
                     record: r.opt_bytes()?,
+                    keep: r.opt_bytes()?,
                 }
             }
             kind::INPUT => ToHelper::Input {
@@ -285,6 +317,10 @@ impl Message for ToHelper {
                 replay: r.bytes()?.to_vec(),
                 record: r.opt_bytes()?,
             },
+            kind::KEEP => ToHelper::Keep {
+                tab: r.u16()?,
+                endpoint: r.opt_bytes()?,
+            },
             kind::REMOTE_EVENT => ToHelper::Remote {
                 tab: r.u16()?,
                 event: match r.u8()? {
@@ -295,6 +331,22 @@ impl Message for ToHelper {
                         let code = r.i32()?;
                         RemoteEvent::End(has.then_some(code))
                     }
+                    3 => {
+                        let size = r.size()?;
+                        let mut nonces = [const { None }; 3];
+                        for nonce in &mut nonces {
+                            let bytes = r.opt_bytes()?;
+                            *nonce = bytes.map(|b| String::from_utf8_lossy(&b).into_owned());
+                        }
+                        RemoteEvent::Attached {
+                            size,
+                            nonces,
+                            repaints: r.bool()?,
+                            program: r.bytes()?.to_vec(),
+                            screen: r.bytes()?.to_vec(),
+                        }
+                    }
+                    4 => RemoteEvent::Process(r.string()?),
                     _ => return Err(DecodeError("未知的远端终端变化")),
                 },
             },
@@ -427,7 +479,13 @@ impl Message for FromHelper {
                         w.u32(*count);
                     }
                     RemoteRequest::Close => w.u8(4),
+                    RemoteRequest::Clear => w.u8(5),
                 }
+            }
+            FromHelper::Kept { tab, on } => {
+                w.u8(kind::KEPT);
+                w.u16(*tab);
+                w.bool(*on);
             }
         }
         w.finish();
@@ -519,6 +577,10 @@ impl Message for FromHelper {
                 program: r.string()?,
                 error: r.string()?,
             },
+            kind::KEPT => FromHelper::Kept {
+                tab: r.u16()?,
+                on: r.bool()?,
+            },
             kind::REMOTE_REQUEST => FromHelper::Remote {
                 tab: r.u16()?,
                 request: match r.u8()? {
@@ -530,6 +592,7 @@ impl Message for FromHelper {
                     2 => RemoteRequest::Resize(r.size()?),
                     3 => RemoteRequest::Read(r.u32()?),
                     4 => RemoteRequest::Close,
+                    5 => RemoteRequest::Clear,
                     _ => return Err(DecodeError("未知的远端终端请求")),
                 },
             },

@@ -758,6 +758,7 @@ impl Cx<'_, '_> {
                 id: String::new(),
                 label: String::new(),
                 shape: Shape::Rect,
+                style: Default::default(),
             });
         }
         let mut outer_groups = Vec::new();
@@ -798,7 +799,10 @@ impl Cx<'_, '_> {
         let nodes = &f.nodes[..f.nodes.len() - embedded.len()];
         let labels: Vec<_> = nodes
             .iter()
-            .map(|n| self.label(&n.label, s, look.text, s * 14.0 * wrap))
+            .map(|n| {
+                let color = n.style.color.map_or(look.text, rgba);
+                self.label(&n.label, s, color, s * 14.0 * wrap)
+            })
             .collect();
         let sizes: Vec<_> = nodes
             .iter()
@@ -816,14 +820,14 @@ impl Cx<'_, '_> {
             Ports::Shared,
             |_, k, points, out| {
                 let e = &f.edges[k];
-                Self::edge(e.line, [e.tail, e.head], points, s, look, out);
+                Self::edge(e.line, [e.tail, e.head], e.style, points, s, look, out);
             },
         );
 
         // 节点画在连线上面，独立子图按占位节点的位置放入。
         for (i, node) in nodes.iter().enumerate() {
             let r = rects[i];
-            draw_shape(node.shape, r, look, out);
+            draw_shape(node.shape, r, look, node.style, out);
             let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
             let dy = if node.shape == Shape::Cylinder {
                 cylinder_ry(r.w) / 2.0
@@ -842,6 +846,7 @@ impl Cx<'_, '_> {
     fn edge(
         line: Line,
         [tail, head]: [Head; 2],
+        style: winc_preview::markdown::mermaid::EdgeStyle,
         points: &mut [(f32, f32)],
         s: f32,
         look: Look,
@@ -850,10 +855,14 @@ impl Cx<'_, '_> {
         if line == Line::Hidden {
             return;
         }
-        let width = match line {
+        let color = style.stroke.map_or(look.line, rgba);
+        let width = style.stroke_width.unwrap_or(match line {
             Line::Thick => EDGE_THICK,
             _ => EDGE_WIDTH,
-        };
+        });
+        if width <= 0.0 || color.a <= 0.0 {
+            return;
+        }
         let len = s * 0.6;
         for (head, at_end) in [(head, true), (tail, false)] {
             if head == Head::None {
@@ -865,7 +874,7 @@ impl Cx<'_, '_> {
             } else {
                 (points[0], points[1])
             };
-            let base = arrow_head(head, tip, from, len, look.line, out);
+            let base = arrow_head(head, tip, from, len, color, out);
             if at_end {
                 points[n - 1] = base;
             } else {
@@ -878,9 +887,15 @@ impl Cx<'_, '_> {
             polyline(points)
         };
         if !strokes.is_empty() {
-            out.push(Item::path(strokes, width, look.line));
+            out.push(Item::path(strokes, width, color));
         }
     }
+}
+
+/// 将非预乘 RGBA 字节数组转换为绘图颜色。
+fn rgba([r, g, b, a]: [u8; 4]) -> Color {
+    Color::hex((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
+        .alpha(f32::from(a) / 255.0)
 }
 
 /// 画分层布局中各子图的框（填色和边框），外面的先画。

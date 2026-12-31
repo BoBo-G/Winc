@@ -4,13 +4,15 @@ use super::*;
 use winc_config::{Session, TerminalEditor};
 use winc_editor::DocumentId;
 
-/// 现场里的一个 shell：工作目录、名字、从菜单选的 shell 和保存最近输出的文件名（空的是没有）。
+/// 现场里的一个 shell：工作目录、名字、从菜单选的 shell，以及保存最近输出和保持运行的地址的文件名
+/// （空的是没有）。
 #[derive(Clone)]
 struct SavedShell {
     cwd: PathBuf,
     name: String,
     shell: Option<String>,
     output: String,
+    kept: String,
 }
 
 impl App {
@@ -37,6 +39,7 @@ impl App {
                     name: tab.name.clone(),
                     shell: tab.shell.clone(),
                     output: tab.output.clone().unwrap_or_default(),
+                    kept: tab.kept().unwrap_or_default().to_owned(),
                 });
             }
         }
@@ -48,6 +51,7 @@ impl App {
                     name: t.want_names.get(i).cloned().unwrap_or_default(),
                     shell: t.want_shells.get(i).cloned().flatten(),
                     output: t.want_outputs.get(i).cloned().unwrap_or_default(),
+                    kept: t.want_kept.get(i).cloned().unwrap_or_default(),
                 });
             }
         }
@@ -108,6 +112,7 @@ impl App {
                 .filter(|_| saving)
                 .map(|s| s.output.clone())
                 .collect(),
+            kept: all.iter().map(|s| s.kept.clone()).collect(),
             open: t.primary.open,
             other_open: t.other.open && groups.iter().any(|g| g.other_dock),
             maximized: t.primary.maximized,
@@ -209,6 +214,7 @@ impl App {
         t.want = dirs.iter().map(|p| os_bytes(p.as_os_str())).collect();
         t.want_names.clone_from(&session.names);
         t.want_outputs.clone_from(&session.outputs);
+        t.want_kept.clone_from(&session.kept);
         // 远端目录的 shell 是那台主机上的路径，无法在本机检查；建标签时按那台主机上检测到的
         // shell 确认。
         let saved = session.shells.iter().zip(&dirs);

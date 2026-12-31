@@ -115,6 +115,28 @@ impl Target {
         }
     }
 
+    /// 替换目标底层的 `ssh` 登录用户为 `user`；本机容器、WSL 发行版或无效用户名返回 `None`。
+    pub fn with_user(&self, user: &str) -> Option<Self> {
+        let valid_user = !user.is_empty()
+            && !user.starts_with('-')
+            && !user.contains('@')
+            && user
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        if !valid_user {
+            return None;
+        }
+        if self.is_ssh() {
+            let host_part = split(&self.0).0;
+            let bare_host = host_part.rsplit_once('@').map_or(host_part, |(_, h)| h);
+            Self::with_port(&format!("{user}@{bare_host}"), self.port())
+        } else if let Some((container, Some(ssh_host))) = self.container() {
+            Self::docker(container, Some(&ssh_host.with_user(user)?))
+        } else {
+            None
+        }
+    }
+
     /// 返回连接目标的文本：主机，以及有端口时其后的 `:端口`。用于配置键和虚拟路径。
     pub fn as_str(&self) -> &str {
         &self.0

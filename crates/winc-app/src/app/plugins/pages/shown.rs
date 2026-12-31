@@ -249,6 +249,8 @@ pub(crate) struct PageView {
     pub offsets: HashMap<Arc<str>, f32>,
     /// 最近一次手动滚动页面或容器的时刻。
     pub(in crate::app) scrolled: Option<Instant>,
+    /// 当前这次滚动所停留的容器，见 `NodeKind::Box` 的 `scroll_contain`。
+    pub(in crate::app) held: Option<Arc<str>>,
     /// 最近一次拖动的滚动条实例。
     pub(in crate::app) dragged: Option<winc_layout::Scrollbar>,
     /// 内容更新前从内向外记录的可见节点。

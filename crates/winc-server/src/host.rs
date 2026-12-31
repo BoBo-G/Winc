@@ -57,13 +57,18 @@ const FILE: u8 = 4;
 /// 相对路径和以 `~/`（或 `~\`）开头的路径相对于主目录，空的输入表示主目录；以 `/` 开头的按协议
 /// 中的写法理解。是目录时输出它的真实路径；是文件时输出所在目录的真实路径加文件名，退出码为
 /// [`FILE`]。不存在时依次输出主目录、该目录的绝对路径和仍然存在的最近一级上级目录（进不去时为
-/// 主目录），各占一行，退出码为 [`MISSING`]。
+/// 主目录），各占一行，退出码为 [`MISSING`]。第二个参数为 `--home` 时，在结果前输出主目录和
+/// 一个 NUL 字节。
 fn resolve(args: Vec<OsString>, out: &mut dyn Write) -> io::Result<u8> {
     resolve_from(&home()?, args, out)
 }
 
 /// 同 [`resolve`]，主目录为 `home`。
 fn resolve_from(home: &Path, args: Vec<OsString>, out: &mut dyn Write) -> io::Result<u8> {
+    if args.get(1).is_some_and(|arg| arg == "--home") {
+        out.write_all(&host_path::wire(&real(home)))?;
+        out.write_all(&[0])?;
+    }
     let home = home.to_path_buf();
     let text = args
         .first()
@@ -303,10 +308,11 @@ mod tests {
         let wire = |path: &Path| String::from_utf8(host_path::wire(path)).unwrap();
 
         assert_eq!(resolved(&home, ""), (vec![wire(&home)], 0));
-        assert_eq!(
-            resolved(&home, "~/project"),
-            (vec![wire(&home.join("project"))], 0)
-        );
+        let mut out = Vec::new();
+        let args = vec!["~/project".into(), "--home".into()];
+        assert_eq!(resolve_from(&home, args, &mut out).unwrap(), 0);
+        let expected = format!("{}\0{}\n", wire(&home), wire(&home.join("project")));
+        assert_eq!(out, expected.as_bytes());
         assert_eq!(
             resolved(&home, "project/app.winc-project"),
             (

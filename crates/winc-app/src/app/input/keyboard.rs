@@ -56,9 +56,11 @@ impl PendingChord {
         }
     }
 
-    /// 等待是否仍然有效：未超时，焦点仍在按下第一段时的位置。
-    fn holds(&self, focus: Focus) -> bool {
-        self.focus == focus && Instant::now() < self.until
+    /// 焦点移走、等待超时或终端程序接管输入后，按键恢复原来的含义。
+    fn holds(&self, app: &App) -> bool {
+        self.focus == app.focus
+            && Instant::now() < self.until
+            && (app.focus != Focus::Terminal || app.terminal_allows_chord(self.first))
     }
 }
 
@@ -246,6 +248,16 @@ impl App {
             && (self.helix_takes_alt(event) || !self.reserved_alt(&event.logical_key, stroke))
             && ((!preview && !log || self.vim_in_field()) && self.vim_key_event(event)
                 || self.vim_list_key(&event.logical_key, &base))
+        {
+            return;
+        }
+
+        // Vim 命令行和查找提示中的 Ctrl-W / Ctrl-R 等键优先于全局快捷键（如 Ctrl-W 关闭标签）。
+        if self.focus == Focus::Prompt
+            && self.panels.name_input.is_none()
+            && self.input.pending_chord.is_none()
+            && self.bars.prompt_kind.is_vim()
+            && self.vim_prompt_key(&event.logical_key, &base)
         {
             return;
         }
@@ -444,7 +456,10 @@ impl App {
 
     /// 返回等待第二段的组合键中已按下的第一段；没有在等待时返回 `None`。
     pub(in crate::app) fn pending_stroke(&self) -> Option<Stroke> {
-        self.input.pending_chord.map(|chord| chord.first)
+        self.input
+            .pending_chord
+            .filter(|chord| chord.holds(self))
+            .map(|chord| chord.first)
     }
 
     /// 等待第二段时状态栏显示的提示；没有在等待时返回 `None`。
@@ -485,20 +500,11 @@ impl App {
     pub(in crate::app) fn on_shortcut(&mut self, stroke: Stroke) -> bool {
         let table = winc_keymap::current();
 
-        // 程序开始运行或输入策略改变后，旧的组合键等待不能继续截获程序输入。
-        if self.focus == Focus::Terminal
-            && self.input.pending_chord.is_some()
-            && (!self.terminal_at_prompt()
-                || self.config.terminal_application_priority == Some(true))
-        {
-            self.cancel_chord();
-        }
-
         if let Some(chord) = self.input.pending_chord.take() {
             self.request_redraw();
             // 等待已经作废：这次按键按原来的含义处理。
             let first = chord.first;
-            if !chord.holds(self.focus) {
+            if !chord.holds(self) {
                 return self.on_shortcut(stroke);
             }
             if stroke.key == winc_keymap::KeyCode::Escape {
@@ -991,12 +997,9 @@ impl App {
     /// 处理跳转条和文件树「输入名字」行中的按键。
     fn on_key_prompt(&mut self, event: &KeyEvent, base: &str, cmd: bool) {
         let name_input = self.panels.name_input.is_some();
-        // Vim 模式的命令行与查找：`Esc` 与在空的输入框中退格放弃输入，历史、补全与寄存器的
-        // 插入由 `vim_prompt_key` 处理。
+        // Vim 模式的命令行与查找：`Esc` 与在空的输入框中退格放弃输入，历史、补全、单词删除与寄存器
+        // 插入由 `vim_prompt_key`（在快捷键分发之前）处理。
         if !name_input && self.bars.prompt_kind.is_vim() {
-            if self.vim_prompt_key(&event.logical_key, base) {
-                return;
-            }
             let empty = (self.bars.goto_input.as_ref()).is_none_or(|field| field.text().is_empty());
             match &event.logical_key {
                 Key::Named(NamedKey::Escape) => {}
@@ -1163,18 +1166,11 @@ impl App {
                 self.toggle_log_choice();
                 return;
             }
-            Key::Named(NamedKey::Enter) => {
-                self.picker_accept();
-                return;
-            }
-            Key::Named(NamedKey::ArrowDown) => {
-                self.picker_move(true);
-                return;
-            }
-            Key::Named(NamedKey::ArrowUp) => {
-                self.picker_move(false);
-                return;
-            }
+            Key::Named(NamedKey::Enter) => return self.picker_accept(),
+            Key::Named(NamedKey::ArrowDown) => return self.picker_move(true),
+            Key::Named(NamedKey::ArrowUp) => return self.picker_move(false),
+            Key::Named(NamedKey::PageDown) => return self.picker_page(true),
+            Key::Named(NamedKey::PageUp) => return self.picker_page(false),
             // 分支、位置选择器没有输入查询时，左右键展开、收起目录，右键打开操作菜单。片段选择器
             // 的光标在输入框末尾时，右键打开选中片段的菜单。
             Key::Named(NamedKey::ArrowRight) if self.picker_side(true) => return,

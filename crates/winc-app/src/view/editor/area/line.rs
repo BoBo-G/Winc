@@ -113,6 +113,7 @@ impl Screen<'_> {
             note_hits,
             lsp_hits,
             inlay_hits,
+            bidi_hits,
             faded,
             bracket_colors,
             lsp_actions,
@@ -213,6 +214,11 @@ impl Screen<'_> {
         let gutter_rows = rows.max(first_part + breaks.rows());
         let gutter_room = (gutter_rows - 1) as f64 * f64::from(lh);
         let gutter_shift = (f64::from(text_rect.y) - y).clamp(0.0, gutter_room);
+        let mut gaps = match (&window, &span, truncated) {
+            (None, None, false) => self.doc.inlay_gaps(line),
+            _ => text::Gaps::NONE,
+        };
+        let mut kept = Vec::new();
         // 仅在选区相交时复用绘制缓冲。换行符在行内不绘制也不占宽度，保留原列号供着色和断行。
         let chars = if let Some(sel) = self.replacing
             && sel.from() < start + chars.len()
@@ -223,16 +229,13 @@ impl Screen<'_> {
             let from = sel.from().saturating_sub(start);
             let to = (sel.to() - start).min(chars.len());
             composing[from..to].fill('\n');
+            gaps = gaps.replacing(from, to, &mut kept);
             &composing[..]
         } else {
             chars
         };
         // 组字文字所在的主光标在这一行时，在光标处为它预留虚拟宽度，其后的文字右移。
         let preedit = self.app.preedit_at(Focus::Editor);
-        let gaps = match (&window, &span, truncated) {
-            (None, None, false) => self.doc.inlay_gaps(line),
-            _ => text::Gaps::NONE,
-        };
         let reserve = (line == self.caret_line && !preedit.is_empty() && aligned.is_none())
             .then(|| self.caret_col.checked_sub(first_col))
             .flatten()
@@ -257,7 +260,7 @@ impl Screen<'_> {
         });
         let mut reserved = Vec::new();
         if ghost_cells.is_some() || reserve.is_some() {
-            reserved.extend_from_slice(gaps.0);
+            reserved.extend_from_slice(gaps.cells);
             if let Some((col, cells)) = ghost_cells {
                 match reserved.binary_search_by_key(&col, |&(at, _)| at) {
                     Ok(i) => reserved[i].1 += cells,
@@ -306,13 +309,21 @@ impl Screen<'_> {
             gaps: if reserved.is_empty() {
                 gaps
             } else {
-                text::Gaps(&reserved)
+                gaps.with_cells(&reserved)
             },
             preedit,
             collapsed: self.doc.folds().is_collapsed(line),
             prefix: std::cell::OnceCell::new(),
         };
 
+        let reordered = !self.doc.is_large()
+            && !row.truncated
+            && window.is_none()
+            && span.is_none()
+            && row.aligned.is_none()
+            && row.gaps.is_empty()
+            && !content.is_ascii()
+            && self.prepare_bidi(frame, &row);
         self.draw_gutter(frame, &row, number, (lsp_actions, http_hits, note_hits));
         self.draw_guides(
             frame,
@@ -350,14 +361,14 @@ impl Screen<'_> {
             brackets: bracket_colors,
         };
         let units = self.draw_content_units(frame, &row, style);
-        if !gaps.is_empty() {
+        if !gaps.cells.is_empty() {
             self.draw_inlays(frame, &row, inlay_hits);
             self.draw_swatches(frame, &row, gaps);
         }
         if let Some((col, ghost)) = ghost {
             self.draw_ghost(frame, &row, (col, gaps.at(col), ghost));
         }
-        self.draw_line_ending(frame, &row);
+        self.draw_line_ending(frame, &row, units);
         let worst = (self.doc.has_diagnostics())
             .then(|| self.draw_diagnostics(frame, (&row, tokens), lsp_hits))
             .flatten();
@@ -370,6 +381,9 @@ impl Screen<'_> {
             (folded_hits, long_hits, inline_blame_hit),
         );
         self.draw_carets(frame, &row, ime_cursor, caret);
+        if reordered && !self.app.frame.incremental.partial {
+            row.record_bidi(self.doc, bidi_hits);
+        }
     }
 
     /// 在行号栏中绘制行 `row` 的行号、改动标记、作者、书签或快速修复灯泡或插件图标、HTTP 请求
@@ -446,18 +460,14 @@ impl Screen<'_> {
         } else {
             tokens.clear();
         }
-        if self.doc.lsp_attached() {
-            self.app.lsp_highlight_line(
-                self.doc,
-                row.line,
-                first_col,
-                row.chars.len(),
-                tokens,
-                merged_tokens,
-            );
-        }
-        let shown = (first_col, row.chars.len());
-        (self.app).plugin_highlight_line(self.doc, row.line, shown, tokens, merged_tokens);
+        self.app.overlay_highlight_line(
+            self.doc,
+            row.line,
+            first_col,
+            row.chars.len(),
+            tokens,
+            merged_tokens,
+        );
     }
 
     /// 绘制查找结果、光标所在词或重命名符号的其他出现和配对的括号。
@@ -507,7 +517,25 @@ impl Screen<'_> {
             }
         }
 
-        if let Some(occurrences) = &self.occurrences {
+        if let Some(marks) = self.lsp_highlights {
+            let from = marks.partition_point(|mark| mark.range.end <= line_start);
+            for mark in &marks[from..] {
+                if mark.range.start >= line_end {
+                    break;
+                }
+                let start = mark.range.start.max(line_start);
+                let end = mark.range.end.min(line_end);
+                let color = if mark.kind == winc_lsp::HighlightKind::Write {
+                    p.occurrence_write
+                } else {
+                    p.occurrence
+                };
+                self.spans(row, start, end, &mut |top, x0, x1| {
+                    let rect = Rect::new(x0, top + 1.0, x1 - x0, lh - 2.0);
+                    frame.rect_clipped(rect, 3.0, color, text_rect);
+                });
+            }
+        } else if let Some(occurrences) = &self.occurrences {
             // 前后各多检查 `OCCURRENCE_MARGIN` 个字符，使跨越屏幕边缘的词按完整的词判断。
             let from = shown.start.saturating_sub(OCCURRENCE_MARGIN);
             let to = (shown.end + OCCURRENCE_MARGIN).min(row.chars.len());
@@ -565,8 +593,7 @@ impl Screen<'_> {
             .flat_map(|(a, b)| [a, b])
             .filter(|p| (line_start..line_end).contains(p))
         {
-            let (part, x) = self.place(row, pos);
-            let width = self.char_width(row, part, pos - line_start);
+            let (part, x, width) = self.char_box(row, pos - line_start);
             let rect = Rect::new(x, row.y + part as f32 * lh + 1.0, width, lh - 2.0);
             frame.rect_clipped(rect, 3.0, p.match_brace, text_rect);
         }
@@ -806,13 +833,13 @@ impl Screen<'_> {
             if !whitespace_shown(mode, row.chars, col, boundary, outside, in_selection) {
                 continue;
             }
-            let (part, x) = self.place(row, pos);
-            // 字符绘制在其前的内联提示之后。
-            let x = x + row.gaps.at(col) as f32 * self.cell;
-            if x > self.text_rect.right() && row.breaks.rows() == 1 {
+            let (part, x, width) = self.char_box(row, col);
+            if x > self.text_rect.right()
+                && row.breaks.rows() == 1
+                && !matches!(self.row_x(row, part), text::RowX::Visual(_))
+            {
                 break;
             }
-            let width = self.char_width(row, part, col);
             let y = row.y + part as f32 * self.lh;
             draw_whitespace_mark(self.app, frame, c, (x, y), width, self.text_rect);
         }
@@ -842,7 +869,7 @@ impl Screen<'_> {
     /// 按 `editor.renderLineEndings` 在行尾绘制本行的换行符：↓ 为 LF，↵ 为 CRLF，← 为 CR。
     ///
     /// 最后一行没有换行符；截断、折叠的行和按列对齐的表格中行尾另有内容，不绘制。
-    fn draw_line_ending(&self, frame: &mut Frame<'_>, row: &Row<'_>) {
+    fn draw_line_ending(&self, frame: &mut Frame<'_>, row: &Row<'_>, units: usize) {
         let shown = self.app.config.render_line_endings == Some(true);
         if !shown || !row.ends || row.truncated || row.collapsed || row.aligned.is_some() {
             return;
@@ -855,9 +882,9 @@ impl Screen<'_> {
             "\r" => "←",
             _ => return,
         };
-        let (part, x) = self.place(row, row.line_end);
-        // 换行符绘制在行尾的内联提示之后。
-        let x = x + row.gaps.at(row.chars.len()) as f32 * self.cell;
+        // 换行标记在显示行最右侧。逻辑行尾的光标可能位于右向左文字左侧。
+        let part = row.breaks.rows() - 1;
+        let x = self.app.metrics.text_x(row.x0).x(units);
         let baseline = row.baseline + part as f32 * self.lh;
         let color = self.app.palette.indent_guide_active;
         let size = self.app.fonts.code;
@@ -1071,11 +1098,8 @@ impl Screen<'_> {
         shape: CaretShape,
     ) {
         let (app, lh, clip) = (self.app, self.lh, self.text_rect);
-        let (part, x) = self.place(row, pos);
+        let (part, x, width) = self.char_box(row, pos - row.line_start);
         let y = row.y + part as f32 * lh;
-        let col = pos - row.line_start;
-        let x = x + row.gaps.at(col) as f32 * self.cell;
-        let width = self.char_width(row, part, col);
         let baseline = row.baseline + part as f32 * lh;
         let under = Some((row.chars, pos - row.line_start));
         draw_modal_caret(app, frame, (x, y, width), under, baseline, shape, clip);
@@ -1189,62 +1213,96 @@ impl Screen<'_> {
     ) {
         let p = &*self.app.palette;
         let scale = frame.scale();
-        let middle = row.baseline - row.y - self.app.metrics.mono.x_height / 2.0;
+        let x_height = self.app.metrics.mono.x_height;
+        let baseline_off = row.baseline - row.y;
         let base = row.line_start;
         let (first, last) = (range.start - base, range.end - base);
-        let mut at = first;
-        let mut run = |a: usize, b: usize, kind: TokenKind| {
-            if a >= b {
-                return;
-            }
-            let color = p.token(kind);
+        draw_token_strike(p, tokens, first..last, |a, b, color| {
             self.spans(row, base + a, base + b, &mut |y, x0, x1| {
-                let top = ((y + middle - TEXT_LINE_WIDTH / 2.0) * scale).round() / scale;
-                let line = Rect::new(x0, top, x1 - x0, TEXT_LINE_WIDTH);
-                frame.rect_clipped(line, 0.0, color, self.text_rect);
+                let rect = strike_rect(x0, x1, y + baseline_off, x_height, scale);
+                frame.rect_clipped(rect, 0.0, color, self.text_rect);
             });
-        };
-        for token in tokens.iter().filter(|t| t.end > first && t.start < last) {
-            run(at, token.start.max(at), TokenKind::Text);
-            at = at.max(token.start);
-            run(at, token.end.min(last), token.kind);
-            at = token.end.min(last).max(at);
-        }
-        run(at, last, TokenKind::Text);
+        });
     }
 
     /// 按起点合并未启用代码和标为未使用的诊断，将本行需淡化的列写入 `out`。
     ///
     /// 淡化与诊断的级别无关。列相对 `row.chars`，超长行截断后未显示的部分不计入。
     fn faded_columns(&self, row: &Row<'_>, out: &mut Vec<Range<usize>>) {
-        let len = row.chars.len();
-        let mut add = |range: Range<usize>| {
-            let start = range.start.saturating_sub(row.line_start).min(len);
-            let end = range.end.saturating_sub(row.line_start).min(len);
-            if start >= end {
-                return;
-            }
-            match out.last_mut() {
-                Some(last) if start <= last.end => last.end = last.end.max(end),
-                _ => out.push(start..end),
-            }
-        };
-        let mut inactive = self
-            .doc
-            .inactive_regions(row.line_start..row.line_start + len)
-            .peekable();
-        let line = row.line;
-        for (range, diagnostic) in self.doc.diagnostics(line..line + 1) {
-            if !diagnostic.tags.unnecessary {
-                continue;
-            }
-            while let Some(region) = inactive.next_if(|region| region.start <= range.start) {
-                add(region);
-            }
-            add(range);
-        }
-        inactive.for_each(add);
+        collect_faded_columns(self.doc, row.line, row.line_start, row.chars.len(), out);
     }
+}
+
+/// 返回在 `baseline` 处对齐物理像素的删除线矩形（水平 `[x0, x1]`，线宽 [`TEXT_LINE_WIDTH`]）。
+pub(in crate::view) fn strike_rect(
+    x0: f32,
+    x1: f32,
+    baseline: f32,
+    x_height: f32,
+    scale: f32,
+) -> Rect {
+    let middle = baseline - x_height / 2.0;
+    let top = ((middle - TEXT_LINE_WIDTH / 2.0) * scale).round() / scale;
+    Rect::new(x0, top, x1 - x0, TEXT_LINE_WIDTH)
+}
+
+/// 按 `tokens` 的着色分段遍历行内列区间 `range`，逐段回调 `(起列, 止列, 颜色)` 绘制删除线。
+pub(in crate::view) fn draw_token_strike(
+    p: &Palette,
+    tokens: &[Token],
+    range: Range<usize>,
+    mut draw_span: impl FnMut(usize, usize, Color),
+) {
+    let (first, last) = (range.start, range.end);
+    let mut at = first;
+    let mut run = |a: usize, b: usize, kind: TokenKind| {
+        if a < b {
+            draw_span(a, b, p.token(kind));
+        }
+    };
+    for token in tokens.iter().filter(|t| t.end > first && t.start < last) {
+        run(at, token.start.max(at), TokenKind::Text);
+        at = at.max(token.start);
+        run(at, token.end.min(last), token.kind);
+        at = token.end.min(last).max(at);
+    }
+    run(at, last, TokenKind::Text);
+}
+
+/// 按起点合并文档 `doc` 第 `line` 行的未启用代码与标为未使用的诊断，将需淡化的列写入 `out`。
+///
+/// 淡化与诊断的级别无关。列相对 `line_start`，不超过 `len`。
+pub(in crate::view) fn collect_faded_columns(
+    doc: &Document,
+    line: usize,
+    line_start: usize,
+    len: usize,
+    out: &mut Vec<Range<usize>>,
+) {
+    let mut add = |range: Range<usize>| {
+        let start = range.start.saturating_sub(line_start).min(len);
+        let end = range.end.saturating_sub(line_start).min(len);
+        if start >= end {
+            return;
+        }
+        match out.last_mut() {
+            Some(last) if start <= last.end => last.end = last.end.max(end),
+            _ => out.push(start..end),
+        }
+    };
+    let mut inactive = doc
+        .inactive_regions(line_start..line_start + len)
+        .peekable();
+    for (range, diagnostic) in doc.diagnostics(line..line + 1) {
+        if !diagnostic.tags.unnecessary {
+            continue;
+        }
+        while let Some(region) = inactive.next_if(|region| region.start <= range.start) {
+            add(region);
+        }
+        add(range);
+    }
+    inactive.for_each(add);
 }
 
 /// 返回文档是否应启用彩虹括号着色：跳过正文类语言与分隔符表格，避免正文括号误着色。

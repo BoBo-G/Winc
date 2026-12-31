@@ -2,9 +2,9 @@
 
 use super::*;
 
-/// 提交卡片底行的按钮：提交、下拉箭头、并排的「提交并推送…」和「生成提交信息」（后两项没有时
-/// 为 `None`）。
-type CardButtons = (Rect, Rect, Option<Rect>, Option<Rect>);
+/// 提交卡片底行的按钮：提交、下拉箭头、并排的「提交并推送…」、「生成提交信息」（后两项没有时
+/// 为 `None`）和插件按钮区域。
+type CardButtons = (Rect, Rect, Option<Rect>, Option<Rect>, Rect);
 
 impl App {
     /// 计算提交视图的布局。
@@ -64,7 +64,7 @@ impl App {
         } else {
             Default::default()
         };
-        let (commit, commit_menu, push, generate) = buttons;
+        let (commit, commit_menu, push, generate, plugin_buttons) = buttons;
         let top = banner.map_or(branch.bottom(), |(rect, _)| rect.bottom());
         let list_y = top + SIDEBAR_LIST_GAP;
         let above = match (card, undo) {
@@ -122,6 +122,7 @@ impl App {
             commit_menu,
             push,
             generate,
+            plugin_buttons,
             undo,
             stashes,
             worktrees,
@@ -179,34 +180,73 @@ impl App {
     }
 
     /// 勾选式下提交卡片底行 `footer` 的各个按钮：「提交」「提交并推送…」靠左并排，下拉箭头在
-    /// 最右，开启「AI 生成提交信息」时生成按钮在箭头左侧。空间不足时先将「提交并推送…」移入下拉
-    /// 菜单，仍然不足时不显示生成按钮。
+    /// 最右，开启「AI 生成提交信息」时生成按钮在箭头左侧，插件按钮排在其左侧。空间不足时先将
+    /// 「提交并推送…」移入下拉菜单，仍然不足时不显示生成按钮。
     fn classic_card_buttons(&self, footer: Rect) -> CardButtons {
+        use winc_config::plugin::ButtonLocation;
+        use winc_theme::BUTTON_SMALL;
+
         let labels = self.git.commit.labels;
         let menu_w = BUTTON_MENU_W.min(footer.w);
         let commit_menu = Rect::new(footer.right() - menu_w, footer.y, menu_w, FOOTER_H);
         let room = (commit_menu.x - PUSH_GAP - footer.x).max(0.0);
-        let natural = labels.button + 2.0 * BUTTON_PAD;
+        let normal = labels.button + 2.0 * BUTTON_PAD;
+        let push_w = labels.push + 2.0 * BUTTON_PAD;
+        let generate_w = if self.commit_generation_on() {
+            BUTTON_MENU_W + PUSH_GAP
+        } else {
+            0.0
+        };
+        let plugins = self.visible_plugin_buttons(ButtonLocation::GitCommit);
+        let plugins_w: f32 = plugins
+            .iter()
+            .map(|b| b.width.max(BUTTON_SMALL) + PUSH_GAP)
+            .sum();
+        // 只按普通文案决定是否并排。若用 ⌥ 文案或动画中的宽度，按钮显隐会反过来改变下一帧的文案和动作。
+        let beside = labels.push > 0.0
+            && self.commit_can_push()
+            && normal + PUSH_GAP + push_w + generate_w + plugins_w <= room;
+        let natural = match labels.alternate {
+            Some(width) if !beside => width + 2.0 * BUTTON_PAD,
+            _ => normal,
+        };
+        let generate = (generate_w > 0.0 && natural + generate_w <= room).then(|| {
+            Rect::new(
+                commit_menu.x - generate_w,
+                footer.y,
+                BUTTON_MENU_W,
+                FOOTER_H,
+            )
+        });
+        let reserved = if beside { PUSH_GAP + push_w } else { 0.0 };
+        let generate_used = generate.map_or(0.0, |_| generate_w);
+        let plugin_right = generate.unwrap_or(commit_menu).x - PUSH_GAP;
+        let plugin_left = footer.x + natural.min(room) + reserved + PUSH_GAP;
+        let plugin_buttons = if plugins_w > 0.0 {
+            Rect::new(
+                plugin_left,
+                footer.y,
+                (plugin_right - plugin_left).max(0.0),
+                FOOTER_H,
+            )
+        } else {
+            Rect::default()
+        };
+        let mut fitted_plugins_w = 0.0;
+        let mut pr = plugin_buttons.right();
+        for b in plugins {
+            let w = b.width.max(BUTTON_SMALL);
+            if pr - w < plugin_buttons.x {
+                break;
+            }
+            pr -= w + PUSH_GAP;
+            fitted_plugins_w += w + PUSH_GAP;
+        }
+        let available = (room - reserved - generate_used - fitted_plugins_w).max(0.0);
         let width = (self.git.commit.button_motion)
             .map_or(natural, |(from, clock)| clock.between(from, natural));
-        let commit = Rect::new(footer.x, footer.y, width.min(room), FOOTER_H);
-        let generate_x = commit_menu.x - PUSH_GAP - BUTTON_MENU_W;
-        let generate = (self.commit_generation_on() && commit.right() + PUSH_GAP <= generate_x)
-            .then(|| Rect::new(generate_x, footer.y, BUTTON_MENU_W, FOOTER_H));
-        let end = generate.map_or(commit_menu.x, |rect| rect.x);
-        let push_w = labels.push + 2.0 * BUTTON_PAD;
-        let fits = commit.right() + PUSH_GAP + push_w + PUSH_GAP <= end;
-        let push = (self.commit_push_beside() && fits)
-            .then(|| Rect::new(commit.right() + PUSH_GAP, footer.y, push_w, FOOTER_H));
-        (commit, commit_menu, push, generate)
-    }
-
-    /// 这时是否把「提交并推送…」排在提交按钮旁边：有文字宽度可用，没有进行中的合并、变基，
-    /// 也没有在修改上一次提交或并入历史提交（这些情况推送没有意义或需要强制推送）。
-    fn commit_push_beside(&self) -> bool {
-        self.git.commit.labels.push > 0.0
-            && !self.git.commit.amend
-            && self.git.commit.into.is_none()
-            && (self.git.status.as_ref()).is_some_and(|s| s.operation.is_none())
+        let commit = Rect::new(footer.x, footer.y, width.min(available), FOOTER_H);
+        let push = beside.then(|| Rect::new(commit.right() + PUSH_GAP, footer.y, push_w, FOOTER_H));
+        (commit, commit_menu, push, generate, plugin_buttons)
     }
 }

@@ -29,7 +29,7 @@ fn a_saved_password_is_filled_once_and_dropped_when_rejected() {
         "me@filled.passwords.test",
         "s3cret"
     ));
-    let passwords = Passwords::new(target, true);
+    let passwords = Passwords::new(target, true, None);
     assert!(passwords.saved());
 
     let (question, answers) = asked("me", "filled.passwords.test");
@@ -49,7 +49,7 @@ fn a_saved_password_is_filled_once_and_dropped_when_rejected() {
 fn a_password_saved_for_another_login_is_not_sent() {
     let target = "alias.passwords.test";
     assert!(credentials::save_ssh(target, "me@old.example", "s3cret"));
-    let passwords = Passwords::new(target, true);
+    let passwords = Passwords::new(target, true, None);
     let (question, answers) = asked("me", "new.example");
     assert!(passwords.screen(question).unwrap().remember.is_some());
     assert!(answers.try_recv().is_err());
@@ -66,7 +66,7 @@ fn nothing_is_filled_or_offered_when_not_allowed() {
         "me@off.passwords.test",
         "s3cret"
     ));
-    let passwords = Passwords::new(target, false);
+    let passwords = Passwords::new(target, false, None);
     assert!(!passwords.saved());
     let (question, answers) = asked("me", "off.passwords.test");
     assert!(passwords.screen(question).unwrap().remember.is_none());
@@ -83,6 +83,39 @@ fn nothing_is_filled_or_offered_when_not_allowed() {
         reply,
         remember: None,
     };
-    let allowed = Passwords::new(target, true);
+    let allowed = Passwords::new(target, true, None);
     assert!(allowed.screen(host_key).unwrap().remember.is_none());
+}
+
+/// 切换账户重连带过的一次性密码在两阶段登录重置 `filled` 后仍可复用，连续拒绝时清除并交给用户。
+#[test]
+fn prefilled_password_answers_matching_account_once_even_when_remember_is_off() {
+    let passwords = Passwords::new("alice@devbox", false, Some(("alice".into(), "pw".into())));
+    let (wrong_user, wrong_rx) = asked("bob", "devbox");
+    assert!(passwords.screen(wrong_user).is_some());
+    assert!(wrong_rx.try_recv().is_err());
+
+    // 首次登录阶段自动填入并置位 `filled`。
+    let (first, first_rx) = asked("alice", "devbox");
+    assert!(passwords.screen(first).is_none());
+    assert_eq!(first_rx.try_recv().unwrap(), "pw");
+    assert!(passwords.filled.load(Ordering::Relaxed));
+
+    // Windows 首次探测返回后连接流程重置 `filled`，第二阶段登录仍可复用预填密码。
+    passwords.filled.store(false, Ordering::Relaxed);
+    let (deploy, deploy_rx) = asked("alice", "devbox");
+    assert!(passwords.screen(deploy).is_none());
+    assert_eq!(deploy_rx.try_recv().unwrap(), "pw");
+    assert!(passwords.filled.load(Ordering::Relaxed));
+
+    // 同一次登录内再次询问说明服务器拒绝了该密码：清除预填并交给用户。
+    let (rejected, rejected_rx) = asked("alice", "devbox");
+    assert!(passwords.screen(rejected).is_some());
+    assert!(rejected_rx.try_recv().is_err());
+
+    // 即使之后再次重置 `filled`，已清除的预填密码也不会被重新发送。
+    passwords.filled.store(false, Ordering::Relaxed);
+    let (later, later_rx) = asked("alice", "devbox");
+    assert!(passwords.screen(later).is_some());
+    assert!(later_rx.try_recv().is_err());
 }

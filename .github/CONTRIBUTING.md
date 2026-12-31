@@ -105,6 +105,18 @@ include the results in the pull request.
 - Write comments in a formal, neutral style, wrapped at 100 columns. Describe what the code does and
   why, not how it changed over time.
 
+## AI Assistance
+
+AI-assisted contributions are welcome. We do not discourage using AI tools, as long as you review,
+understand, test, and take full responsibility for every change you submit.
+
+- Do not add AI models, assistants, or bots as Git commit co-authors (for example, `Co-Authored-By:`
+  trailers pointing to AI tools or models).
+- If you used AI assistance, you must fill in both **AI Model** and **AI Harness** in the pull
+  request template. Give the specific model name/version and thinking or reasoning effort (for
+  example, `Gemini 4 Carbon (High)`, `Claude Opus 5.6 Max`, or `GPT Astra 6.3 Ultra`), along with
+  the harness or tool used (for example, `Antigravity`, `Claude Code`, `Cursor`, or `Codex`).
+
 ## Commit Messages
 
 Write every commit subject, and every pull request title, in the form `type: subject`:
@@ -116,6 +128,7 @@ Write every commit subject, and every pull request title, in the form `type: sub
   digits, spaces, and ASCII punctuation such as `,` `.` `;` `(` `)` `"`. Non-ASCII characters,
   such as CJK text, full-width punctuation, or emoji, are rejected.
 - The body, if any, is free-form. Explain why the change is needed, and wrap it at 72 columns.
+- Do not include AI `Co-Authored-By:` trailers in commit messages.
 
 Examples:
 
@@ -125,8 +138,9 @@ Examples:
 - `docs: explain the release workflow`
 
 Pull requests are squash-merged into `dev`, so the pull request title becomes the commit message.
-CI checks the title and the subject of every commit in the pull request, and the check fails until
-they match. Some subjects that Git and GitHub write themselves are exempt:
+CI checks the title and the subject of every commit in the pull request, rejects AI
+`Co-Authored-By:` trailers, and the check fails until they conform. Some subjects that Git and
+GitHub write themselves are exempt:
 
 - merge commits, for example after merging `dev` into your branch to resolve conflicts;
 - reverts written by `git revert` or the GitHub Revert button (`Revert "feat: ..."`);
@@ -144,14 +158,20 @@ checks "CI", "Commit messages", and "CLA" must pass before a pull request is mer
 into `main` must also pass "Source branch" and "Release version". Maintainers may ask for changes,
 or close a pull request that does not fit the project's direction.
 
-A pull request becomes a draft when either of these is missing:
+A pull request becomes a draft when any of these conditions is not met:
 
 - A linked issue: write `Fixes #123` in the description, or link the issue under Development.
   Without one, the pull request becomes a draft at once.
 - The CLA signatures of all commit authors. If any is still missing 30 minutes after the pull
   request is opened, it becomes a draft.
+- No AI commit co-authors: if any commit contains an AI `Co-Authored-By:` trailer, the pull request
+  becomes a draft at once and the "Commit messages" check fails.
+- AI disclosure: if the description keeps the `## AI assistance` section or indicates AI assistance
+  was used without filling in both **AI Model** and **AI Harness**, the pull request becomes a
+  draft at once.
 
-Once both are in place, a pull request made a draft this way is marked ready for review again.
+Once all of these are satisfied, a pull request made a draft this way is marked ready for review
+again.
 
 A draft, whoever made it one, is closed 7 days after it became a draft or was reopened. Reopen
 it when it is ready; it is closed again if it stays a draft for another 7 days.

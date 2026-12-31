@@ -10,7 +10,7 @@ use crate::matcher::{Matcher, count_chars, joined};
 /// 预览中保留匹配之前的最大字符数（字符）；更长时前面用「…」代替。
 const PREVIEW_BEFORE: usize = 24;
 /// 预览的最大字符数（个，取自调参，够显示一行的大部分内容）。
-const PREVIEW_CHARS: usize = 160;
+pub(crate) const PREVIEW_CHARS: usize = 160;
 
 /// 搜索结果中的一处匹配：行号、列范围、预览文本和匹配在预览中的位置。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,10 +19,19 @@ pub struct LineMatch {
     pub line: usize,
     /// 匹配在该行内的列范围（字符偏移，从 0 起）。
     pub cols: Range<usize>,
-    /// 该行的预览文本：已去掉行首空白，过长时截去两端，制表符换成空格。
+    /// 该行的预览，保留原始制表符供替换时重放。界面用 [`display_preview`] 显示。
     pub preview: String,
     /// 匹配在 `preview` 中的字节范围（UTF-8 字节偏移）。
     pub highlight: Range<usize>,
+}
+
+/// 仅在显示或导出结果时清理控制字符，分组展开仍然使用原文。
+pub fn display_preview(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(char::is_control) {
+        text.replace(char::is_control, " ").into()
+    } else {
+        text.into()
+    }
 }
 
 /// 搜索内存中的文本（已打开且有未保存修改的文档），最多收 `limit` 处。
@@ -54,7 +63,7 @@ pub(crate) fn joined_matches(
     }
     // 同一行有多处匹配时复用该行的结尾与行首缩进，避免在超长行上重复扫描换行符与前导空白。
     let mut cached: Option<(usize, usize, usize)> = None;
-    matcher.scan_joined(text, starts, |m| {
+    matcher.scan_joined(text, starts, |m, _| {
         let (line_end, indent) = match cached {
             Some((line_byte, end, indent)) if line_byte == m.line_byte => (end, indent),
             _ => {
@@ -70,7 +79,7 @@ pub(crate) fn joined_matches(
             m.bytes.0 - m.line_byte,
             m.bytes.1.min(line_end) - m.line_byte,
         );
-        let (preview, highlight) = preview(line, indent, s, e);
+        let (preview, highlight) = preview(matcher, line, indent, s, e);
         let start = starts[m.line];
         out.push(LineMatch {
             line: m.line,
@@ -130,7 +139,7 @@ pub(crate) fn collect(
         let start = col + count_chars(&bytes[byte..s]);
         (byte, col) = (e, start + count_chars(&bytes[s..e]));
         let indent = *indent.get_or_insert_with(|| line_indent(line));
-        let (preview, highlight) = preview(line, indent, s, e);
+        let (preview, highlight) = preview(matcher, line, indent, s, e);
         out.push(LineMatch {
             line: index,
             cols: start..col,
@@ -160,52 +169,46 @@ fn line_indent(line: &str) -> usize {
 /// # Panics
 ///
 /// `start` 或 `end` 不在 `line` 的字符边界上时 panic。
-fn preview(line: &str, indent: usize, start: usize, end: usize) -> (String, Range<usize>) {
-    let start = start.max(indent);
-    let end = end.max(start);
-
-    // 匹配前面最多留 `PREVIEW_BEFORE` 个字符。
+fn preview(
+    matcher: &Matcher,
+    line: &str,
+    indent: usize,
+    start: usize,
+    end: usize,
+) -> (String, Range<usize>) {
+    // 对依赖匹配前缀的查询，不足预览预算的行必须完整保留，才能用原始查找起点重放。
+    // 截去左侧时，省略号和保留的上文合计已达 PREVIEW_CHARS。
+    let (indent, before) = if matcher.keep_prefix {
+        (0, PREVIEW_CHARS - 1)
+    } else {
+        (indent.min(start), PREVIEW_BEFORE)
+    };
     let from = line[indent..start]
         .char_indices()
         .rev()
-        .nth(PREVIEW_BEFORE - 1)
+        .nth(before - 1)
         .map_or(indent, |(b, _)| indent + b);
-    let ellipsis = from > indent;
-
-    // 按这一行剩下的长度预留（制表符和控制字符换成的空格不比原字符长），过长的行按上限预留；
-    // 预览会一直留在结果里，建好后再去掉截断留下的余量。
-    let rest = line.len() - from + if ellipsis { '…'.len_utf8() } else { 0 };
-    let mut text = String::with_capacity(rest.min(PREVIEW_CHARS * 4));
-
-    if ellipsis {
-        text.push('…');
+    let prefix = if from > indent { "…" } else { "" };
+    let rest = &line[from..];
+    // 优先完整展示命中，单处匹配过长时最多取四倍预算。普通短行可直接整段复制。
+    let mut until = rest.len();
+    if until > PREVIEW_CHARS {
+        let mut chars = rest.char_indices();
+        if let Some((limit, _)) = chars.nth(PREVIEW_CHARS) {
+            until = if end - from <= limit {
+                limit
+            } else {
+                chars
+                    .nth(3 * PREVIEW_CHARS - 1)
+                    .map_or(end - from, |(at, _)| at.min(end - from))
+            };
+        }
     }
-
-    let (mut from_at, mut to_at) = (None, None);
-
-    for (count, (b, c)) in line[from..].char_indices().enumerate() {
-        let b = from + b;
-
-        if b == start {
-            from_at = Some(text.len());
-        }
-
-        if b == end {
-            to_at = Some(text.len());
-        }
-
-        // 达到字符数上限且匹配已完整时停止；匹配本身超过上限的 4 倍（例如正则 `.*`）时也截断。
-        if count >= PREVIEW_CHARS && (b >= end || count >= 4 * PREVIEW_CHARS) {
-            break;
-        }
-
-        text.push(if c == '\t' || c.is_control() { ' ' } else { c });
-    }
-
-    let highlight = from_at.unwrap_or(text.len())..to_at.unwrap_or(text.len());
-    text.shrink_to_fit();
-
-    (text, highlight)
+    let mut text = String::with_capacity(prefix.len() + until);
+    text.push_str(prefix);
+    text.push_str(&rest[..until]);
+    let pos = |at: usize| prefix.len() + (at - from).min(until);
+    (text, pos(start)..pos(end))
 }
 
 /// 按 rope 的规则分行（`\n`、`\r\n`、单独的 `\r`）并对每一行调用 `f`，使搜出的行号与打开后

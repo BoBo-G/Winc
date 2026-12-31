@@ -255,7 +255,7 @@ workspace-picker-remote-hint-edit = { $platform ->
    *[other] Enter 连接 · Tab 修改
 }
 workspace-picker-remote-config = 编辑 SSH 配置文件…
-workspace-picker-remote-local = 打开本机目录…
+workspace-picker-remote-local = 从本机打开…
 workspace-remote-config-failed = 无法创建 SSH 配置文件：{ $error }
 workspace-picker-remote-loading = 正在读取…
 workspace-picker-remote-failed = 无法读取：{ $error }
@@ -263,6 +263,7 @@ workspace-picker-remote-no-folders = 无匹配的目录
 workspace-picker-remote-no-hosts = 暂无主机：输入 用户@主机 连接，或在 ~/.ssh/config 中配置
 workspace-picker-remote-invalid-host = 无匹配的主机，且输入不是有效的主机名
 workspace-remote-dialog-title = 连接到 SSH 主机
+workspace-remote-dialog-hint = 未指定用户名时按 ssh 配置或当前系统用户名登录（写法：用户@主机）
 workspace-remote-dialog-host = 主机
 workspace-remote-dialog-host-placeholder = 用户@主机
 workspace-remote-dialog-port = 端口

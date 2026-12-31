@@ -1,6 +1,8 @@
 //! 保存终端最近的输出：主屏幕和回滚缓冲末尾的行写成带样式的字节，新建终端时先写进去，
 //! 重新打开时接着看到上次的内容。
 
+use std::collections::HashMap;
+
 use super::Terminal;
 use super::perform::sgr_params;
 use super::width::cells;
@@ -39,7 +41,12 @@ impl Terminal {
             lines.pop();
         }
         let from = lines.len().saturating_sub(RECORD_LINES);
-        let texts: Vec<String> = lines[from..].iter().map(line_bytes).collect();
+        let texts: Vec<String> = (lines[from..].iter())
+            .map(|line| {
+                let end = if line.wrapped { "" } else { "\r\n" };
+                line_bytes(line, &HashMap::new()) + end
+            })
+            .collect();
         let mut total: usize = texts.iter().map(String::len).sum();
         let mut first = 0;
         while total > RECORD_BYTES {
@@ -51,10 +58,11 @@ impl Terminal {
 }
 
 /// 返回一行写成的文字：从默认样式开始，样式变化处写 SGR，结束时回到默认样式，各行可以单独
-/// 去掉；不是软换行时以 CR LF 结尾。
+/// 去掉。
 ///
-/// 超链接不保存；宽字符换到下一行时留下的填充格不写，按新的宽度重新折行。
-fn line_bytes(line: &Line) -> String {
+/// `links` 是超链接的编号和地址，不在其中的链接不写。宽字符换到下一行时留下的填充格不写，按新的
+/// 宽度重新折行。
+pub(super) fn line_bytes(line: &Line, links: &HashMap<u16, &str>) -> String {
     let mut out = String::new();
     let mut runs = line.runs.iter().peekable();
     let (mut pen, mut style) = (Style::default(), Style::default());
@@ -63,10 +71,10 @@ fn line_bytes(line: &Line) -> String {
         // 不占格的字符跟着前一个字符的样式。
         if width > 0 {
             while let Some(run) = runs.next_if(|run| usize::from(run.start) <= col) {
-                style = Style {
-                    link: 0,
-                    ..run.style
-                };
+                style = run.style;
+                if !links.contains_key(&style.link) {
+                    style.link = 0;
+                }
             }
             col += width;
         }
@@ -74,18 +82,23 @@ fn line_bytes(line: &Line) -> String {
             continue;
         }
         if style != pen {
-            out.push_str("\x1b[");
-            out.push_str(&sgr_params(&style));
-            out.push('m');
+            out.push_str(&style_bytes(&style, pen.link, links));
             pen = style;
         }
         out.push(c);
     }
     if pen != Style::default() {
-        out.push_str("\x1b[0m");
+        out.push_str(&style_bytes(&Style::default(), pen.link, links));
     }
-    if !line.wrapped {
-        out.push_str("\r\n");
+    out
+}
+
+/// 返回把画笔换成 `style` 的序列。`link` 是换之前的链接，变化时才写链接的序列。
+pub(super) fn style_bytes(style: &Style, link: u16, links: &HashMap<u16, &str>) -> String {
+    let mut out = format!("\x1b[{}m", sgr_params(style));
+    if style.link != link {
+        let uri = links.get(&style.link).copied().unwrap_or_default();
+        out.push_str(&format!("\x1b]8;;{uri}\x1b\\"));
     }
     out
 }

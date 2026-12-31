@@ -27,6 +27,51 @@ fn malformed_frames_are_rejected() {
 }
 
 #[test]
+fn compressed_writes_preserve_the_entire_payload_or_reject_the_frame() {
+    let bytes = vec![b'x'; MAX_FRAME - HEADER];
+    let (code, packed) = encode(true, kind::SAVE_DATA, &bytes);
+    assert_eq!(code, kind::ZLIB);
+    let frame = |payload| Frame {
+        kind: code,
+        id: 17,
+        payload,
+    };
+    let decoded = frame(packed.to_vec()).decode(true).unwrap();
+    assert_eq!((decoded.kind, decoded.id), (kind::SAVE_DATA, 17));
+    assert_eq!(decoded.payload, bytes);
+    assert!(frame(packed.to_vec()).decode(false).is_err());
+
+    for wrong in [bytes.len() - 1, bytes.len() + 1, u32::MAX as usize] {
+        let mut invalid = packed.to_vec();
+        invalid[1..5].copy_from_slice(&(wrong as u32).to_le_bytes());
+        assert!(frame(invalid).decode(true).is_err());
+    }
+    let mut corrupt = packed.to_vec();
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert!(frame(corrupt).decode(true).is_err());
+    let mut extra = packed.to_vec();
+    extra.push(0);
+    assert!(frame(extra).decode(true).is_err());
+    assert!(
+        frame(packed[..packed.len() - 1].to_vec())
+            .decode(true)
+            .is_err()
+    );
+    assert_eq!(encode(true, kind::ANSWER, &bytes).0, kind::ANSWER);
+
+    // 文本头通过采样，后续数据难以压缩。编码器已输出部分内容时也要完整回退。
+    let mut bytes = vec![b'a'; 128 << 10];
+    let mut state = 1u32;
+    for byte in &mut bytes[MIN_BYTES..] {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *byte = (state >> 24) as u8;
+    }
+    let (code, data) = encode(true, kind::SAVE_DATA, &bytes);
+    assert_eq!(code, kind::SAVE_DATA);
+    assert_eq!(data.as_ref(), bytes);
+}
+
+#[test]
 fn fields_are_read_back_in_the_order_they_were_written() {
     let payload = Writer::default()
         .u8(9)

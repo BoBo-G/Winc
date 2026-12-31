@@ -82,8 +82,14 @@ fn non_utf8_paths_in_synctex_are_decoded_and_normalized() {
     let chapter = dir.join("chapters/第一章.tex");
     assert_eq!(s.forward(&main, 12).map(|f| f.0), Some(0));
     assert_eq!(s.forward(&chapter, 8).map(|f| f.0), Some(1));
-    assert_eq!(s.inverse(0, 10.0, 41.0), Some((normalize(&main), 12)));
-    assert_eq!(s.inverse(0, 28.0, 60.0), Some((normalize(&chapter), 3)));
+    assert_eq!(
+        s.inverse(0, 10.0, 41.0),
+        Some((winc_backend::fs::lexical_normalize(&main), 12))
+    );
+    assert_eq!(
+        s.inverse(0, 28.0, 60.0),
+        Some((winc_backend::fs::lexical_normalize(&chapter), 3))
+    );
 
     let folder = "/p/桌面/論文/tex";
     let dir = Path::new(folder);
@@ -95,4 +101,21 @@ fn non_utf8_paths_in_synctex_are_decoded_and_normalized() {
         parsed.forward(&dir.join("main.tex"), 12).map(|f| f.0),
         Some(0)
     );
+}
+
+#[test]
+fn remote_synctex_resolves_virtual_paths_and_rebases_symlinks() {
+    let target = winc_backend::Target::new("devbox").unwrap();
+    let link_dir = winc_backend::virtual_path(&target, b"/home/alice/link");
+    let real_dir = winc_backend::virtual_path(&target, b"/srv/papers/demo");
+    let text = SAMPLE.replace("./main.tex", "/srv/papers/demo/./main.tex");
+    let mut s = Synctex::parse(&text, &real_dir);
+    s.rebase_inputs(&real_dir, &link_dir);
+
+    let main_link = winc_backend::join(&link_dir, "main.tex");
+    let intro_link = winc_backend::join(&link_dir, "chapters/intro.tex");
+    assert_eq!(s.forward(&main_link, 12).map(|f| f.0), Some(0));
+    assert_eq!(s.forward(&intro_link, 8).map(|f| f.0), Some(1));
+    assert_eq!(s.inverse(0, 10.0, 41.0), Some((main_link, 12)));
+    assert_eq!(s.inverse(1, 0.0, 0.0), Some((intro_link, 8)));
 }

@@ -11,10 +11,10 @@ mod wrapping;
 
 use wrapping::*;
 
-pub(crate) use wrapping::WindowKey;
 pub(crate) use wrapping::WrapCancel;
 pub(crate) use wrapping::line_breaks;
 pub use wrapping::{FinishWrap, LineWindow, WrapJob, WrapKey, WrapResult};
+pub(crate) use wrapping::{PREVIEW_LINES, WindowKey};
 
 use std::ops::{ControlFlow, Range};
 use std::rc::Rc;
@@ -142,7 +142,13 @@ impl Wrap {
         for line in first..=new_last.min(text.line_count().saturating_sub(1)) {
             let limit = limits.of(line);
             let size = (self.width, self.rule);
-            let (breaks, len) = measure_line(text, line, size, limit, limits.gaps(line));
+            let (breaks, len) = measure_line(
+                text,
+                line,
+                size,
+                limit,
+                limits.gaps(line, self.rule.advance),
+            );
             fresh.push(line, len, &breaks, limit == usize::MAX);
         }
         let long_from = self.long.partition_point(|l| l.line < first);

@@ -4,6 +4,7 @@
 //! 同样导出。
 
 mod advance;
+mod bidi;
 pub mod fence;
 mod gaps;
 pub mod indent;
@@ -13,6 +14,7 @@ mod words;
 pub mod wrap;
 
 pub use advance::*;
+pub use bidi::{BidiParagraph, BidiRow, is_rtl_char};
 pub use gaps::*;
 pub use lines::*;
 pub use words::*;

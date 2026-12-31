@@ -435,14 +435,12 @@ impl App {
 
     /// 是否对鼠标滚轮和触控板使用过渡。
     ///
-    /// 只有存在显示链接、开着平滑滚动（`editor.smoothScrolling`）和界面动画时使用过渡。
-    /// Windows 和 macOS 14 起按显示器的刷新率绘制；其他系统上按计时器绘制，帧与屏幕刷新不同步，
-    /// 过渡只增加绘制量而不会更平滑。
+    /// 显示链接或 Wayland 的帧回调能跟随屏幕刷新。只靠计时器时不额外绘制过渡帧。
     fn next_wheel_glide(&self) -> bool {
         #[cfg(any(target_os = "macos", windows))]
         let follows_refresh = self.frame.display_link.is_some();
         #[cfg(not(any(target_os = "macos", windows)))]
-        let follows_refresh = false;
+        let follows_refresh = self.waits_for_callback();
         follows_refresh
             && self.smooth_scrolling()
             && self.window.handle.is_some()

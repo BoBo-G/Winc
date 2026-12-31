@@ -9,8 +9,8 @@ use winc_editor::git::{BlameFile, BlamePatch, BlamePreview};
 /// 行尾追溯标注上过滤点击/切行后微抖的最小移动距离（逻辑像素）。
 const BLAME_HOVER_MOVE: f32 = 4.0;
 
-/// 本帧画出的行尾追溯卡片，供指针命中测试使用。
-#[derive(Debug, Clone, Copy)]
+/// 本帧画出的行尾追溯卡片，供指针命中测试和右键菜单使用。
+#[derive(Debug, Clone)]
 pub(crate) struct BlameCardHit {
     /// 卡片所属的行。
     pub(crate) line: usize,
@@ -20,12 +20,21 @@ pub(crate) struct BlameCardHit {
     pub(crate) bridge: Rect,
     /// 卡片中的「查看提交」。
     pub(crate) open: Rect,
+    /// 卡片中可点击的网址链接。
+    pub(crate) links: Vec<(Rect, String)>,
+    /// 卡片显示的提交说明文本。
+    pub(crate) message: String,
 }
 
 impl BlameCardHit {
     /// (`x`, `y`) 是否在卡片或它与标注之间的空隙上。
     pub(crate) fn holds(&self, x: f32, y: f32) -> bool {
         self.card.contains(x, y) || self.bridge.contains(x, y)
+    }
+
+    /// 返回 (`x`, `y`) 处的链接地址。
+    pub(crate) fn link_at(&self, x: f32, y: f32) -> Option<&str> {
+        crate::app::hits::link_at(&self.links, x, y)
     }
 }
 

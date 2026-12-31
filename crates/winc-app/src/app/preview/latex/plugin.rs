@@ -83,14 +83,17 @@ impl App {
         let Destination::Open { base, relative } = background.destination else {
             return None;
         };
-        let pdf = base.join(relative);
+        let pdf = winc_backend::join(&base, &relative);
         let dir = entry.working_directory();
+        let program = background
+            .program
+            .unwrap_or_else(|| command.command.run.command.clone());
         Some(Shared {
             busy: self.latex_plugin_busy(&command.plugin_id, root),
             plugin: command.plugin_id,
             job: Job {
                 root: root.to_path_buf(),
-                program: background.program?.into(),
+                program: program.into(),
                 args: entry.config.args.iter().map(OsString::from).collect(),
                 env: entry.config.env,
                 dir,

@@ -207,6 +207,16 @@ impl<'a> Writer<'a> {
                 self.u8(11);
                 self.bytes(path);
             }
+            Event::OpenWait { fifo, files } => {
+                self.u8(12);
+                self.bytes(fifo);
+                self.u32(files.len() as u32);
+                for (path, line, col) in files {
+                    self.bytes(path);
+                    self.u64(*line);
+                    self.u64(*col);
+                }
+            }
         }
     }
 
@@ -661,6 +671,21 @@ impl<'a> Reader<'a> {
             9 => Event::Graphics(self.graphics()?),
             10 => Event::OpenUrl(self.string()?),
             11 => Event::OpenStdin(self.bytes()?.to_vec()),
+            12 => {
+                let fifo = self.bytes()?.to_vec();
+                let count = self.u32()? as usize;
+                if count == 0 || count > 64 {
+                    return Err(DecodeError("等待打开的文件数量无效"));
+                }
+                let mut files = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let path = self.bytes()?.to_vec();
+                    let line = self.u64()?;
+                    let col = self.u64()?;
+                    files.push((path, line, col));
+                }
+                Event::OpenWait { fifo, files }
+            }
             _ => return Err(DecodeError("未知的事件")),
         })
     }

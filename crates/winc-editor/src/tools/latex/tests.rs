@@ -103,3 +103,41 @@ fn jobs_write_into_the_output_directory() {
     assert_eq!(run.program, Path::new("/bin/pdflatex"));
     assert!(args(&run).contains(&"-output-directory=/cache/latex/paper-1".to_owned()));
 }
+
+#[test]
+fn remote_paths_stay_confined_to_remote_target_and_recognize_windows_tools() {
+    let target = winc_backend::Target::new("devbox").unwrap();
+    let dir = winc_backend::virtual_path(&target, b"/home/me/paper");
+    let chapter = winc_backend::join(&dir, "ch1.tex");
+    let host_of = |path: &Path| winc_backend::locate(path).map(|at| at.target);
+
+    for raw in ["../../../../etc/passwd", r"C:\local\evil.tex"] {
+        let text = format!("% !TEX root = {raw}\n\\section{{a}}");
+        let root = root_of(&chapter, &text, &[]).unwrap();
+        assert_eq!(host_of(&root), Some(target.clone()), "root escaped: {raw}");
+    }
+
+    let parsed = problems(
+        "C:\\local\\evil.tex:3: Boom.\n../../outside.tex:9: Bad.\n",
+        &dir,
+    );
+    assert_eq!(parsed.len(), 2);
+    for problem in &parsed {
+        let file = problem.file.as_deref().unwrap();
+        assert_eq!(host_of(file), Some(target.clone()), "log escaped: {file:?}");
+    }
+
+    let win_xe = PathBuf::from(r"C:\texlive\2025\bin\windows\xelatex.exe");
+    assert_eq!(program_name(&win_xe).as_deref(), Some("xelatex.exe"));
+    assert_eq!(
+        toolchain_from_path(win_xe.clone()),
+        Toolchain::Engines(vec![(Engine::Xe, win_xe)])
+    );
+
+    assert!(compiles_here(&chapter));
+    assert!(!compiles_here(&winc_backend::virtual_path(
+        &target,
+        b"/UNC/server/share/paper.tex"
+    )));
+    assert!(!compiles_here(Path::new("//server/share/paper.tex")));
+}

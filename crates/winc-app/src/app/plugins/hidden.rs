@@ -130,6 +130,10 @@ pub(in crate::app) enum Hidden {
     StatusBarOff,
     /// 侧栏没有显示文件视图。
     SidebarOff,
+    /// 当前窗口没有打开 Git 仓库。
+    NoRepository,
+    /// 侧栏没有显示提交视图。
+    GitCommitOff,
 }
 
 /// 返回插件未开启的原因，插件已开启时为 `None`。
@@ -363,6 +367,8 @@ impl App {
             Hidden::OtherPane => t!("settings-plugin-hidden-other-pane").to_owned(),
             Hidden::StatusBarOff => t!("settings-plugin-hidden-status-bar").to_owned(),
             Hidden::SidebarOff => t!("settings-plugin-hidden-sidebar").to_owned(),
+            Hidden::NoRepository => t!("settings-plugin-hidden-no-repository").to_owned(),
+            Hidden::GitCommitOff => t!("settings-plugin-hidden-git-commit").to_owned(),
         }
     }
 }

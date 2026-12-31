@@ -107,3 +107,52 @@ fn excessive_nodes_or_subgraph_nesting_returns_none() {
     }
     assert_eq!(parse(&nested), None);
 }
+
+#[test]
+fn flowchart_parses_class_def_class_inline_style_and_link_style() {
+    let src = "flowchart LR
+    A[校验请求] -->|通过| B[继续处理]
+    A -->|失败| C[返回错误]
+    D:::success
+    classDef success fill:#DCFCE7,stroke:#15803D,color:#14532D
+    class B,C success
+    style C fill:#FEE2E2,stroke:rgb(220, 38, 38),stroke-width:2px,color:#7F1D1D,unknown:foo
+    linkStyle default stroke:#64748B
+    linkStyle 1 stroke:#DC2626,stroke-width:3px";
+    let Some(Diagram::Flow(flow)) = parse(src) else {
+        panic!("expected flowchart");
+    };
+    let node = |id: &str| flow.nodes.iter().find(|n| n.id == id).unwrap();
+    let success = NodeStyle {
+        fill: Some([0xDC, 0xFC, 0xE7, 0xFF]),
+        stroke: Some([0x15, 0x80, 0x3D, 0xFF]),
+        stroke_width: None,
+        color: Some([0x14, 0x53, 0x2D, 0xFF]),
+    };
+    assert_eq!(node("A").style, NodeStyle::default());
+    assert_eq!(node("B").style, success);
+    assert_eq!(node("D").style, success);
+    assert_eq!(
+        node("C").style,
+        NodeStyle {
+            fill: Some([0xFE, 0xE2, 0xE2, 0xFF]),
+            stroke: Some([0xDC, 0x26, 0x26, 0xFF]),
+            stroke_width: Some(2.0),
+            color: Some([0x7F, 0x1D, 0x1D, 0xFF]),
+        }
+    );
+    assert_eq!(
+        flow.edges[0].style,
+        EdgeStyle {
+            stroke: Some([0x64, 0x74, 0x8B, 0xFF]),
+            stroke_width: None,
+        }
+    );
+    assert_eq!(
+        flow.edges[1].style,
+        EdgeStyle {
+            stroke: Some([0xDC, 0x26, 0x26, 0xFF]),
+            stroke_width: Some(3.0),
+        }
+    );
+}

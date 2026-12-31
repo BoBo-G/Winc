@@ -48,7 +48,8 @@ fn the_server_is_deployed_and_carries_binary_content() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let deployment = Deploy {
+    let mut deployment = Deploy {
+        compression: false,
         dir: "~/.winc-server-test".to_owned(),
         programs: vec![Program::with_content(
             format!("Windows-{}", std::env::consts::ARCH),
@@ -57,16 +58,20 @@ fn the_server_is_deployed_and_carries_binary_content() {
         )],
     };
 
-    // 第一次连接上传程序，再次连接直接启动。
-    for expected in [
-        &[
-            Stage::Checking,
-            Stage::Fetching,
-            Stage::Uploading,
-            Stage::Starting,
-        ][..],
-        &[Stage::Checking, Stage::Starting],
+    // 普通连接先上传程序，开启压缩后复用已有程序；两种连接传输相同的字节。
+    for (compression, expected) in [
+        (
+            false,
+            &[
+                Stage::Checking,
+                Stage::Fetching,
+                Stage::Uploading,
+                Stage::Starting,
+            ][..],
+        ),
+        (true, &[Stage::Checking, Stage::Starting][..]),
     ] {
+        deployment.compression = compression;
         let (connection, stages) = deploy(&target, &deployment);
         assert_eq!(stages, expected);
         remote::register(target.clone(), connection);
@@ -76,7 +81,8 @@ fn the_server_is_deployed_and_carries_binary_content() {
         // 每个字节值都经连接往返：标准输入输出上的任何转换都会使内容不一致。
         let dir = virtual_path(&target, b"/C:/Users/Public/winc over ssh");
         let file = dir.join("bytes.bin");
-        let bytes: Vec<u8> = (0..256 << 10).map(|i: u32| i as u8).collect();
+        let mut bytes = b"fn main() {}\r\n".repeat(512);
+        bytes.extend((0..256 << 10).map(|i: u32| i as u8));
         fs::create_dir_all(&dir).unwrap();
         fs::write(&file, &bytes).unwrap();
         assert!(fs::read(&file).unwrap() == bytes);

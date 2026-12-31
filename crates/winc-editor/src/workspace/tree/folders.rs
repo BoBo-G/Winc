@@ -79,6 +79,16 @@ impl Workspace {
         &self.extra
     }
 
+    /// 附加的文件夹 `folder` 是否由用户亲自添加，而不是由项目文件带来。
+    pub fn is_chosen(&self, folder: &Path) -> bool {
+        self.chosen.iter().any(|chosen| chosen == folder)
+    }
+
+    /// 记下 `folders` 是用户亲自添加的，其中尚未加入的在加入后同样算作用户添加的。
+    pub fn choose_folders(&mut self, folders: impl IntoIterator<Item = PathBuf>) {
+        self.chosen.extend(folders);
+    }
+
     /// 返回工作区的全部文件夹：根目录在前，其后是附加的文件夹。
     pub fn folders(&self) -> impl Iterator<Item = &Path> {
         std::iter::once(self.root.as_path()).chain(self.extra.iter().map(PathBuf::as_path))
@@ -210,6 +220,7 @@ impl Workspace {
             return false;
         };
         self.extra.remove(at);
+        self.chosen.retain(|folder| folder != path);
         self.links.0.retain(|(_, given)| given != path);
         self.expanded.retain(|dir| !dir.starts_with(path));
         self.children.retain(|dir, _| !dir.starts_with(path));

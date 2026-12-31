@@ -762,7 +762,7 @@ impl App {
                     line: m.line,
                     col: Some(m.cols.start),
                     protocol_range: None,
-                    preview: m.preview.clone(),
+                    preview: winc_search::display_preview(&m.preview).into_owned(),
                     marks: std::iter::once(start..start + len).collect(),
                 });
             }

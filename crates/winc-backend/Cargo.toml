@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[dependencies]
+miniz_oxide.workspace = true
+
 # 保存时判断属主（`geteuid`）、复制扩展属性（`fcopyfile`、`fsetxattr`）和落盘（`F_BARRIERFSYNC`）。
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

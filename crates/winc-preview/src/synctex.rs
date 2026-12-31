@@ -70,8 +70,7 @@ impl Synctex {
                     && let Ok(tag) = tag.parse()
                     && !path.is_empty()
                 {
-                    let path = Path::new(path.strip_prefix("./").unwrap_or(path));
-                    out.inputs.push((tag, normalize(&dir.join(path))));
+                    out.inputs.push((tag, resolve_input(dir, path)));
                 }
                 continue;
             }
@@ -132,9 +131,21 @@ impl Synctex {
         out
     }
 
+    /// 将位于 `from` 下的输入文件路径改写到 `to` 下（用于远端符号链接目录的真实路径回映）。
+    pub fn rebase_inputs(&mut self, from: &Path, to: &Path) {
+        if from == to {
+            return;
+        }
+        for (_, path) in &mut self.inputs {
+            if let Ok(rel) = path.strip_prefix(from) {
+                *path = to.join(rel);
+            }
+        }
+    }
+
     /// 返回文件 `file` 第 `line` 行（从 1 起）的位置：（页，从 0 起；横，纵）。
     pub fn forward(&self, file: &Path, line: usize) -> Option<(usize, f32, f32)> {
-        let file = normalize(file);
+        let file = normalize_file(file);
         let groups = || {
             self.inputs
                 .iter()
@@ -213,19 +224,33 @@ fn record(body: &str) -> Option<(u32, u32, f64, f64)> {
     ))
 }
 
-/// 去掉路径里的 `.` 和 `..`，使 `Input:` 中的 `/./` 等写法与编辑器路径一致。
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
+/// 按编译工作目录 `dir` 解析 `Input:` 记录中的路径，保留远端虚拟路径前缀。
+fn resolve_input(dir: &Path, raw: &str) -> PathBuf {
+    if winc_backend::is_remote(dir) {
+        let normalized = if raw.as_bytes().get(1) == Some(&b':') {
+            winc_backend::host_path::from_windows_text(raw)
+                .map(|wire| String::from_utf8_lossy(&wire).into_owned())
+        } else if raw.contains('\\') {
+            Some(raw.replace('\\', "/"))
+        } else {
+            None
+        };
+        let text = normalized.as_deref().unwrap_or(raw);
+        let text = text.strip_prefix("./").unwrap_or(text);
+        if let Some(resolved) = winc_backend::resolve(dir, text) {
+            return resolved;
         }
     }
-    out
+    let path = Path::new(raw.strip_prefix("./").unwrap_or(raw));
+    winc_backend::fs::lexical_normalize(&dir.join(path))
+}
+
+/// 规范化文件路径；远端路径经 `locate` 折叠 `.` 与 `..` 并保持虚拟路径前缀。
+fn normalize_file(file: &Path) -> PathBuf {
+    match winc_backend::locate(file) {
+        Some(at) => winc_backend::virtual_path(&at.target, &at.path),
+        None => winc_backend::fs::lexical_normalize(file),
+    }
 }
 
 /// 常见 Windows ANSI 代码页对应的编码。
@@ -271,15 +296,14 @@ fn non_ascii_inputs(bytes: &[u8]) -> Vec<&[u8]> {
         .collect()
 }
 
-/// 返回工作目录 `dir` 中含非 ASCII 字符的各段目录名。
-fn dir_non_ascii_parts(dir: &Path) -> Vec<&str> {
-    dir.to_str()
-        .map(|s| {
-            s.split(['/', '\\'])
-                .filter(|part| !part.is_empty() && !part.is_ascii())
-                .collect()
-        })
-        .unwrap_or_default()
+/// 返回工作目录 `dir` 中含非 ASCII 字符的各段目录名（远端路径仅取主机侧路径）。
+fn dir_non_ascii_parts(dir: &Path) -> Vec<String> {
+    let native = winc_backend::native_lossy(dir);
+    native
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && !part.is_ascii())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// 非 ASCII 的 `Input:` 路径按 UTF-8 解读时是否已包含工作目录 `dir` 的非 ASCII 目录段。
@@ -289,7 +313,7 @@ fn utf8_inputs_match_dir(inputs: &[&[u8]], dir: &Path) -> bool {
         return true;
     }
     inputs.iter().any(|raw| {
-        std::str::from_utf8(raw).is_ok_and(|s| parts.iter().all(|part| s.contains(part)))
+        std::str::from_utf8(raw).is_ok_and(|s| parts.iter().all(|part| s.contains(part.as_str())))
     })
 }
 
@@ -306,7 +330,7 @@ fn encoding_from_dir(inputs: &[&[u8]], dir: &Path) -> Option<&'static encoding_r
             else {
                 return false;
             };
-            if parts.iter().all(|part| decoded.contains(part)) {
+            if parts.iter().all(|part| decoded.contains(part.as_str())) {
                 matched = true;
             }
         }

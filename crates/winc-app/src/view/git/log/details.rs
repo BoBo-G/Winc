@@ -1,8 +1,8 @@
-//! 详情栏：选中提交的说明、比较、底部的提示，以及可以选中的文字。
+//! 详情栏：选中提交的说明、比较，以及可以选中的文字。
 //!
-//! [`draw_details`] 从选中提交的内容自上而下画出说明、引用徽章、作者与时间、提交号与父提交、
-//! 改动的文件；选中与取回不同步时（`held_details`）先继续显示上一个提交。可选中复制的文字
-//! 记进 `runs`，由 `App::log_text_at` 反查。
+//! [`draw_details`] 上方绘制改动的文件列表，下方绘制可折叠、可调高的「提交信息」抽屉（说明、
+//! 引用徽章、作者与时间、提交号与父子提交、所在分支）；选中与取回不同步时（`held_details`）
+//! 先继续显示上一个提交。可选中复制的文字记进 `runs`，由 `App::log_text_at` 反查。
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -10,13 +10,8 @@ use std::rc::Rc;
 use winc_i18n::t;
 
 use super::*;
-use crate::app::git::log::{AUTHOR_BLOCK, DETAILS_FOOTER, Wrapped};
-
-/// 提示中「单击多选」所按修饰键的写法（见 `App::command_held`）。
-const COMMAND: &str = if cfg!(target_os = "macos") {
-    "⌘"
-} else {
-    "Ctrl"
+use crate::app::git::log::{
+    AUTHOR_BLOCK, INFO_DRAWER_CLOSED, INFO_DRAWER_HEADER, INFO_DRAWER_TOP, LOG_LIST_PAD, Wrapped,
 };
 
 /// 说明 `message` 按宽度 `width`（逻辑像素）折好的行；与上次的结果相同时直接复用缓存。
@@ -80,10 +75,69 @@ fn draw_repository(
     ui_text_small(frame, app, x, row, &text, app.palette.text_dim, clip)
 }
 
-/// 绘制详情标题栏左端的提交号、复制按钮与仓库名（并排显示且未处于比较模式时）。
+/// 返回多选、版本比较或分支比较模式的标题文字。
+fn compare_title(compare: &winc_editor::git::log::Compare) -> String {
+    if compare.branches.is_some() {
+        t!("git-compare-branches-title").to_owned()
+    } else if let Some(count) = compare.commits {
+        t!("git-compare-range-title", count = count)
+    } else {
+        t!("git-compare-title").to_owned()
+    }
+}
+
+/// 在 `header` 内绘制多选/比较模式的标题与右端关闭（`×`）按钮。
 ///
-/// 与右侧的详情折叠开关共用 `parts.details_header` 一条标题栏，省去详情正文中单独的一行
-/// 提交号；上下排列（`parts.details_header.w == 0`）时不画，由 [`draw_details`] 在正文里画。
+/// 并排显示时画在 `parts.details_header` 中，上下排列时复用在详情区顶部。关闭按钮与文件列表
+/// 标题行的视图切换按钮垂直对齐。
+fn draw_compare_header(
+    app: &App,
+    frame: &mut Frame<'_>,
+    compare: &winc_editor::git::log::Compare,
+    header: Rect,
+    clip: Rect,
+    hits: &mut Vec<(Rect, LogTarget)>,
+) {
+    if header.w < 24.0 {
+        return;
+    }
+    let p = &*app.palette;
+    let close = Rect::new(
+        header.right() - PAD - 20.0,
+        header.y + (header.h - 24.0) / 2.0,
+        24.0,
+        24.0,
+    );
+    let hovered = app.pointer.hover == Hover::Log(LogTarget::CloseCompare);
+    draw_button(frame, p, close, clip, hovered, false);
+    let ink = if hovered { p.text } else { p.text_muted };
+    icons::close(frame, center(close), 7.0, ink, clip);
+    let hit = close.intersect(clip);
+    if hit.w > 0.0 && hit.h > 0.0 {
+        hits.push((hit, LogTarget::CloseCompare));
+    }
+    let title_room = (close.x - 8.0 - (header.x + PAD)).max(0.0);
+    if title_room > 0.0 {
+        let title_clip = Rect::new(header.x + PAD, header.y, title_room, header.h).intersect(clip);
+        let title = compare_title(compare);
+        let shown = ellipsize(frame, &title, app.fonts.ui_small, title_room);
+        ui_text_small(
+            frame,
+            app,
+            header.x + PAD,
+            header,
+            &shown,
+            p.text,
+            title_clip,
+        );
+    }
+}
+
+/// 绘制详情标题栏：单提交时显示提交号、复制按钮与仓库名；多选或比较模式时显示模式标题与
+/// 右端关闭按钮。
+///
+/// 上下排列（`parts.details_header.w == 0`）时不画，由 [`draw_details`] / [`draw_compare`] 在
+/// 正文顶部绘制。
 pub(super) fn draw_details_header(
     app: &App,
     frame: &mut Frame<'_>,
@@ -92,7 +146,11 @@ pub(super) fn draw_details_header(
     hits: &mut Vec<(Rect, LogTarget)>,
 ) {
     let header = parts.details_header;
-    if header.w <= 0.0 || view.compare.is_some() || view.commits.is_empty() {
+    if header.w <= 0.0 || view.commits.is_empty() {
+        return;
+    }
+    if let Some(compare) = &view.compare {
+        draw_compare_header(app, frame, compare, header, header, hits);
         return;
     }
     let Some(selected) = view.selected.and_then(|i| view.commits.get(i)) else {
@@ -162,43 +220,53 @@ pub(super) fn draw_details_header(
     }
 }
 
-/// 绘制详情一栏：选中提交的说明、引用徽章、作者与时间、提交号与父提交、改动的文件。
+type DetailsHits<'a> = (
+    &'a mut Vec<(Rect, LogTarget)>,
+    &'a mut Vec<usize>,
+    &'a mut Vec<TextRun>,
+    &'a mut Vec<(Rect, String)>,
+);
+
+/// 绘制详情一栏：上方为改动的文件列表，下方为与提交视图抽屉同款的可折叠、可调高的「提交信息」
+/// 抽屉（标题、正文、引用徽章、作者与时间、提交号与父子提交、所在分支）。
 ///
-/// 返回内容底部的位置（逻辑像素）。
+/// 返回 `(文件区内容底部, 提交信息内容底部)`（逻辑像素）。
 pub(super) fn draw_details(
     app: &App,
     frame: &mut Frame<'_>,
     view: &LogView,
     parts: &LogParts,
-    (hits, long_files, runs): (
-        &mut Vec<(Rect, LogTarget)>,
-        &mut Vec<usize>,
-        &mut Vec<TextRun>,
-    ),
-) -> f32 {
+    (hits, long_files, runs, log_links): DetailsHits<'_>,
+) -> (f32, f32) {
     let p = &*app.palette;
     let area = parts.details;
     if area.w <= 0.0 || area.h <= 0.0 {
-        return area.y;
+        return (area.y, area.y);
     }
     // 内容的上沿（随滚动往上走）：没有内容时返回它，内容高度就是 0。
     let top = area.y - drawn_scroll(view.details_scroll);
     // 列表空着（筛完没有、还在读、出错）：提示在 `draw_list` 里整个标签居中写，这里不画。
     if view.commits.is_empty() {
-        return top;
+        return (top, area.y);
     }
     if let Some(compare) = &view.compare {
-        return draw_compare(app, frame, view, compare, area, (hits, long_files));
+        let in_header = parts.details_header.w > 0.0;
+        return (
+            draw_compare(
+                app,
+                frame,
+                view,
+                compare,
+                area,
+                in_header,
+                (hits, long_files),
+            ),
+            area.y,
+        );
     }
-    // 最下面一行快捷键提示在 `draw_details_footer` 里画（不跟着内容淡入）；留 2px 呼吸间距避免裁切文字紧贴底线。
-    let area = Rect::new(
-        area.x,
-        area.y,
-        area.w,
-        (area.h - DETAILS_FOOTER - 2.0).max(0.0),
-    );
+    // 上方是文件列表，下方是可折叠、可调高的「提交信息」抽屉。
+    let (files_area, drawer_area, info_content) = app.log_details_split(area);
     let Some(selected) = view.selected.and_then(|i| view.commits.get(i)) else {
-        // 和其他空列表共用 `draw_empty_state`。
         draw_empty_state(
             app,
             frame,
@@ -206,8 +274,104 @@ pub(super) fn draw_details(
             t!("git-log-no-selection"),
             Some(t!("git-log-no-selection-detail")),
         );
-        return top;
+        return (top, area.y);
     };
+
+    let oid_in_header = parts.details_header.w > 0.0;
+    let info_open = app.log_commit_info_open();
+    let x = area.x + PAD;
+    let width = (area.w - 2.0 * PAD).max(0.0);
+
+    // 抽屉上沿分隔线与拖动命中条（与提交视图底部抽屉同款）。
+    if drawer_area.h > 0.0 {
+        let active_divider = app.log_commit_info_dividing()
+            || app.pointer.hover == Hover::Log(LogTarget::CommitInfoDivider);
+        frame.rect_clipped(
+            Rect::new(
+                drawer_area.x,
+                if active_divider {
+                    drawer_area.y - 0.5
+                } else {
+                    drawer_area.y
+                },
+                drawer_area.w,
+                if active_divider { 2.0 } else { 1.0 },
+            ),
+            0.0,
+            if active_divider {
+                p.accent
+            } else {
+                p.separator
+            },
+            area,
+        );
+        if info_open
+            && app.git.log.commit_info_motion.is_none()
+            && drawer_area.h > INFO_DRAWER_CLOSED
+        {
+            let divider_hit = Rect::new(drawer_area.x, drawer_area.y - 3.0, drawer_area.w, 6.0);
+            hits.insert(0, (divider_hit, LogTarget::CommitInfoDivider));
+        }
+    }
+
+    // 抽屉标题行：左侧小号淡色「提交信息」+ 旋转 chevron（与「提交历史 / 大纲」一致）。
+    let head = Rect::new(
+        drawer_area.x + 8.0,
+        drawer_area.y + INFO_DRAWER_TOP,
+        (drawer_area.w - 16.0).max(0.0),
+        INFO_DRAWER_HEADER,
+    );
+    let hovered_toggle = app.pointer.hover == Hover::Log(LogTarget::ToggleCommitInfo);
+    if drawer_area.h >= INFO_DRAWER_HEADER && head.w > 0.0 {
+        let shade = Rect::new(head.x, head.y + 1.0, head.w, head.h - 2.0);
+        if hovered_toggle {
+            frame.rect_clipped(shade, RADIUS_ROW, p.hover, drawer_area);
+        }
+        let turned = app.log_commit_info_shown() * std::f32::consts::FRAC_PI_2;
+        let chevron_ink = if hovered_toggle {
+            p.text_muted
+        } else {
+            p.text_dim
+        };
+        icons::chevron_turned(
+            frame,
+            (head.x + 10.0, head.y + head.h / 2.0),
+            6.0,
+            turned,
+            chevron_ink,
+            drawer_area,
+        );
+        let title_end = ui_text_small(
+            frame,
+            app,
+            head.x + 22.0,
+            head,
+            t!("git-log-commit-info"),
+            p.text_muted,
+            drawer_area,
+        );
+        let hit = head.intersect(drawer_area);
+        if hit.w > 0.0 && hit.h > 0.0 {
+            hits.push((hit, LogTarget::ToggleCommitInfo));
+        }
+        // 收起时在标题右侧轻声提示当前提交标题。
+        if !info_open && app.git.log.commit_info_motion.is_none() {
+            let preview_room = (head.right() - 8.0 - (title_end + 8.0)).max(0.0);
+            if preview_room > 24.0 {
+                let preview = ellipsize(frame, &selected.subject, app.fonts.ui_small, preview_room);
+                ui_text_small(
+                    frame,
+                    app,
+                    title_end + 8.0,
+                    head,
+                    &preview,
+                    p.text_dim,
+                    drawer_area,
+                );
+            }
+        }
+    }
+
     // 新选的提交的详情还没取齐、又刚开始取：继续显示上一个提交的详情（`previous`），取回来
     // 一次换掉。画着的提交与选中的提交不同时，它的文件、提交号点击无效，命中范围先收集到
     // 一边再丢弃。
@@ -218,26 +382,82 @@ pub(super) fn draw_details(
         Some((commit, d)) => (commit, Some(d), &mut ignored),
         None => (selected, current, hits),
     };
-    let x = area.x + PAD;
-    let width = area.w - 2.0 * PAD;
-    let mut y = area.y + details_top(app.fonts.line_height) - drawn_scroll(view.details_scroll);
 
-    // 说明：第一行用正文字号，其余淡色小字，按宽度折行。
+    // 上方区域：改动的文件列表（默认可见，无需滚动）。
+    let files_bottom = if files_area.h > 0.0 {
+        let mut fy = files_area.y + LOG_LIST_PAD - drawn_scroll(view.details_scroll);
+        match details {
+            None => fy,
+            Some(details) => {
+                if let Some(error) = &details.error {
+                    let row = Rect::new(x, fy, width, 22.0);
+                    ui_text_small(frame, app, x, row, error, p.warning, files_area);
+                    fy += 26.0;
+                }
+                match &details.files {
+                    None => {
+                        if !app.log_quiet() {
+                            let row = Rect::new(x, fy, width, 22.0);
+                            let text = t!("git-log-details-loading-files");
+                            ui_text_small(frame, app, x, row, text, p.text_dim, files_area);
+                        }
+                        fy + 22.0
+                    }
+                    Some(files) => draw_files(
+                        app,
+                        frame,
+                        files,
+                        (x, fy, width),
+                        files_area,
+                        (hits, long_files),
+                        app.log_details_shown_file(view),
+                    ),
+                }
+            }
+        }
+    } else {
+        files_area.y
+    };
+
+    // 下方抽屉正文：完整的提交信息，严格左对齐，独立滚动。
+    if info_content.h <= 0.0 {
+        return (files_bottom, info_content.y);
+    }
+    let area = info_content;
+    let mut y = info_content.y + 2.0 - drawn_scroll(app.git.log.commit_info_scroll);
     let message = details
         .and_then(|d| d.message.as_deref())
         .unwrap_or(&commit.subject);
     let (subject, body) = message.split_once('\n').unwrap_or((message, ""));
     let (subject, body) = (subject.trim(), body.trim());
     let wrapped = wrapped(app, frame, message, width);
+    let subject_urls = crate::system::find_http_urls(subject);
+    let subject_links_start = log_links.len();
     // 说明、作者、邮箱、时间都可以用鼠标选中、⌘C 复制（`selectable`）。
     for (i, line) in wrapped.subject.iter().enumerate() {
         let row = Rect::new(x, y, width, 24.0);
         let style = (app.fonts.ui, p.text, i > 0, None);
         let start = subject[..line.start].chars().count();
         let text = (&subject[line.clone()], 0, start);
-        selectable(app, frame, runs, (x, row), text, style, area);
+        selectable(
+            app,
+            frame,
+            runs,
+            (x, row),
+            text,
+            style,
+            Some((subject, line.clone(), &subject_urls, log_links)),
+            area,
+        );
         y += 24.0;
     }
+    underline_hovered_link(
+        frame,
+        app,
+        app.fonts.ui,
+        area,
+        &log_links[subject_links_start..],
+    );
     if !body.is_empty() {
         y += 4.0;
         // 长说明先折叠，改动的文件才不会被挤到屏幕之外；展开后写全，可以再收起。
@@ -248,19 +468,44 @@ pub(super) fn draw_details(
             true => BODY_LINES,
             false => total,
         };
-        let paragraphs = body.lines().zip(&wrapped.body).enumerate();
-        let lines = paragraphs.flat_map(|(at, (paragraph, lines))| {
+        let body_urls: Vec<Vec<std::ops::Range<usize>>> =
+            body.lines().map(crate::system::find_http_urls).collect();
+        let body_links_start = log_links.len();
+        let paragraphs = body.lines().zip(&wrapped.body).zip(&body_urls).enumerate();
+        let lines = paragraphs.flat_map(|(at, ((paragraph, lines), urls))| {
             lines.iter().enumerate().map(move |(i, line)| {
                 let start = paragraph[..line.start].chars().count();
-                ((&paragraph[line.clone()], at + 1, start), i > 0)
+                (
+                    (&paragraph[line.clone()], at + 1, start),
+                    i > 0,
+                    paragraph,
+                    line.clone(),
+                    urls,
+                )
             })
         });
-        for (text, soft) in lines.take(shown) {
+        for (text, soft, paragraph, slice, urls) in lines.take(shown) {
             let row = Rect::new(x, y, width, 20.0);
             let style = (app.fonts.ui_small, p.text_muted, soft, None);
-            selectable(app, frame, runs, (x, row), text, style, area);
+            selectable(
+                app,
+                frame,
+                runs,
+                (x, row),
+                text,
+                style,
+                Some((paragraph, slice, urls.as_slice(), log_links)),
+                area,
+            );
             y += 20.0;
         }
+        underline_hovered_link(
+            frame,
+            app,
+            app.fonts.ui_small,
+            area,
+            &log_links[body_links_start..],
+        );
         if foldable {
             let row = Rect::new(x, y, width, 20.0);
             let label = match expanded {
@@ -326,7 +571,7 @@ pub(super) fn draw_details(
     draw_avatar(app, frame, commit, (x + 7.0, y + 11.0), area);
     let style = (size, p.text, false, None);
     let text = (commit.author.as_str(), AUTHOR_BLOCK, 0);
-    let author_end = selectable(app, frame, runs, (x + 22.0, row), text, style, area);
+    let author_end = selectable(app, frame, runs, (x + 22.0, row), text, style, None, area);
     // 邮箱很长（自动生成的长地址）时从末尾截短，不伸出详情一栏。
     let email_room = (x + width - author_end - 6.0).max(0.0);
     if email_room >= 24.0 && !commit.email.is_empty() {
@@ -334,7 +579,16 @@ pub(super) fn draw_details(
         let full = (email != commit.email).then_some(commit.email.as_str());
         let style = (size, p.text_dim, false, full);
         let text = (&*email, AUTHOR_BLOCK + 1, 0);
-        selectable(app, frame, runs, (author_end + 6.0, row), text, style, area);
+        selectable(
+            app,
+            frame,
+            runs,
+            (author_end + 6.0, row),
+            text,
+            style,
+            None,
+            area,
+        );
     }
     y += 22.0;
     let row = Rect::new(x, y, width, 22.0);
@@ -343,7 +597,16 @@ pub(super) fn draw_details(
         .map_or(0, |d| d.as_secs() as i64);
     let time_style = (size, p.text_muted, false, None);
     let time_text = (commit.local.as_str(), AUTHOR_BLOCK + 2, 0);
-    let mut end = selectable(app, frame, runs, (x, row), time_text, time_style, area);
+    let mut end = selectable(
+        app,
+        frame,
+        runs,
+        (x, row),
+        time_text,
+        time_style,
+        None,
+        area,
+    );
     // 「今天」「昨天」「N 分钟前」比日期多给出信息时才写；只有日期就不重复。
     if is_relative_time(commit, now) {
         let relative = display_time(commit, now);
@@ -358,7 +621,6 @@ pub(super) fn draw_details(
 
     // 提交号（仅上下排列时写在这里；并排时已在详情标题栏左端）、父提交、子提交与所在分支：
     // 左侧标签统一按最长标签对齐，让各行首个内容从同一横坐标开始。
-    let oid_in_header = parts.details_header.w > 0.0;
     let children = app.log_child_oids(view, commit);
     let branches_failed = details.is_some_and(|d| d.branches_failed);
     let parents_label = (!commit.parents.is_empty())
@@ -438,37 +700,7 @@ pub(super) fn draw_details(
     if !branches_failed {
         y = draw_branches(app, frame, details, (x, value_x, y, width), area, hits);
     }
-
-    // 改动的文件。
-    y += 8.0;
-    frame.rect_clipped(Rect::new(x, y, width, 1.0), 0.0, p.separator, area);
-    y += 8.0;
-    let Some(details) = details else {
-        return y;
-    };
-    if let Some(error) = &details.error {
-        let row = Rect::new(x, y, width, 22.0);
-        ui_text_small(frame, app, x, row, error, p.warning, area);
-        y += 26.0;
-    }
-    let Some(files) = &details.files else {
-        // 刚开始取时先空着（`log_quiet`），一般马上就有，不会先显示提示再换掉。
-        if !app.log_quiet() {
-            let row = Rect::new(x, y, width, 22.0);
-            let text = t!("git-log-details-loading-files");
-            ui_text_small(frame, app, x, row, text, p.text_dim, area);
-        }
-        return y + 22.0;
-    };
-    draw_files(
-        app,
-        frame,
-        files,
-        (x, y, width),
-        area,
-        (hits, long_files),
-        app.log_details_shown_file(view),
-    )
+    (files_bottom, y)
 }
 
 /// 绘制一组带标签的提交号（父提交或子提交）：在行首时值从 `value_x` 对齐开始，同行跟在
@@ -713,63 +945,43 @@ fn draw_compare(
     view: &LogView,
     compare: &winc_editor::git::log::Compare,
     area: Rect,
+    in_header: bool,
     (hits, long_files): (&mut Vec<(Rect, LogTarget)>, &mut Vec<usize>),
 ) -> f32 {
     let p = &*app.palette;
     let x = area.x + PAD;
     let width = area.w - 2.0 * PAD;
-    let mut y = area.y + details_top(app.fonts.line_height) - drawn_scroll(view.details_scroll);
-    let row = Rect::new(x, y, width, 24.0);
+    let mut y = area.y + LOG_LIST_PAD - drawn_scroll(view.details_scroll);
+    if !in_header {
+        draw_compare_header(
+            app,
+            frame,
+            compare,
+            Rect::new(area.x, y, area.w, 24.0),
+            area,
+            hits,
+        );
+        y += 28.0;
+    }
     match &compare.branches {
         Some(sides) => {
-            let title = t!("git-compare-branches-title");
-            ui_text(frame, app, x, row, title, p.text, area);
-            y += 30.0;
             y = draw_branch_sides(app, frame, sides, (x, y, width), area, hits);
             let row = Rect::new(x, y, width, 22.0);
             let forked = t!("git-compare-forked", commit = short(&compare.from));
             ui_text_small(frame, app, x, row, &forked, p.text_dim, area);
-            y += 24.0;
+            y += 22.0;
+            y += 6.0;
+            frame.rect_clipped(Rect::new(x, y, width, 1.0), 0.0, p.separator, area);
+            y += 10.0;
         }
-        None => match compare.commits {
-            Some(count) => {
-                let title = t!("git-compare-range-title", count = count);
-                ui_text(frame, app, x, row, &title, p.text, area);
-                y += 30.0;
-            }
-            None => {
-                ui_text(frame, app, x, row, t!("git-compare-title"), p.text, area);
-                y += 30.0;
-                y = draw_compare_versions(app, frame, view, compare, (x, y, width), area);
-            }
-        },
+        None if compare.commits.is_some() => {}
+        None => {
+            y = draw_compare_versions(app, frame, view, compare, (x, y, width), area);
+            y += 6.0;
+            frame.rect_clipped(Rect::new(x, y, width, 1.0), 0.0, p.separator, area);
+            y += 10.0;
+        }
     }
-    let row = Rect::new(x, y, width, 20.0);
-    // 选中几个提交时 `Esc` 只留下当前的提交，不是退出一个比较。
-    let esc = match compare.commits {
-        Some(_) => t!("git-log-hint-exit-multi"),
-        None => t!("git-log-hint-exit-compare"),
-    };
-    let items: [(String, &str); 3] = if app.git.log.file.is_some() {
-        [
-            ("↑↓".into(), t!("git-log-hint-select-file")),
-            (t!("common-key-enter").into(), t!("git-log-hint-open-diff")),
-            ("←".into(), t!("git-log-hint-return")),
-        ]
-    } else {
-        [
-            ("Tab".into(), t!("git-log-hint-file-list")),
-            ("Esc".into(), esc),
-            (
-                t!("git-log-hint-click").into(),
-                t!("git-log-hint-view-commit"),
-            ),
-        ]
-    };
-    draw_hints(app, frame, row, &items, area);
-    y += 30.0;
-    frame.rect_clipped(Rect::new(x, y, width, 1.0), 0.0, p.separator, area);
-    y += 10.0;
     if let Some(error) = &compare.error {
         let row = Rect::new(x, y, width, 22.0);
         ui_text_small(frame, app, x, row, error, p.warning, area);
@@ -812,105 +1024,6 @@ fn draw_compare(
     }
 }
 
-/// 绘制详情一栏最下面一行快捷键提示：如何用键盘进入文件列表，以及 `⌘` 单击逐个选中几个
-/// 提交。
-///
-/// 不画在 `draw_details` 里：换选中的提交时详情的内容淡入（`DETAILS_FADE`），这一行和提交
-/// 无关，跟着淡入会使每次点击都闪烁一次。比较、合并查看时提示在比较的内容里，这里不画。
-pub(super) fn draw_details_footer(
-    app: &App,
-    frame: &mut Frame<'_>,
-    view: &LogView,
-    parts: &LogParts,
-) {
-    let p = &*app.palette;
-    let area = parts.details;
-    if area.w <= 0.0
-        || area.h < DETAILS_FOOTER
-        || view.commits.is_empty()
-        || view.compare.is_some()
-        || view.selected.is_none()
-    {
-        return;
-    }
-    let row = Rect::new(
-        area.x,
-        area.bottom() - DETAILS_FOOTER,
-        area.w,
-        DETAILS_FOOTER,
-    );
-    frame.rect(Rect::new(area.x, row.y, area.w, 1.0), p.separator);
-    let mut items: Vec<(String, &str)> = if app.git.log.file.is_some() {
-        vec![
-            ("↑↓".into(), t!("git-log-hint-select-file")),
-            (t!("common-key-enter").into(), t!("git-log-hint-open-diff")),
-            ("←".into(), t!("git-log-hint-return")),
-        ]
-    } else {
-        vec![
-            ("Tab".into(), t!("git-log-hint-file-list")),
-            (
-                t!("git-log-hint-double-click").into(),
-                t!("git-log-hint-open-diff"),
-            ),
-            (
-                t!("git-log-hint-cmd-click", key = COMMAND),
-                t!("git-log-hint-multi-select"),
-            ),
-        ]
-    };
-    // 顺着线、父提交跳过以后：显示如何返回。
-    if !app.git.log.back.is_empty()
-        && let Some(key) = winc_keymap::shortcut(Action::GoBack)
-    {
-        items.insert(0, (key, t!("git-log-hint-go-back")));
-    }
-    let hints = Rect::new(area.x + PAD, row.y, area.w - 2.0 * PAD, row.h);
-    draw_hints(app, frame, hints, &items, row);
-}
-
-/// 绘制一行快捷键提示：每一项是一个键帽加淡色的动作，项与项之间隔开 `GAP` 逻辑像素；放不下
-/// 时从后往前去掉整项，不截半句。
-///
-/// 键和说明分开画：键在键帽里，说明在右侧，扫视时容易找到按键。
-pub(super) fn draw_hints(
-    app: &App,
-    frame: &mut Frame<'_>,
-    row: Rect,
-    items: &[(String, &str)],
-    clip: Rect,
-) {
-    /// 键帽的高度（逻辑像素，取自调参）。
-    const CAP_H: f32 = 18.0;
-    /// 键帽里文字左右的留白（逻辑像素，取自调参）。
-    const CAP_PAD: f32 = 6.0;
-    /// 相邻两项之间的间隔（逻辑像素，取自调参）。
-    const GAP: f32 = 14.0;
-    let p = &*app.palette;
-    let size = app.fonts.ui_small;
-    let widths: Vec<(f32, f32)> = items
-        .iter()
-        .map(|(key, label)| {
-            let cap = frame.measure(Font::ui(size), key) + 2.0 * CAP_PAD;
-            (cap, frame.measure(Font::ui(size), label))
-        })
-        .collect();
-    let mut count = items.len();
-    let total = |n: usize| -> f32 {
-        widths[..n].iter().map(|(c, l)| c + 5.0 + l).sum::<f32>() + GAP * n.saturating_sub(1) as f32
-    };
-    while count > 0 && total(count) > row.w {
-        count -= 1;
-    }
-    let mut x = row.x;
-    for ((key, label), (cap_w, _)) in items.iter().zip(&widths).take(count) {
-        let cap = Rect::new(x, (row.y + (row.h - CAP_H) / 2.0).round(), *cap_w, CAP_H);
-        frame.rect_clipped(cap, 4.0, p.selected_inactive, clip);
-        ui_text_small(frame, app, cap.x + CAP_PAD, cap, key, p.text_muted, clip);
-        x = ui_text_small(frame, app, cap.right() + 5.0, row, label, p.text_dim, clip) + GAP;
-    }
-}
-
 /// 新选的提交的详情还没取齐、又刚开始取（`log_quiet`）时继续显示上一个提交和它的详情。
 fn held_details<'a>(
     app: &App,
@@ -942,6 +1055,14 @@ pub(super) fn shown_oid(app: &App, view: &LogView) -> Option<String> {
 /// 这一行有选中的部分时先铺上选区的底色（与编辑区的选区同一个颜色）。坐标是逻辑像素，
 /// 返回字的右端 x。`text` 是（这一行的字，段号，段内起点，见 [`TextRun`]），`style` 是
 /// （字号，颜色，是不是上一行折下来的，截短时完整的原文）。
+type LinkSpan<'a> = (
+    &'a str,
+    std::ops::Range<usize>,
+    &'a [std::ops::Range<usize>],
+    &'a mut Vec<(Rect, String)>,
+);
+
+#[allow(clippy::too_many_arguments)]
 fn selectable(
     app: &App,
     frame: &mut Frame<'_>,
@@ -949,6 +1070,7 @@ fn selectable(
     (x, row): (f32, Rect),
     (text, block, start): (&str, usize, usize),
     (size, color, soft, full): (f32, Color, bool, Option<&str>),
+    link: Option<LinkSpan<'_>>,
     clip: Rect,
 ) -> f32 {
     let mut edges = Vec::with_capacity(text.len());
@@ -973,6 +1095,13 @@ fn selectable(
         frame.rect_clipped(band, 2.0, app.palette.selection, clip);
     }
     runs.push(run);
+    if let Some((paragraph, slice, urls, out)) = link
+        && !urls.is_empty()
+    {
+        return draw_text_with_links(
+            frame, app, size, x, row, clip, paragraph, slice, urls, color, out,
+        );
+    }
     if size == app.fonts.ui {
         ui_text(frame, app, x, row, text, color, clip)
     } else {

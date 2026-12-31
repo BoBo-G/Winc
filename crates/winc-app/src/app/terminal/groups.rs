@@ -413,6 +413,9 @@ impl TerminalPanel {
             if i < self.want_outputs.len() {
                 self.want_outputs.remove(i);
             }
+            if i < self.want_kept.len() {
+                self.want_kept.remove(i);
+            }
             if i < self.want_into.len() {
                 self.want_into.remove(i);
             }

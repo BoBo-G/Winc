@@ -68,7 +68,7 @@ impl CodeSource {
 pub(in crate::app::plugins) fn opened_params_for(
     page: &PluginPage,
     grants: &[Permission],
-    roots: (Option<&Path>, Option<&Path>),
+    roots: scope::WorkspaceRoots<'_>,
 ) -> Json {
     let mut fields = page_fields_for(page, grants, roots);
     fields.extend(page.size.fields());
@@ -79,7 +79,7 @@ pub(in crate::app::plugins) fn opened_params_for(
 fn page_fields_for(
     page: &PluginPage,
     grants: &[Permission],
-    roots: (Option<&Path>, Option<&Path>),
+    roots: scope::WorkspaceRoots<'_>,
 ) -> Vec<(&'static str, Json)> {
     let mut fields = vec![
         ("page", Json::String(page.page.clone())),
@@ -110,15 +110,23 @@ fn page_fields_for(
 /// 返回页面标签 `page` 的 `winc/pageOpened` 参数：页面标识、标签编号，文件页面另有文件的
 /// `path` 与 `remote`（见 [`file_fields`]）。
 pub(in crate::app::plugins) fn opened_params(page: &PluginPage) -> Json {
-    opened_params_for(page, &[Permission::AllFiles], (None, None))
+    opened_params_for(
+        page,
+        &[Permission::AllFiles],
+        scope::WorkspaceRoots::empty(),
+    )
 }
 
 /// 标签作为动作目标或焦点时共用的页面字段。
 pub(super) fn page_target(page: &PluginPage) -> BTreeMap<String, Json> {
-    let mut fields: BTreeMap<String, Json> =
-        (page_fields_for(page, &[Permission::AllFiles], (None, None)).into_iter())
-            .map(|(key, value)| (key.to_owned(), value))
-            .collect();
+    let mut fields: BTreeMap<String, Json> = (page_fields_for(
+        page,
+        &[Permission::AllFiles],
+        scope::WorkspaceRoots::empty(),
+    )
+    .into_iter())
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect();
     fields.insert("plugin".into(), Json::String(page.plugin.clone()));
     fields
 }

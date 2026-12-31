@@ -60,17 +60,17 @@ fn inlays_follow_edits_and_replace_per_server_and_range() {
     ));
     assert!(!doc.set_inlays(3, rev, 0..1, Vec::new()));
     // 「: i32」宽 5 列加右侧间隔 1 列，与同一位置的「!」（2 列）合并。
-    assert_eq!(doc.inlay_gaps(0).0, [(5, 8), (10, 3)]);
-    assert_eq!(doc.inlay_gaps(1).0, [(5, 5)]);
+    assert_eq!(doc.inlay_gaps(0).cells, [(5, 8), (10, 3)]);
+    assert_eq!(doc.inlay_gaps(1).cells, [(5, 5)]);
 
     // 新的结果替换该服务器的全部提示：请求范围外的旧提示一并移除，其他服务器的保留。
     assert!(doc.set_inlays(FIRST, rev, 0..1, vec![inlay(5, ": i32", FIRST)]));
-    assert_eq!(doc.inlay_gaps(1).0, []);
-    assert_eq!(doc.inlay_gaps(0).0, [(5, 8), (10, 3)]);
+    assert_eq!(doc.inlay_gaps(1).cells, []);
+    assert_eq!(doc.inlay_gaps(0).cells, [(5, 8), (10, 3)]);
 
     doc.selection = Selection::point(5);
     doc.execute(Command::Insert("bc".into()), 10, 4);
-    assert_eq!(doc.inlay_gaps(0).0, [(7, 8), (12, 3)]);
+    assert_eq!(doc.inlay_gaps(0).cells, [(7, 8), (12, 3)]);
     assert!(!doc.set_inlays(FIRST, rev, 0..1, Vec::new()));
     doc.selection = Selection::new(11, 13);
     doc.execute(Command::Backspace { word: false }, 10, 4);
@@ -78,7 +78,7 @@ fn inlays_follow_edits_and_replace_per_server_and_range() {
     doc.execute(Command::Insert("\n".into()), 10, 4);
     doc.selection = Selection::point(0);
     doc.execute(Command::Insert("\n".into()), 10, 4);
-    assert_eq!(doc.inlay_gaps(1).0, [(7, 8)]);
+    assert_eq!(doc.inlay_gaps(1).cells, [(7, 8)]);
 
     // 回归：删去最后一条提示所在的字符后，索引随之清空，按行查询不越界。
     let mut single = document("let a = 1;\n");
@@ -87,10 +87,10 @@ fn inlays_follow_edits_and_replace_per_server_and_range() {
     single.selection = Selection::new(4, 6);
     single.execute(Command::Backspace { word: false }, 10, 4);
     assert!(spots(&single).is_empty());
-    assert_eq!(single.inlay_gaps(0).0, []);
+    assert_eq!(single.inlay_gaps(0).cells, []);
 
     doc.detach_lsp(SECOND);
-    assert_eq!(doc.inlay_gaps(1).0, [(7, 6)]);
+    assert_eq!(doc.inlay_gaps(1).cells, [(7, 6)]);
     doc.clear_inlays(None);
     assert!(spots(&doc).is_empty());
 }

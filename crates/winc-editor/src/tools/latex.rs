@@ -1,4 +1,4 @@
-//! 用本机的 TeX 编译 LaTeX 文档：找程序，判断主文件和引擎，运行编译并读出错误和进度。
+//! 用本机或已连接远端的 TeX 编译 LaTeX 文档：找程序，判断主文件和引擎，运行编译并读出错误和进度。
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -63,23 +63,38 @@ pub enum Missing {
     NotFound(String),
 }
 
+/// 返回程序路径中的文件名，同时兼容 `/` 和 `\` 分隔符（跨平台识别远端程序）。
+pub fn program_name(path: &Path) -> Option<String> {
+    let text = path.to_string_lossy();
+    text.rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// 按程序路径的文件名识别 TeX 工具链种类。
+fn toolchain_from_path(path: PathBuf) -> Toolchain {
+    let name = program_name(&path)
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let stem = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".cmd"))
+        .or_else(|| name.strip_suffix(".bat"))
+        .unwrap_or(&name);
+    if stem.contains("tectonic") {
+        Toolchain::Tectonic(path)
+    } else if let Some(engine) = Engine::named(stem) {
+        Toolchain::Engines(vec![(engine, path)])
+    } else {
+        Toolchain::Latexmk(path)
+    }
+}
+
 /// 找本机的 TeX 程序：`program` 是设置的程序名或路径，为空时自动查找。
-///
-/// # Errors
-///
-/// 找不到时返回 [`Missing`]。
-pub fn find(shell: &Shell, program: Option<&str>) -> Result<Toolchain, Missing> {
+fn find_local(shell: &Shell, program: Option<&str>) -> Result<Toolchain, Missing> {
     if let Some(text) = program.map(str::trim).filter(|t| !t.is_empty()) {
         let path = locate(shell, text).ok_or_else(|| Missing::NotFound(text.to_owned()))?;
-        let stem = path.file_stem().map(|s| s.to_string_lossy().to_lowercase());
-        let stem = stem.unwrap_or_default();
-        return Ok(if stem.contains("tectonic") {
-            Toolchain::Tectonic(path)
-        } else if let Some(engine) = Engine::named(&stem) {
-            Toolchain::Engines(vec![(engine, path)])
-        } else {
-            Toolchain::Latexmk(path)
-        });
+        return Ok(toolchain_from_path(path));
     }
     if let Some(path) = shell.find("latexmk") {
         return Ok(Toolchain::Latexmk(path));
@@ -97,6 +112,55 @@ pub fn find(shell: &Shell, program: Option<&str>) -> Result<Toolchain, Missing> 
     Ok(Toolchain::Engines(engines))
 }
 
+/// 在目录 `dir` 所在主机（本机或已连接的远端）查找 TeX 程序。
+///
+/// 远端暂时不可达时返回 `None`，调用方不应将它缓存为未安装。设置了含路径分隔符的本机路径时，
+/// 在远端忽略它并改按自动发现查找。
+pub fn find(
+    shell: &Shell,
+    program: Option<&str>,
+    dir: Option<&Path>,
+) -> Option<Result<Toolchain, Missing>> {
+    let Some(at) = dir.and_then(winc_backend::locate) else {
+        return Some(find_local(shell, program));
+    };
+    let custom = program.map(str::trim).filter(|t| !t.is_empty());
+    if let Some(text) = custom.filter(|t| !t.contains(['/', '\\'])) {
+        let found = crate::remote_env::find_programs(&at.target, &[text.to_owned()])?;
+        return Some(
+            found
+                .into_iter()
+                .flatten()
+                .next()
+                .map(toolchain_from_path)
+                .ok_or_else(|| Missing::NotFound(text.to_owned())),
+        );
+    }
+    let names = ["latexmk", "tectonic", "pdflatex", "xelatex", "lualatex"].map(str::to_owned);
+    let found = crate::remote_env::find_programs(&at.target, &names)?;
+    let [latexmk, tectonic, pdflatex, xelatex, lualatex] = found.as_slice() else {
+        return None;
+    };
+    if let Some(path) = latexmk.clone() {
+        return Some(Ok(Toolchain::Latexmk(path)));
+    }
+    if let Some(path) = tectonic.clone() {
+        return Some(Ok(Toolchain::Tectonic(path)));
+    }
+    let engines: Vec<_> = [
+        (Engine::Pdf, pdflatex),
+        (Engine::Xe, xelatex),
+        (Engine::Lua, lualatex),
+    ]
+    .into_iter()
+    .filter_map(|(engine, path)| path.clone().map(|p| (engine, p)))
+    .collect();
+    if engines.is_empty() {
+        return Some(Err(Missing::NotInstalled));
+    }
+    Some(Ok(Toolchain::Engines(engines)))
+}
+
 /// 查找设置的程序 `text`：路径（`~/` 指主目录）或 `PATH` 里的程序名。
 fn locate(shell: &Shell, text: &str) -> Option<PathBuf> {
     if !text.contains(['/', '\\']) {
@@ -110,9 +174,12 @@ fn locate(shell: &Shell, text: &str) -> Option<PathBuf> {
     winc_backend::fs::is_file(&path).then_some(path)
 }
 
-/// 文件 `path` 是否能在本机编译。
+/// 文件 `path` 是否能由本机或远端已连接的 TeX 编译（排除网络共享与本机设备路径）。
 pub fn compiles_here(path: &Path) -> bool {
-    !winc_backend::is_remote(path)
+    match winc_backend::locate(path) {
+        Some(at) => !at.path.starts_with(b"/UNC/"),
+        None => !path.to_str().is_some_and(winc_backend::names_host),
+    }
 }
 
 /// 返回文件开头 [`MAGIC_LINES`] 行内 `% !TEX key = 值` 的值。
@@ -177,16 +244,31 @@ fn is_document(text: &str) -> bool {
     !arguments(&uncommented(text), "documentclass").is_empty()
 }
 
+/// 按目录 `dir` 解析相对或绝对 TeX 路径，远端路径保持在同一主机上并折叠 `.`、`..`。
+fn resolve_tex_path(dir: &Path, raw: &str) -> PathBuf {
+    let trimmed = raw.strip_prefix("./").unwrap_or(raw);
+    let resolved = crate::host::resolve(dir, trimmed);
+    if winc_backend::is_remote(&resolved) {
+        resolved
+    } else {
+        winc_backend::fs::lexical_normalize(&resolved)
+    }
+}
+
 /// 返回编译 `file` 时的主文件：`% !TEX root`、`file` 自己，或 `candidates` 中引入它的文档。
 pub fn root_of(file: &Path, text: &str, candidates: &[(PathBuf, String)]) -> Option<PathBuf> {
     let dir = file.parent().unwrap_or(Path::new(""));
     if let Some(root) = magic(text, "root") {
-        return Some(normalize(&dir.join(root)));
+        let resolved = resolve_tex_path(dir, root);
+        return crate::host::same_host(file, &resolved).then_some(resolved);
     }
     if is_document(text) {
         return Some(file.to_path_buf());
     }
-    let target = normalize(file);
+    let target = match winc_backend::locate(file) {
+        Some(at) => winc_backend::virtual_path(&at.target, &at.path),
+        None => winc_backend::fs::lexical_normalize(file),
+    };
     candidates
         .iter()
         .filter(|(path, text)| *path != target && is_document(text))
@@ -197,30 +279,15 @@ pub fn root_of(file: &Path, text: &str, candidates: &[(PathBuf, String)]) -> Opt
                 .iter()
                 .flat_map(|name| arguments(&body, name))
                 .any(|arg| {
-                    let arg = Path::new(arg.trim());
-                    let with_ext = match arg.extension() {
-                        Some(_) => arg.to_path_buf(),
-                        None => arg.with_extension("tex"),
+                    let arg = arg.trim();
+                    let with_ext = match Path::new(arg).extension() {
+                        Some(_) => std::borrow::Cow::Borrowed(arg),
+                        None => std::borrow::Cow::Owned(format!("{arg}.tex")),
                     };
-                    normalize(&base.join(with_ext)) == target
+                    resolve_tex_path(base, &with_ext) == target
                 })
         })
         .map(|(path, _)| path.clone())
-}
-
-/// 去掉路径里的 `.` 和 `..`（不访问文件系统）。
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other),
-        }
-    }
-    out
 }
 
 /// 返回主文件原文 `text` 要用的引擎。
@@ -294,56 +361,138 @@ fn pdf_mode(rc: &str) -> Option<Engine> {
     }
 }
 
-/// 系统级 `latexmkrc` 所在的目录，顺序与 `latexmk` 查找的相同。
-const SYSTEM_RC_DIRS: &[&str] = if cfg!(windows) {
-    &["C:/latexmk"]
-} else {
-    &[
+/// 取出 `dir` 所在主机的平台类型、相关环境变量及主目录（兼容本机、Unix 远端与 Windows 远端）。
+fn rc_env_and_home(dir: &Path) -> (bool, Option<String>, Option<String>, Option<PathBuf>) {
+    let Some(at) = winc_backend::locate(dir) else {
+        let var = |key: &str| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        let home = var("HOME")
+            .or_else(|| var("USERPROFILE"))
+            .map(PathBuf::from);
+        return (
+            cfg!(windows),
+            var("LATEXMKRCSYS"),
+            var("XDG_CONFIG_HOME"),
+            home,
+        );
+    };
+    if crate::remote_env::on_windows(&at.target) {
+        let env = crate::remote_env::windows_env(dir);
+        let var = |key: &str| env.as_ref()?.get(key).filter(|v| !v.is_empty()).cloned();
+        let home = var("USERPROFILE")
+            .or_else(|| var("HOME"))
+            .map(|h| crate::host::resolve(dir, &h));
+        return (true, var("LATEXMKRCSYS"), var("XDG_CONFIG_HOME"), home);
+    }
+    let env = crate::remote_env::tool_env(dir);
+    let var = |key: &str| {
+        env.iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.clone())
+            .filter(|v| !v.is_empty())
+    };
+    let home = crate::remote_env::home_dir(dir);
+    (false, var("LATEXMKRCSYS"), var("XDG_CONFIG_HOME"), home)
+}
+
+/// 使 `dir` 所在主机上的 `latexmk` 不读取项目配置，仅保留该主机系统级与用户级 `latexmkrc`。
+///
+/// 不读取项目配置文件（`-norc`）时这两级也不再读取，因此各取存在的第一个以 `-r` 传给 `latexmk`。
+pub fn skip_project_rc(dir: &Path) -> Vec<OsString> {
+    const UNIX_SYSTEM_RC_DIRS: &[&str] = &[
         "/etc",
         "/opt/local/share/latexmk",
         "/usr/local/share/latexmk",
         "/usr/local/lib/latexmk",
-    ]
-};
-
-/// 返回系统级和用户自己的 `latexmkrc`，按 `latexmk` 读取的顺序；两级各取存在的第一个。
-///
-/// 不读取项目的配置文件时（`-norc`）这两级也不再读取，因此逐个以 `-r` 传给 `latexmk`。
-/// 环境变量 `LATEXMKRCSYS` 指定了系统级的文件时只用它。
-#[allow(clippy::disallowed_methods, reason = "只访问本机：编译只在本机进行")]
-fn own_rc_files() -> Vec<PathBuf> {
-    /// 返回 `files` 中存在的第一个。
-    fn first(files: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
-        files.into_iter().find(|file| file.is_file())
-    }
-    let var = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
-    let var = |key: &str| var(key).map(PathBuf::from);
-    let system =
-        match var("LATEXMKRCSYS") {
-            Some(file) => first([file]),
-            None => first(["LatexMk", "latexmkrc"].iter().flat_map(|name| {
-                (SYSTEM_RC_DIRS.iter()).map(move |dir| Path::new(dir).join(name))
-            })),
-        };
-    let home = var("HOME").or_else(|| var("USERPROFILE"));
-    let config = var("XDG_CONFIG_HOME").or_else(|| home.as_ref().map(|home| home.join(".config")));
-    let user = [
-        config.map(|config| config.join("latexmk/latexmkrc")),
-        home.map(|home| home.join(".latexmkrc")),
     ];
-    system
-        .into_iter()
-        .chain(first(user.into_iter().flatten()))
-        .collect()
-}
+    const WINDOWS_SYSTEM_RC_DIRS: &[&str] = &["C:/latexmk"];
 
-/// 使 `latexmk` 不读取项目中 `latexmkrc` 的参数，系统级和用户自己的配置文件另行传入。
-pub fn skip_project_rc() -> Vec<OsString> {
+    let remote = winc_backend::is_remote(dir);
+    let (windows, sys_env, xdg, home) = rc_env_and_home(dir);
+    let sys_dirs = if windows {
+        WINDOWS_SYSTEM_RC_DIRS
+    } else {
+        UNIX_SYSTEM_RC_DIRS
+    };
+    let resolve_file = |raw: &str| {
+        if remote {
+            crate::host::resolve(dir, raw)
+        } else {
+            PathBuf::from(raw)
+        }
+    };
+    let system_candidates: Vec<PathBuf> = match sys_env {
+        Some(file) => vec![resolve_file(&file)],
+        None => ["LatexMk", "latexmkrc"]
+            .iter()
+            .flat_map(|name| {
+                sys_dirs
+                    .iter()
+                    .map(move |base| resolve_file(&format!("{base}/{name}")))
+            })
+            .collect(),
+    };
+    let mut user_candidates = Vec::new();
+    if let Some(xdg) = xdg {
+        user_candidates.push(winc_backend::join(&resolve_file(&xdg), "latexmk/latexmkrc"));
+    } else if let Some(home) = &home {
+        user_candidates.push(winc_backend::join(home, ".config/latexmk/latexmkrc"));
+    }
+    if let Some(home) = &home {
+        user_candidates.push(winc_backend::join(home, ".latexmkrc"));
+    }
+    let all: Vec<&Path> = system_candidates
+        .iter()
+        .chain(&user_candidates)
+        .map(PathBuf::as_path)
+        .collect();
+    let metas = winc_backend::fs::metadata_many(&all);
+    let (sys_metas, user_metas) = metas.split_at(system_candidates.len());
+    fn first_file<'a>(
+        candidates: &'a [PathBuf],
+        stats: &[std::io::Result<winc_backend::fs::Metadata>],
+    ) -> Option<&'a PathBuf> {
+        candidates
+            .iter()
+            .zip(stats)
+            .find(|(_, meta)| meta.as_ref().is_ok_and(|m| m.is_file()))
+            .map(|(file, _)| file)
+    }
     let mut args = vec!["-norc".into()];
-    for file in own_rc_files() {
-        args.extend(["-r".into(), file.into_os_string()]);
+    for file in [
+        first_file(&system_candidates, sys_metas),
+        first_file(&user_candidates, user_metas),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let arg = if remote {
+            OsString::from(crate::host::arg(dir, file))
+        } else {
+            file.clone().into_os_string()
+        };
+        args.extend(["-r".into(), arg]);
     }
     args
+}
+
+/// 返回编译主文件去扩展名后的基名；远端路径使用未转义的远端文件名。
+fn source_stem(path: &Path) -> String {
+    if winc_backend::is_remote(path) {
+        return match crate::file_name(path) {
+            Some(name) => match name.rsplit_once('.') {
+                Some((stem, _)) if !stem.is_empty() => stem.to_owned(),
+                _ => name.into_owned(),
+            },
+            None => "main".into(),
+        };
+    }
+    path.file_stem()
+        .map_or_else(|| "main".into(), |s| s.to_string_lossy().into_owned())
 }
 
 /// 返回编译 `root` 的命令；`rc` 是主文件所在目录中的 `latexmkrc`，没有时为 `None`。
@@ -360,22 +509,28 @@ pub fn job(
     let dir = root.parent().unwrap_or(Path::new("")).to_path_buf();
     // 写成 `./名字`：以 `-` 开头的文件名不会被当作选项。
     // 各平台都用 `/`，TeX 把 `\` 当作命令的开头。
-    let name = root.file_name().map(|name| {
-        let mut path = OsString::from("./");
-        path.push(name);
-        path
-    });
-    let name = name.unwrap_or_default();
-    let stem = root
-        .file_stem()
-        .map_or_else(|| "main".into(), |s| s.to_string_lossy().into_owned());
+    let name = if winc_backend::is_remote(root) {
+        crate::file_name(root)
+            .map(|n| OsString::from(format!("./{n}")))
+            .unwrap_or_default()
+    } else {
+        root.file_name()
+            .map(|name| {
+                let mut path = OsString::from("./");
+                path.push(name);
+                path
+            })
+            .unwrap_or_default()
+    };
+    let stem = source_stem(root);
+    let out_arg = crate::host::arg(&dir, out);
     let mut args: Vec<OsString> = Vec::new();
     let program = match tool {
         Toolchain::Latexmk(path) => {
             let chosen = rc.and_then(|rc| pdf_mode(rc.text));
             let reads_rc = rc.is_none_or(|rc| rc.run);
             if !reads_rc {
-                args.extend(skip_project_rc());
+                args.extend(skip_project_rc(&dir));
             }
             if !(reads_rc && chosen.is_some()) {
                 args.push(
@@ -390,7 +545,7 @@ pub fn job(
             args.extend(
                 ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"].map(OsString::from),
             );
-            args.push(flag("-outdir=", out));
+            args.push(format!("-outdir={out_arg}").into());
             path.clone()
         }
         Toolchain::Tectonic(path) => {
@@ -405,7 +560,7 @@ pub fn job(
                 ]
                 .map(OsString::from),
             );
-            args.push(out.as_os_str().to_owned());
+            args.push(OsString::from(&out_arg));
             path.clone()
         }
         Toolchain::Engines(engines) => {
@@ -419,7 +574,7 @@ pub fn job(
             args.extend(
                 ["-synctex=1", "-interaction=nonstopmode", "-file-line-error"].map(OsString::from),
             );
-            args.push(flag("-output-directory=", out));
+            args.push(format!("-output-directory={out_arg}").into());
             path
         }
     };
@@ -430,32 +585,22 @@ pub fn job(
         args,
         env: Vec::new(),
         dir,
-        pdf: out.join(format!("{stem}.pdf")),
-        synctex: out.join(format!("{stem}.synctex.gz")),
-        log: out.join(format!("{stem}.log")),
+        pdf: winc_backend::join(out, &format!("{stem}.pdf")),
+        synctex: winc_backend::join(out, &format!("{stem}.synctex.gz")),
+        log: winc_backend::join(out, &format!("{stem}.log")),
     }
-}
-
-/// `-outdir=路径` 这样连在一起的参数。
-fn flag(name: &str, path: &Path) -> OsString {
-    let mut arg = OsString::from(name);
-    arg.push(path.as_os_str());
-    arg
 }
 
 /// 返回主文件 `root` 在缓存目录 `cache` 下的产物目录。
 pub fn out_dir(cache: &Path, root: &Path) -> PathBuf {
     // FNV-1a，跨版本稳定。
-    let hash = root
-        .to_string_lossy()
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        });
-    let stem = root
-        .file_stem()
-        .map_or_else(|| "main".into(), |s| s.to_string_lossy().into_owned());
-    cache.join("latex").join(format!("{stem}-{hash:016x}"))
+    let key = winc_backend::native_lossy(root);
+    let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let stem = source_stem(root);
+    let base = winc_backend::join(cache, "latex");
+    winc_backend::join(&base, &format!("{stem}-{hash:016x}"))
 }
 
 /// 编译没有任何输出多久后停下。测试中取 1 秒，要明显长于机器繁忙时启动脚本的时间
@@ -550,21 +695,27 @@ impl Reader {
 }
 
 /// 运行编译 `job` 并读出错误，进度交给 `progress`；被 `cancel` 取消时返回 `None`。
-#[allow(
-    clippy::disallowed_methods,
-    reason = "编译只在本机进行，见 `compiles_here`"
-)]
 pub fn compile(
     shell: &Shell,
     job: &Job,
     cancel: &Cancel,
     progress: impl Fn(Progress) + Send + Sync + 'static,
 ) -> Option<Compiled> {
-    let started = std::time::SystemTime::now();
+    let is_remote = winc_backend::is_remote(&job.dir);
+    let before = winc_backend::fs::metadata(&job.pdf).ok();
     if let Some(out) = job.pdf.parent() {
-        let _ = std::fs::create_dir_all(out);
+        let _ = winc_backend::fs::create_dir_all(out);
     }
-    let mut command = shell.command(&job.program);
+    let mut command = if is_remote {
+        let mut command = std::process::Command::new(&job.program);
+        for (k, v) in crate::remote_env::tool_env(&job.dir) {
+            command.env(k, v);
+        }
+        command.env("NO_COLOR", "1");
+        command
+    } else {
+        shell.command(&job.program)
+    };
     // `tectonic` 的进度和带文件名的错误在标准错误里。
     command
         .args(&job.args)
@@ -630,10 +781,17 @@ pub fn compile(
             });
         }
     };
-    let log = std::fs::read(&job.log).unwrap_or_default();
+    fn decode(bytes: &[u8], is_remote: bool) -> std::borrow::Cow<'_, str> {
+        if is_remote {
+            String::from_utf8_lossy(bytes)
+        } else {
+            winc_backend::local::decode_console_output(bytes)
+        }
+    }
+    let log = winc_backend::fs::read(&job.log).unwrap_or_default();
     let mut problems = problems(&String::from_utf8_lossy(&log), &job.dir);
     // 日志没写文件时取标准错误里的 `error: 文件:行: 信息`。
-    let stderr = winc_backend::local::decode_console_output(&output.stderr);
+    let stderr = decode(&output.stderr, is_remote);
     let mut named: Vec<Problem> = Vec::new();
     for found in (stderr.lines())
         .filter_map(|l| l.strip_prefix("error: "))
@@ -650,13 +808,14 @@ pub fn compile(
     for problem in &mut problems {
         problem.file.get_or_insert_with(|| job.root.clone());
     }
-    let fresh = std::fs::metadata(&job.pdf)
-        .and_then(|m| m.modified())
-        .is_ok_and(|at| at >= started);
+    // 用编译前后元数据对比判断产物是否更新，避免本机与远端时钟偏差误判。
+    let after = winc_backend::fs::metadata(&job.pdf).ok();
+    let exists = after.as_ref().is_some_and(|m| m.is_file());
+    let fresh = exists && after != before;
     // `latexmk` 没有改写 PDF 时，成功即可显示。
-    let pdf = job.pdf.exists() && (output.status.success() || fresh);
+    let pdf = exists && (output.status.success() || fresh);
     let failure = (!output.status.success() && problems.is_empty()).then(|| {
-        let stdout = winc_backend::local::decode_console_output(&output.stdout);
+        let stdout = decode(&output.stdout, is_remote);
         let last = stderr
             .lines()
             .chain(stdout.lines())
@@ -672,18 +831,14 @@ pub fn compile(
 }
 
 /// 读取 `job` 由其他程序写出的产物，不编译。
-#[allow(
-    clippy::disallowed_methods,
-    reason = "编译只在本机进行，见 `compiles_here`"
-)]
 pub fn read_output(job: &Job) -> Compiled {
-    let log = std::fs::read(&job.log).unwrap_or_default();
+    let log = winc_backend::fs::read(&job.log).unwrap_or_default();
     let mut problems = problems(&String::from_utf8_lossy(&log), &job.dir);
     for problem in &mut problems {
         problem.file.get_or_insert_with(|| job.root.clone());
     }
     Compiled {
-        pdf: job.pdf.exists(),
+        pdf: winc_backend::fs::is_file(&job.pdf),
         problems,
         failure: None,
     }
@@ -750,9 +905,8 @@ fn file_line_error(line: &str, dir: &Path) -> Option<Problem> {
     if file.is_empty() || file.starts_with('(') {
         return None;
     }
-    let path = Path::new(file.strip_prefix("./").unwrap_or(file));
     Some(Problem {
-        file: Some(normalize(&dir.join(path))),
+        file: Some(resolve_tex_path(dir, file)),
         line: Some(number),
         message: message.trim().to_owned(),
     })

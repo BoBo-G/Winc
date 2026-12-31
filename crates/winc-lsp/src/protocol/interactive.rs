@@ -621,12 +621,43 @@ pub(crate) fn prepare_rename(value: Value<'_>) -> Option<RenameTarget> {
     }
 }
 
-/// 解码同一符号在文档内的各处出现，只保留范围；空值表示没有出现。
-pub(crate) fn highlights(value: Value<'_>) -> Option<Vec<Range>> {
+/// 文档高亮的访问种类（LSP `DocumentHighlightKind`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HighlightKind {
+    /// 普通文本匹配或未指定种类。
+    #[default]
+    Text,
+    /// 读取访问。
+    Read,
+    /// 写入访问。
+    Write,
+}
+
+/// 符号在当前文档中的一处引用高亮及其读写种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocumentHighlight {
+    /// 引用所在的范围。
+    pub range: Range,
+    /// 访问种类。
+    pub kind: HighlightKind,
+}
+
+/// 解码文档内其他出现的范围与读写种类。空值表示没有结果。
+pub(crate) fn highlights(value: Value<'_>) -> Option<Vec<DocumentHighlight>> {
     if value.is_null() {
         Some(Vec::new())
     } else {
-        list(value, |item| range(item.field("range")?))
+        list(value, |item| {
+            let kind = match item.field("kind").and_then(Value::number::<u64>) {
+                Some(2) => HighlightKind::Read,
+                Some(3) => HighlightKind::Write,
+                _ => HighlightKind::Text,
+            };
+            Some(DocumentHighlight {
+                range: range(item.field("range")?)?,
+                kind,
+            })
+        })
     }
 }
 
@@ -974,7 +1005,7 @@ pub enum InteractiveResponse {
     /// 服务器认可的改名位置。
     PrepareRename(Option<RenameTarget>),
     /// 同一符号在文档内各处出现的范围。
-    Highlights(Vec<Range>),
+    Highlights(Vec<DocumentHighlight>),
     /// 各位置所在的语法结构，由内到外排列。
     SelectionRanges(Vec<Vec<Range>>),
     /// 联动编辑的范围。

@@ -54,7 +54,7 @@ fn is_windows_drive(text: &str) -> bool {
 }
 
 fn is_windows_root(path: &str) -> bool {
-    path.len() == 3 && is_windows_drive(&path[..2]) && matches!(path.as_bytes()[2], b'\\' | b'/')
+    path.strip_suffix(['/', '\\']).is_some_and(is_windows_drive)
 }
 
 /// 将路径规范化为适合发送给 shell 的目录字符串；空值或含控制字符时返回 `None`。
@@ -355,6 +355,14 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_directory_labels_preserve_utf8_and_drive_roots() {
+        assert_eq!(dir_label("/é", false), ("é".into(), "/".into()));
+        for root in ["C:\\", "D:/"] {
+            assert_eq!(dir_label(root, false), (root.into(), String::new()));
+        }
+    }
 
     #[test]
     fn scope_isolation_dedup_and_cd_quoting() {

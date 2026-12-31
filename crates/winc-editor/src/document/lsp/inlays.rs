@@ -5,11 +5,13 @@
 //! 一批修改结束后按当前文本重建一次索引（[`Inlays::reindex`]），绘制和断行时只查索引。
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use ropey::Rope;
-use winc_core::text::{Gaps, MAX_LINE_CHARS, text_cells};
+use winc_core::text::{Advance, Gaps, MAX_LINE_CHARS, text_cells};
 use winc_lsp::InlayHint;
 
+use crate::document::spacing::Spacing;
 use crate::document::swatches::{SWATCH_CELLS, Swatch};
 
 /// 显示提示的行的字符数上限（字符）：超过时该行不显示提示。
@@ -67,6 +69,8 @@ pub(crate) struct Inlays {
     gaps: Vec<(usize, usize)>,
     /// 修改之后索引是否尚未重建：此时按没有提示处理，查询不读取过时的索引。
     stale: bool,
+    /// 按行保存的自动间距，与提示一起交给后台断行。它只改变定点位置，不占逻辑列。
+    pub(crate) spacing: Option<Arc<Spacing>>,
 }
 
 impl Inlays {
@@ -259,25 +263,31 @@ impl Inlays {
     }
 
     /// 返回第 `line` 行的虚拟宽度；索引待重建时没有。
-    pub fn gaps(&self, line: usize) -> Gaps<'_> {
-        if self.stale {
-            return Gaps::NONE;
+    pub fn gaps(&self, line: usize, advance: Advance) -> Gaps<'_> {
+        let gaps = if self.stale || self.lines.is_empty() {
+            Gaps::NONE
+        } else {
+            let from = self.lines.partition_point(|&l| l < line);
+            let to = self.lines.partition_point(|&l| l <= line);
+            Gaps::new(&self.gaps[from..to])
+        };
+        match self.spacing.as_ref().and_then(|index| index.columns(line)) {
+            Some(columns) => gaps.with_spacing(columns, advance),
+            None => gaps,
         }
-        let from = self.lines.partition_point(|&l| l < line);
-        let to = self.lines.partition_point(|&l| l <= line);
-        Gaps(&self.gaps[from..to])
     }
 
     /// 复制后台断行所需的只读快照（仅保留按行合并的虚拟宽度索引）。
     pub(crate) fn snapshot_for_wrap(&self) -> Self {
-        if self.stale || self.lines.is_empty() {
-            return Self::default();
-        }
-        Self {
-            lines: self.lines.clone(),
-            gaps: self.gaps.clone(),
+        let mut snapshot = Self {
+            spacing: self.spacing.clone(),
             ..Self::default()
+        };
+        if !self.stale {
+            snapshot.lines.clone_from(&self.lines);
+            snapshot.gaps.clone_from(&self.gaps);
         }
+        snapshot
     }
 
     /// 按位置依次返回第 `lines` 行范围内的提示及其（行号，行内列）；索引待重建时没有。

@@ -76,6 +76,8 @@ impl App {
                 MenuTarget::LogCommits(oids)
             } else if let Some(oid) = self.log_context_target(x, y) {
                 MenuTarget::LogCommit(oid)
+            } else if let Some(target) = self.log_text_context_target(x, y) {
+                target
             } else {
                 return;
             };
@@ -153,6 +155,8 @@ impl App {
             MenuTarget::LogCommits(oids)
         } else if let Some(oid) = self.log_context_target(x, y) {
             MenuTarget::LogCommit(oid)
+        } else if let Some(target) = self.log_text_context_target(x, y) {
+            target
         } else if let Some(line) = self.blamed_line_at(x, y) {
             MenuTarget::Blame(Box::new(line))
         } else if let Some(id) = self.diff_gutter_at(x, y) {

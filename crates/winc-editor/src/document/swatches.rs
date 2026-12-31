@@ -604,14 +604,7 @@ fn insert(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {
 
 /// 比较按位置排列的新旧两份色块列表，返回两者不同的部分所在的行号。
 fn changed_lines(rope: &Rope, old: &[Swatch], new: &[Swatch]) -> Vec<usize> {
-    let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
-    let (old, new) = (&old[head..], &new[head..]);
-    let tail = (old.iter().rev().zip(new.iter().rev()))
-        .take_while(|(a, b)| a == b)
-        .count();
-    let (old, new) = (&old[..old.len() - tail], &new[..new.len() - tail]);
-    old.iter()
-        .chain(new)
+    super::changed::changed_items(old, new)
         .map(|swatch| rope.char_to_line(swatch.at.min(rope.len_chars())))
         .collect()
 }

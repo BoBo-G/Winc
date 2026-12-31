@@ -80,7 +80,7 @@ pub fn breaks(chars: &[char], width: usize, rule: impl Into<CellRule>) -> Breaks
     breaks_gapped(chars, width, rule, Gaps::NONE)
 }
 
-/// 同 [`breaks`]，各字符之前另有虚拟宽度 `gaps`（见 [`Gaps`]）：虚拟内容与其后的字符在同一段。
+/// 同 [`breaks`]，各字符之前另有虚拟宽度 `gaps`（见 [`Gaps`]）。跨段的自动间距省略。
 ///
 /// 行尾的虚拟宽度不参与断行，可以超出行宽。
 ///
@@ -101,7 +101,7 @@ pub fn breaks_gapped(
     let mut behind = Behind::default();
     let mut cursor = GapCursor::new(gaps, 0);
     for (i, &c) in chars.iter().enumerate() {
-        total += cursor.at(i) * SUB;
+        total += cursor.units_at(i);
         total += behind.units(c, total, rule);
         if total > width {
             break;
@@ -179,15 +179,14 @@ fn cut_rows(
             0 => (out.head, lead),
             _ => (out.indent, None),
         };
+        let rest = &chars[start..];
         let cut = if gaps.is_empty() {
-            row_cut(&chars[start..], offset, lead, width, rule)
+            row_cut(rest, offset, lead, width, rule, |_| 0)
         } else {
-            let rest = Spaced {
-                chars: &chars[start..],
-                gaps,
-                offset: start,
-            };
-            row_cut(&rest, offset, lead, width, rule)
+            let mut cursor = GapCursor::new(gaps, start);
+            row_cut(rest, offset, lead, width, rule, |i| {
+                cursor.units_at(start + i)
+            })
         };
         let cut = match cut {
             RowCut::Rest => break,
@@ -264,12 +263,12 @@ pub fn each_break(
         let (chars, len, cut) = loop {
             let end = (at + want).min(bytes.len());
             let (cut, len, whole) = if bytes[at..end].is_ascii() {
-                let cut = row_cut(&Ascii(&bytes[at..end]), offset, lead, width, rule);
+                let cut = row_cut(&Ascii(&bytes[at..end]), offset, lead, width, rule, |_| 0);
                 (cut, None, end == bytes.len())
             } else {
                 window.clear();
                 window.extend(text[at..].chars().take(want));
-                let cut = row_cut(&window[..], offset, lead, width, rule);
+                let cut = row_cut(&window[..], offset, lead, width, rule, |_| 0);
                 (cut, Some(&window), window.len() < want)
             };
             let chars = match cut {
@@ -320,32 +319,6 @@ impl RowChars for [char] {
     }
 }
 
-/// 一行中部的若干字符及其前的虚拟宽度；第 `i` 个字符是该行的第 `offset + i` 列。
-struct Spaced<'a> {
-    /// 从第 `offset` 列起的字符。
-    chars: &'a [char],
-    /// 整行的虚拟宽度。
-    gaps: Gaps<'a>,
-    /// `chars` 开头在行内的列。
-    offset: usize,
-}
-
-impl RowChars for Spaced<'_> {
-    fn len(&self) -> usize {
-        self.chars.len()
-    }
-
-    fn at(&self, i: usize) -> char {
-        self.chars[i]
-    }
-
-    /// 先计入虚拟宽度，再从新位置计算字符的定点宽度。
-    fn units(&self, i: usize, cell: usize, rule: CellRule) -> usize {
-        let gap = self.gaps.at(self.offset + i) * SUB;
-        gap + self.chars.units(i, cell + gap, rule)
-    }
-}
-
 /// 全是 ASCII 字符的一段字节，每个字节是一个字符。
 struct Ascii<'a>(&'a [u8]);
 
@@ -384,20 +357,22 @@ enum RowCut {
 
 /// 返回从 `chars` 开头起、起始显示列为 `offset` 的一段的结束位置。
 ///
-/// `lead` 是行首缩进的字符数，表示该段是整行的第一段。结果只取决于该段的字符和其后第一个
-/// 放不下的字符：`chars` 包含这些字符时，追加更多字符不改变结果。
+/// `lead` 是行首缩进的字符数，表示该段是整行的第一段。`gap` 按段内序号依次给出字符前的
+/// 虚拟宽度。结果只取决于该段的字符和其后第一个放不下的字符。
 fn row_cut<C: RowChars + ?Sized>(
     chars: &C,
     offset: usize,
     lead: Option<usize>,
     width: usize,
     rule: CellRule,
+    mut gap: impl FnMut(usize) -> usize,
 ) -> RowCut {
     // 向后测量到放不下的字符为止，`fits` 记录放得下的最后位置；
     // 回退查找断点时从 `fits` 开始，无需重新计算宽度。
     let (mut cell, mut end, mut fits) = (offset, 0, 0);
     while end < chars.len() {
-        let w = chars.units(end, cell, rule);
+        let before = gap(end);
+        let w = before + chars.units(end, cell + before, rule);
         // 每段至少放一个字符，否则行宽小于该字符的宽度时无法前进。
         if cell + w > width && end > 0 {
             break;
@@ -547,7 +522,7 @@ pub fn cell_in_row(
 }
 
 /// 同 [`cell_in_row`]，各字符之前另有虚拟宽度 `gaps`，`breaks` 须为按同一组虚拟宽度断开的结果
-/// （[`breaks_gapped`]）。返回光标位于第 `col` 列时的位置，不含该列之前的虚拟宽度。
+/// （[`breaks_gapped`]）。逻辑显示列不含自动间距；定点坐标见 [`row_units`]。
 pub fn cell_in_row_gapped(
     chars: RopeSlice<'_>,
     breaks: &Breaks,
@@ -560,7 +535,7 @@ pub fn cell_in_row_gapped(
         breaks,
         col,
         rule.into().with_advance(super::Advance::GRID),
-        gaps,
+        Gaps::new(gaps.cells),
     ) / SUB
 }
 

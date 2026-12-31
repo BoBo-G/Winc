@@ -223,7 +223,7 @@ impl App {
     }
 
     /// 按比较时记录的文档路径定位，避免重新解析符号链接。
-    fn file_compare_index(&self, path: &Path) -> Option<usize> {
+    pub(super) fn file_compare_index(&self, path: &Path) -> Option<usize> {
         self.editor
             .documents
             .iter()

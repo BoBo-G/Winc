@@ -45,6 +45,17 @@ fn hex(color: Color) -> Json {
     Json::String(format!("#{r:02x}{g:02x}{b:02x}{a:02x}"))
 }
 
+/// 插件页面中正文的行高，以及代码的字号和行高，按界面字号 `size` 计算，与编辑区字号无关。
+fn page_metrics(size: f32) -> Json {
+    use crate::plugin_page::{code_line, code_size, text_line};
+    let code_size = (f64::from(code_size(size)) * 100.0).round() / 100.0;
+    Json::object([
+        ("lineHeight", Json::Number(text_line(size).into())),
+        ("codeSize", Json::Number(code_size)),
+        ("codeLine", Json::Number(code_line(size).into())),
+    ])
+}
+
 impl App {
     /// 当前的配色，以及编辑器字体的名称、字重、字号和行高。没有设置字体时名称为空值。
     pub(super) fn code_appearance(&self) -> Json {
@@ -64,6 +75,7 @@ impl App {
         Json::object([
             ("dark", Json::Bool(self.palette.dark)),
             ("colors", Json::object(colors)),
+            ("page", page_metrics(self.fonts.ui)),
             ("font", font),
         ])
     }

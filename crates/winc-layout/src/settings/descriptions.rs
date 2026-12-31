@@ -132,6 +132,7 @@ impl Setting {
             Setting::MarkdownDefaultView => Some(t!("settings-markdown-default-view-desc")),
             Setting::TextWidth => Some(t!("settings-text-width-desc")),
             Setting::MarkdownFitTables => Some(t!("settings-markdown-fit-tables-desc")),
+            Setting::MarkdownAutoSpacing => Some(t!("settings-markdown-auto-spacing-desc")),
             Setting::SplitPreviewPosition => Some(t!("settings-split-preview-position-desc")),
             Setting::MarkdownLineNumbers => Some(t!("settings-markdown-line-numbers-desc")),
             Setting::MarkdownStrictBreaks => Some(t!("settings-markdown-strict-breaks-desc")),

@@ -182,10 +182,14 @@ pub struct Palette {
     pub match_brace: Color,
     /// 光标所在的词在其他位置的出现；比选区淡得多，并与括号匹配的灰色区分开。
     pub occurrence: Color,
+    /// 语言服务器标记为写入访问的引用高亮底色。
+    pub occurrence_write: Color,
     /// 滚动条滑块的颜色，半透明，叠在卡片上。
     pub scrollbar: Color,
     /// 滚动条上标出光标所在词的其他出现所在行的颜色：不带色相的灰，和 Git 改动的蓝、绿分开。
     pub ruler_occurrence: Color,
+    /// 滚动条上标出写入访问引用所在行的颜色。
+    pub ruler_occurrence_write: Color,
     /// 滚动条上标出光标所在行的颜色。
     pub ruler_caret: Color,
     /// 鼠标悬停在滚动条上或正在拖动滚动条时，滑块的颜色。
@@ -661,8 +665,10 @@ impl Palette {
             },
             match_brace: ink.alpha(if dark { 0.12 } else { 0.1 }),
             occurrence: t.accent.alpha(if dark { 0.14 } else { 0.1 }),
+            occurrence_write: t.accent.alpha(if dark { 0.28 } else { 0.22 }),
             scrollbar: ink.alpha(if dark { 0.16 } else { 0.18 }),
             ruler_occurrence: ink.alpha(if dark { 0.34 } else { 0.24 }),
+            ruler_occurrence_write: t.accent.alpha(if dark { 0.55 } else { 0.45 }),
             ruler_caret: ink.alpha(if dark { 0.55 } else { 0.45 }),
             scrollbar_active: ink.alpha(if dark { 0.32 } else { 0.36 }),
             drop_target: t.accent.alpha(if dark { 0.14 } else { 0.1 }),

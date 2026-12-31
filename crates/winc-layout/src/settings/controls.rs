@@ -234,6 +234,7 @@ impl Setting {
             | Setting::SmoothScrolling
             | Setting::RemoteImages
             | Setting::MarkdownFitTables
+            | Setting::MarkdownAutoSpacing
             | Setting::MarkdownLineNumbers
             | Setting::MarkdownStrictBreaks
             | Setting::MarkdownFrontVertical
@@ -751,8 +752,26 @@ pub fn description_room(row: Rect, control: Rect) -> f32 {
     (control.x - row.x - SETTINGS_INSET - 16.0).max(0.0)
 }
 
-/// 把 `setting` 的说明 `text` 按宽度 `room` 折成多行，最多 [`SETTINGS_DESC_LINES`] 行。
-/// 放不下时最后一行是剩下的全部文字，由绘制时在末尾截短。
+/// 名称和说明的左缘与可用宽度。搜索结果中的插件配置项缩进一级，右侧控件保持对齐。
+pub fn setting_text_column(
+    setting: Setting,
+    row: Rect,
+    control: Rect,
+    searching: bool,
+) -> (f32, f32) {
+    const PLUGIN_SETTING_INDENT: f32 = 12.0;
+    let indent = if searching && matches!(setting, Setting::PluginValue(.., SettingsPage::Plugins))
+    {
+        PLUGIN_SETTING_INDENT
+    } else {
+        0.0
+    };
+    let room = (description_room(row, control) - indent).max(0.0);
+    (row.x + SETTINGS_INSET + indent, room)
+}
+
+/// 把 `setting` 的说明 `text` 按宽度 `room` 折成多行。插件配置项完整显示说明，内置设置最多
+/// 显示 [`SETTINGS_DESC_LINES`] 行，超出的文字并入最后一行，绘制时截短。
 ///
 /// 「软件更新」一行下方是单行的更新状态，不折行。
 pub fn description_lines<'a>(
@@ -765,13 +784,24 @@ pub fn description_lines<'a>(
         return vec![text];
     }
     let mut lines = crate::wrap_text(text, room, measure);
-    if lines.len() > SETTINGS_DESC_LINES {
+    if !matches!(setting, Setting::PluginValue(..)) && lines.len() > SETTINGS_DESC_LINES {
         // 各行都是 `text` 的子串：最后一行从它在 `text` 中的位置一直取到末尾。
         let start = lines[SETTINGS_DESC_LINES - 1].as_ptr() as usize - text.as_ptr() as usize;
         lines.truncate(SETTINGS_DESC_LINES - 1);
         lines.push(&text[start..]);
     }
     lines
+}
+
+/// 名称和首行说明占一行标准高度，后续每行说明按绘制时的行距加高。
+pub(super) fn described_height(
+    setting: Setting,
+    text: &str,
+    room: f32,
+    measure: &mut dyn FnMut(&str) -> f32,
+) -> f32 {
+    let lines = description_lines(setting, text, room, measure).len();
+    SETTINGS_ROW_TALL + lines.saturating_sub(1) as f32 * SETTINGS_DESC_LINE
 }
 
 /// 返回一行的高度。
@@ -805,8 +835,7 @@ pub(super) fn row_height(
         _ => match setting.description().filter(|_| described) {
             Some(text) => {
                 let room = description_room(row, control_rect(setting, row, editing));
-                let lines = description_lines(setting, &text, room, measure).len();
-                SETTINGS_ROW_TALL + lines.saturating_sub(1) as f32 * SETTINGS_DESC_LINE
+                described_height(setting, &text, room, measure)
             }
             None => SETTINGS_ROW,
         },

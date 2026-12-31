@@ -655,6 +655,7 @@ fn kind(item: &Json, id: Option<&str>, reader: &mut Reader) -> Option<NodeKind> 
                 float_above,
                 open,
                 anchor_end: item.get("anchor").and_then(Json::as_str) == Some("end"),
+                scroll_contain: item.get("scroll").and_then(Json::as_str) == Some("contain"),
                 grow: flag(item, "grow"),
                 center: item.get("align").and_then(Json::as_str) == Some("center"),
                 hover_reveal: item.get("reveal").and_then(Json::as_str) == Some("hover"),

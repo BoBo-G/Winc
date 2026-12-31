@@ -62,6 +62,9 @@ impl App {
         if button == MouseButton::Left && self.alert_mouse_up() {
             return;
         }
+        if button == MouseButton::Left && self.form_dialog_mouse_up() {
+            return;
+        }
         if self.popup_mouse_up(button) {
             return;
         }
@@ -141,6 +144,16 @@ impl App {
             }
             self.request_redraw();
         }
+        // 在日志详情中单击链接（未拖选文字）时打开链接。
+        if button == MouseButton::Left
+            && matches!(self.pointer.drag, Drag::LogText)
+            && self.git.log.text_sel.is_none_or(|(a, b)| a == b)
+            && let Some(url) = self
+                .log_link_at(self.pointer.mouse.0, self.pointer.mouse.1)
+                .map(str::to_owned)
+        {
+            self.open_link(&url);
+        }
         // 拖动块时松开左键放下；松开其他按键时取消拖动，不改写原文。
         let was_block = matches!(self.pointer.drag, Drag::MarkdownBlock);
         if was_block && button == MouseButton::Left {
@@ -173,7 +186,14 @@ impl App {
                 | Drag::OpenEditorsDivider { .. }
                 | Drag::SectionDivider { .. }
                 | Drag::CommitDrawerDivider { .. }
+                | Drag::LogCommitInfoDivider { .. }
         );
+        if let Drag::LogCommitInfoDivider { start_height, .. } = self.pointer.drag
+            && let Some(h) = self.state.log_commit_info_height
+            && (h - start_height).abs() >= 0.5
+        {
+            self.update_state(move |s| s.log_commit_info_height = Some(h));
+        }
         if matches!(self.pointer.drag, Drag::TerminalDivider { .. }) {
             self.terminal_dragging(false);
             self.remember_session();
@@ -251,10 +271,15 @@ impl App {
             }
             return;
         }
-        // 诊断卡片和追溯卡片也接收滚轮，避免滚动下方的编辑区。
+        // 诊断卡片、追溯卡片和提交历史卡片也接收滚轮，避免滚动下方内容。
         if !covered
             && ((self.hits.lsp_diagnostic_card).is_some_and(|card| card.zone.contains(x, y))
-                || (self.hits.blame_card).is_some_and(|card| card.card.contains(x, y)))
+                || (self.hits.blame_card)
+                    .as_ref()
+                    .is_some_and(|card| card.card.contains(x, y))
+                || (self.hits.history_card)
+                    .as_ref()
+                    .is_some_and(|card| card.card.contains(x, y)))
         {
             return;
         }

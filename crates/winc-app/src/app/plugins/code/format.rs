@@ -112,10 +112,10 @@ impl App {
         match path {
             None => scope::untitled_permitted(grants),
             Some(path) => {
-                let (root, real_root) = super::super::file_pages::editor_roots(&self.editor);
-                match scope::root(grants, root) {
+                let roots = super::super::file_pages::editor_roots(&self.editor);
+                match scope::root(grants, roots.primary()) {
                     Ok(None) => true,
-                    Ok(Some(_)) => scope::inside_roots(path, root, real_root),
+                    Ok(Some(_)) => scope::inside_roots(path, roots),
                     Err(_) => false,
                 }
             }

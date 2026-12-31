@@ -95,11 +95,13 @@ pub enum ButtonLocation {
     Toolbar,
     /// 侧栏文件视图的标题行，位于文件树工具按钮左侧。
     Sidebar,
+    /// 提交视图底部的提交卡片按钮行，位于「生成提交信息」或提交下拉箭头左侧。
+    GitCommit,
 }
 
 impl ButtonLocation {
     /// 插件按钮栏的数量。
-    pub const COUNT: usize = Self::Sidebar as usize + 1;
+    pub const COUNT: usize = Self::GitCommit as usize + 1;
 }
 
 /// 插件菜单项及其显示条件。
@@ -257,6 +259,7 @@ impl Button {
             "tabBar" => ButtonLocation::TabBar,
             "statusBar" => ButtonLocation::StatusBar,
             "sidebar" => ButtonLocation::Sidebar,
+            "gitCommit" => ButtonLocation::GitCommit,
             _ => ButtonLocation::Toolbar,
         };
         let icon = (item.get("icon").map(button_icon).transpose()).map_err(|i| i.at("icon"))?;

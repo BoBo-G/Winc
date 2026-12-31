@@ -159,13 +159,15 @@ fn prepare(
     Some(nonce)
 }
 
-/// shell 集成的随机数。只有远端终端另有 `$BROWSER` 的随机数。
+/// shell 集成的随机数。只有远端终端另有 `$BROWSER` 和 `GIT_EDITOR` 的随机数。
 #[derive(Debug, PartialEq, Eq)]
 pub struct Nonces {
     /// 命令块（OSC 133）与 `winc` 文件打开请求的随机数。
     pub nonce: String,
     /// `$BROWSER` 助手的独立随机数；命令里不含该记号时为 `None`。
     pub browser: Option<String>,
+    /// 远端 `GIT_EDITOR` 助手的独立随机数；命令里不含该记号时为 `None`。
+    pub editor: Option<String>,
 }
 
 /// 为经 `ssh`、`docker` 或 `wsl.exe` 在远端启动的 shell 准备注入：`args` 的最后一项（在远端运行的
@@ -201,25 +203,39 @@ pub fn inject_remote(program: &[u8], args: &mut [Vec<u8>]) -> Option<Nonces> {
 pub fn set_remote_nonce(command: &mut Vec<u8>) -> Option<Nonces> {
     let mark = winc_pty::scripts::REMOTE_NONCE.as_bytes();
     let at = command.windows(mark.len()).rposition(|part| part == mark)?;
+    let trailing_token = |limit: usize, token: &[u8]| {
+        command[..limit]
+            .strip_suffix(b" ")
+            .and_then(|prefix| prefix.strip_suffix(token))
+            .filter(|prefix| prefix.is_empty() || prefix.ends_with(b" "))
+            .map(<[u8]>::len)
+    };
+    // 启动脚本把三个记号放在一起。目录或其他参数中出现的同名字符串不参与替换。
     let browser_mark = winc_pty::scripts::REMOTE_BROWSER_NONCE.as_bytes();
-    // 启动脚本把两个记号放在一起。目录或其他参数中出现的同名字符串不参与替换。
-    let browser_at = command[..at]
-        .strip_suffix(b" ")
-        .and_then(|prefix| prefix.strip_suffix(browser_mark))
-        .filter(|prefix| prefix.is_empty() || prefix.ends_with(b" "))
-        .map(<[u8]>::len);
+    let editor_mark = winc_pty::scripts::REMOTE_EDITOR_NONCE.as_bytes();
+    let browser_at = trailing_token(at, browser_mark);
+    let editor_at = trailing_token(browser_at.unwrap_or(at), editor_mark);
     let main = nonce()?;
     let browser = match browser_at {
         Some(_) => Some(nonce()?),
         None => None,
     };
+    let editor = match editor_at {
+        Some(_) => Some(nonce()?),
+        None => None,
+    };
+    // 从后往前替换，避免前面的字节偏移失效。
     command.splice(at..at + mark.len(), main.bytes());
     if let (Some(pos), Some(token)) = (browser_at, &browser) {
         command.splice(pos..pos + browser_mark.len(), token.bytes());
     }
+    if let (Some(pos), Some(token)) = (editor_at, &editor) {
+        command.splice(pos..pos + editor_mark.len(), token.bytes());
+    }
     Some(Nonces {
         nonce: main,
         browser,
+        editor,
     })
 }
 

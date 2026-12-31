@@ -106,7 +106,7 @@ impl App {
             if lines.last().is_none_or(|last| last.line != line) {
                 lines.push(ExportLine {
                     line,
-                    text: preview.to_owned(),
+                    text: winc_search::display_preview(preview).into_owned(),
                     full: false,
                 });
             }

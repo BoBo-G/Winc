@@ -83,9 +83,9 @@ impl Replacement {
         Self { text, groups }
     }
 
-    /// 返回已处理字符转义且保留分组引用的文字。
-    pub fn as_str(&self) -> &str {
-        &self.text
+    /// 替换内容不依赖捕获时，直接显示处理过转义的文字。
+    pub fn literal(&self) -> Option<&str> {
+        (self.groups.is_empty() && !self.text.contains('$')).then_some(&self.text)
     }
 
     /// 按一次匹配展开模板。
@@ -126,6 +126,8 @@ pub struct Matcher {
     regex: bool,
     /// 是否保留正则的空匹配。
     include_empty: bool,
+    /// 预览需要保留匹配前的上下文。只在编译时判断一次，避免对每一处命中扫描模式。
+    pub(crate) keep_prefix: bool,
     /// 是否跨行查找（见 `is_multiline`）：在整篇文本上匹配，不逐行匹配。
     multiline: bool,
     /// 含换行符的纯文本查询按换行符拆成的各段，供逐行比较（见 [`Pieces`]），其余查询为 `None`。
@@ -254,14 +256,14 @@ impl Pattern {
         }
     }
 
-    /// 返回恰好位于 `range`（字节范围）的匹配按 `template` 展开分组引用后的文字。
-    ///
-    /// 该位置已不是匹配时返回 `None`。
+    /// 从这次匹配前的断点重放，保留 `\K` 之前的分组和 `\G` 的查找起点。
+    /// 找不到同一字节范围的匹配时返回 `None`。
     pub fn expand_at(
         &self,
         text: &str,
         range: (usize, usize),
         template: &Replacement,
+        cursor: MatchCursor,
     ) -> Option<String> {
         match self {
             Pattern::Plain(regex) => {
@@ -276,7 +278,7 @@ impl Pattern {
                 })
             }
             Pattern::Fancy(regex) => {
-                let captures = regex.captures_from_pos(text, range.0).ok()??;
+                let captures = regex.captures_from_pos(text, cursor.from).ok()??;
                 let whole = captures.get(0)?;
                 ((whole.start(), whole.end()) == range).then(|| {
                     template.expand(
@@ -287,13 +289,6 @@ impl Pattern {
                 })
             }
         }
-    }
-
-    /// 返回 `text` 中第一处匹配按 `template` 展开后的文字，用于结果列表显示「替换后」。
-    /// 没有匹配时返回 `None`。
-    pub fn expand_first(&self, text: &str, template: &Replacement) -> Option<String> {
-        let range = self.find_at(text, 0).ok()??;
-        self.expand_at(text, range, template)
     }
 }
 
@@ -377,6 +372,8 @@ impl Matcher {
         };
 
         Ok(Self {
+            keep_prefix: matches!(&kind, Kind::Regex(Pattern::Fancy(_)))
+                && (query.contains(r"\K") || query.contains(r"\G")),
             kind,
             whole_word: options.whole_word,
             regex: options.regex,
@@ -453,6 +450,39 @@ impl Matcher {
         }
     }
 
+    /// 在结果列表的片段中重放捕获。依赖查找起点的表达式必须从完整行开始，
+    /// 并使用与搜索一致的整词过滤和空匹配推进规则。
+    pub fn expand_preview(
+        &self,
+        text: &str,
+        range: (usize, usize),
+        template: &Replacement,
+    ) -> Option<String> {
+        let regex = self.template_regex()?;
+        let cursor = if self.keep_prefix {
+            if self.multiline || text.chars().count() >= crate::lines::PREVIEW_CHARS {
+                return None;
+            }
+            let mut matched = None;
+            let _ = self.find_all_from(text, &mut MatchCursor::default(), |s, e, before| {
+                if (s, e) < range {
+                    return ControlFlow::Continue(());
+                }
+                if (s, e) == range {
+                    matched = Some(before);
+                }
+                ControlFlow::Break(())
+            });
+            matched?
+        } else {
+            MatchCursor {
+                from: range.0,
+                ..Default::default()
+            }
+        };
+        regex.expand_at(text, range, template, cursor)
+    }
+
     /// 在一行里依次查找所有不重叠的匹配，把每处匹配在 `line` 中的字节范围交给 `f`；`f` 返回
     /// `Break` 时停止并返回 `Break`。
     ///
@@ -508,7 +538,7 @@ impl Matcher {
         ControlFlow::Continue(())
     }
 
-    /// 跨行查找：在 `joined`（见 [`joined`]）中依次查找，每处匹配交给 `f`，`f` 返回 `Break`
+    /// 跨行查找：在 `joined`（见 [`joined`]）中依次查找，将匹配和匹配前的断点交给 `f`，`f` 返回 `Break`
     /// 时停止。
     ///
     /// `starts[i]` 是第 `i` 行行首在文档中的位置（字符偏移）。
@@ -516,10 +546,12 @@ impl Matcher {
         &self,
         joined: &str,
         starts: &[usize],
-        mut f: impl FnMut(JoinedMatch) -> ControlFlow<()>,
+        mut f: impl FnMut(JoinedMatch, MatchCursor) -> ControlFlow<()>,
     ) {
         let mut cursor = JoinedCursor::default();
-        let _ = self.find_all(joined, |s, e| f(cursor.match_at(joined, starts, s, e)));
+        let _ = self.find_all_from(joined, &mut MatchCursor::default(), |s, e, before| {
+            f(cursor.match_at(joined, starts, s, e), before)
+        });
     }
 
     /// 返回从字节偏移 `from` 起的第一个匹配的字节范围。
@@ -625,18 +657,33 @@ fn disables_line_anchors(pattern: &str) -> bool {
 }
 
 /// 是否需要跨行查找：查询含换行符，或正则模式下含 `\n`、`\r`、`\W`（`\W` 也能匹配换行符），
-/// 或含只在整篇文本的开头、结尾匹配的 `\A`、`\z`、`\Z`。
+/// 或含整篇锚点、通用换行符、能匹配换行的通配点（包括环视内）。
 pub fn is_multiline(query: &str, regex: bool) -> bool {
     if query.contains('\n') {
         return true;
     }
+    if !regex {
+        return false;
+    }
     let mut chars = query.chars();
     while let Some(c) = chars.next() {
-        if regex && c == '\\' && matches!(chars.next(), Some('n' | 'r' | 'W' | 'A' | 'z' | 'Z')) {
+        if c == '\\'
+            && matches!(
+                chars.next(),
+                Some('n' | 'r' | 'R' | 'O' | 'W' | 'A' | 'z' | 'Z')
+            )
+        {
             return true;
         }
     }
-    false
+    // 避免将转义点、字符类和已关闭 s 的局部作用域误判为跨行，尤其是大文件。
+    if !query.contains("(?") || !query.contains('s') || !query.contains('.') {
+        return false;
+    }
+    use fancy_regex::Expr;
+    let dot_all = |e: &Expr| matches!(e, Expr::Any { newline: true, .. });
+    Expr::parse_tree(query)
+        .is_ok_and(|tree| dot_all(&tree.expr) || tree.expr.has_descendant(dot_all))
 }
 
 /// 把整篇文本的各行用 `\n` 连接，返回连接结果和每行行首的位置（字符偏移）。

@@ -100,6 +100,7 @@ impl App {
         };
         let holder = state.file.clone();
 
+        let scope_root = root.clone();
         let input = Input {
             path,
             root,
@@ -118,6 +119,7 @@ impl App {
         self.code_spawn(
             plugin,
             (id, method, Some(Box::new(state))),
+            scope_root,
             false,
             bound,
             move |cancel, bound| {

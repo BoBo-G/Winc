@@ -7,11 +7,13 @@
 //!
 //! 模块关闭时命令不可用，不启动 `ssh`；关闭模块会断开已有的连接。
 
+mod dialog;
 mod forwards;
 pub(crate) mod hosts;
 mod lifecycle;
 pub(crate) mod mounts;
 pub(crate) mod passwords;
+pub(in crate::app) mod path;
 pub(crate) mod picker;
 pub(crate) mod ports;
 mod programs;
@@ -25,46 +27,23 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use winc_backend::Target;
-use winc_backend::remote::{self, ConnectError, Connection, Deploy, Exec, Stage};
+use winc_backend::remote::{self, ConnectError, Connection, Stage};
 use winc_editor::git::ASKPASS_ENDPOINT;
 use winc_i18n::t;
 
 use crate::app::NoticeKind;
-use crate::app::animation::Card;
-use crate::app::git::form::{FormDialog, FormKind, FormPlan};
+use crate::app::git::form::{FormDialog, FormKind};
 use crate::app::git::question::Asker;
 use crate::app::lifecycle::notice::{NoticeAction, NoticeKey};
 use crate::app::workspace::picker::home_dir;
 use crate::app::workspace::project::{
     ProjectFolders, opens_on_host, project_error, project_folders,
 };
-use crate::app::{App, TextField, UserEvent};
+use crate::app::{App, UserEvent};
 use crate::askpass::{Listener, Question};
-use winc_layout::DialogPart;
 
+use path::resolve;
 pub(crate) use shell_setup::{Setup, prepare_scripts, script_root, shell_pending, shells};
-
-/// 取得目录在远端的真实路径的脚本，参数是用户输入的目录或项目文件。
-///
-/// 相对路径和以 `~/` 开头的路径相对于主目录，空的输入表示主目录；`pwd -P` 给出不经过符号
-/// 链接的路径。是文件时给出所在目录的真实路径加文件名，退出码为 [`FILE`]。不存在时依次给出
-/// 主目录、该目录的绝对路径和仍然存在的最近一级上级目录（进不去时为主目录），各占一行，退出码
-/// 为 [`MISSING`]。
-const RESOLVE: &str = concat!(
-    r#"p=$1; case $p in ""|"~") p=. ;; "~/"*) p=${p#"~/"} ;; esac; cd 2>/dev/null || cd / || exit 1; "#,
-    r#"if [ -f "$p" ]; then cd -- "$(dirname -- "$p")" || exit 1; "#,
-    r#"printf '%s/%s\n' "$(pwd -P)" "$(basename -- "$p")"; exit 4; fi; "#,
-    r#"if [ -e "$p" ]; then cd -- "$p" && pwd -P; exit; fi; h=$(pwd -P); "#,
-    r#"case $p in /*) w=$p ;; *) w=$h/$p ;; esac; printf '%s\n%s\n' "$h" "$w"; "#,
-    r#"while [ ! -d "$p" ]; do p=$(dirname -- "$p"); done; "#,
-    r#"cd -- "$p" 2>/dev/null || cd 2>/dev/null || cd /; pwd -P; exit 3"#,
-);
-
-/// [`RESOLVE`] 在目录不存在时的退出码。
-const MISSING: i32 = 3;
-
-/// [`RESOLVE`] 在给出的路径是文件时的退出码。
-const FILE: i32 = 4;
 
 /// 在远端找到的目录（虚拟路径）。
 #[derive(Debug)]
@@ -130,6 +109,9 @@ pub(crate) struct RemoteState {
     /// 本次连接中用户勾选「记住密码」后答复的登录密码：（`用户@主机`，密码）。只在连接期间
     /// 留在内存中，连接成功后保存到系统的凭据存储（见 [`passwords`]）。
     password: Option<(String, String)>,
+    /// 用户在登录对话框中修改 SSH 账户后待带给新连接的一次性登录信息：
+    /// `(账户, 密码, 需记住时的登录名)`。
+    pending_login: Option<(String, String, Option<String>)>,
     /// 已提示过连接中断的目录，恢复连接或切换目录时撤下提示。
     lost: Option<PathBuf>,
     /// 中止正在进行的连接；没有连接在进行时为 `None`。
@@ -157,9 +139,8 @@ pub(crate) struct RemoteState {
     stepping: bool,
     /// 选择面板在后台读好的目录。
     pub(in crate::app) listed: picker::Listings,
-    /// 本次运行中在各主机上浏览到的位置：（主目录，最后浏览的目录），再浏览该主机时从这里开始
-    /// （见 [`App::browse_host`]）。主目录未知时为空。
-    pub(in crate::app) visited: HashMap<Target, (String, String)>,
+    /// 本窗口在各主机上最后浏览的目录。
+    visited: HashMap<Target, String>,
     /// 正在进行的连接成功、打开目录之后要打开的文件，及参数中写的目录（见
     /// [`App::open_remote`]）；没有时为 `None`。
     files: RemoteFiles,
@@ -178,6 +159,7 @@ impl Default for RemoteState {
             questions: None,
             declined: false,
             password: None,
+            pending_login: None,
             lost: None,
             abort: None,
             updates: Arc::default(),
@@ -525,10 +507,7 @@ fn connect(
     on_progress: programs::Progress,
     on_failure: Arc<Mutex<Option<programs::FailedDownload>>>,
 ) -> Result<(), String> {
-    let deploy = Deploy {
-        dir: hosts::server_dir(target).unwrap_or_default(),
-        programs: programs::programs(on_progress, on_failure),
-    };
+    let deploy = hosts::deployment(target, programs::programs(on_progress, on_failure));
     if deploy.programs.is_empty() {
         return Err(t!("workspace-remote-no-server").to_owned());
     }
@@ -616,39 +595,6 @@ fn connect(
     }
     Setup::begin(target, done).start(connection, deploy.dir, integrate);
     Ok(())
-}
-
-/// 返回 `folder` 在 `target` 上的真实路径所对应的虚拟路径；不存在时给出最近一级上级目录，
-/// 不是目录或无法进入时返回原因。
-fn resolve(target: &Target, folder: &str, abort: &remote::Abort) -> std::io::Result<Outcome> {
-    let home = winc_backend::virtual_path(target, b"/");
-    // Windows 主机上没有 `sh`（或 `pwd` 给出的是 MSYS 的写法）：由服务进程按同样的约定取得。
-    let exec = match remote::host(target).is_some_and(remote::Host::is_windows) {
-        true => Exec::this_server().arg("resolve").arg(folder),
-        false => Exec::new("sh")
-            .arg("-c")
-            .arg(RESOLVE)
-            .arg("winc")
-            .arg(folder),
-    };
-    let output = remote::exec(&home, &exec, &|| abort.is_aborted())?;
-    let text = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
-    let path = |bytes| winc_backend::virtual_path(target, bytes);
-    Ok(match output.code {
-        Some(0) => Ok(Reached::Folder(path(text))),
-        Some(FILE) => Ok(read_project(path(text))),
-        Some(MISSING) => {
-            let mut lines = text.splitn(3, |&b| b == b'\n');
-            let mut next = || path(lines.next().unwrap_or_default());
-            let (home, wanted, nearest) = (next(), next(), next());
-            Ok(Reached::Missing {
-                wanted,
-                home,
-                nearest,
-            })
-        }
-        _ => Err(String::from_utf8_lossy(&output.stderr).trim().to_owned()),
-    })
 }
 
 /// 读取远端的项目文件 `file`（在后台线程上调用）。
@@ -836,47 +782,6 @@ impl App {
         }
     }
 
-    /// 连接主机 `host`（项目名菜单中列出的主机），连接后在面板中浏览其上的目录。
-    pub(in crate::app) fn browse_remote_host(&mut self, host: &str) {
-        self.remote.dialog_after = After::Browse;
-        self.open_connect_dialog(host, "", true);
-    }
-
-    /// 打开连接远端主机的对话框，填好主机 `host` 和端口 `port`（可以为空）；`start` 为真且
-    /// 填写的内容有效时立即开始连接。
-    ///
-    /// 连接期间对话框一直在：按钮显示「正在连接…」，失败的原因写在对话框里，改了再连；成功
-    /// 后进入选择目录的面板。取消回到主机面板。
-    pub(in crate::app) fn open_connect_dialog(&mut self, host: &str, port: &str, start: bool) {
-        self.remote.form = Some((host.to_owned(), port.to_owned()));
-        // 已有的对话框（例如上一次的）由这一个替换，不算用户取消。
-        if matches!(
-            self.overlays.form_dialog.as_ref().map(|d| &d.kind),
-            Some(FormKind::Connect)
-        ) {
-            self.remote.stepping = true;
-            self.close_form_dialog();
-        }
-        let mut name = TextField::default();
-        name.insert(host);
-        self.show_form_dialog(FormKind::Connect, name, DialogPart::Branch);
-        // 为这台主机指定过的密钥文件。
-        let key = parse_port(port)
-            .ok()
-            .and_then(|port| Target::with_port(host, port))
-            .and_then(|target| self.state.remote_key(target.as_str()))
-            .unwrap_or_default()
-            .to_owned();
-        if let Some(dialog) = &mut self.overlays.form_dialog {
-            dialog.second = TextField::with_filter(|c| c.is_ascii_digit());
-            dialog.second.insert(port);
-            dialog.third.insert(&key);
-        }
-        if start {
-            self.submit_form_dialog();
-        }
-    }
-
     /// 详情中去掉警告边框，复制时保留收到的原文。
     pub(in crate::app) fn show_connection_error(&mut self, error: String) {
         self.show_error_details(
@@ -884,82 +789,6 @@ impl App {
             &error,
             diagnostic_lines(&error),
         );
-    }
-
-    /// 连接对话框按当前填写的内容能不能连接，以及主按钮上的字。
-    pub(in crate::app) fn connect_plan(&self, dialog: &FormDialog) -> FormPlan {
-        let (host, port) = (dialog.name.text().trim(), dialog.second.text().trim());
-        let key = dialog.third.text().trim();
-        let (problem, problem_in) = if dialog.running.is_some() {
-            // 提交前已验证过，旋转图标每帧重绘时不再访问密钥文件。
-            (None, None)
-        } else if !host.is_empty() && Target::with_port(host, None).is_none() {
-            (Some(t!("workspace-remote-dialog-invalid-host")), None)
-        } else if parse_port(port).is_err() {
-            (
-                Some(t!("workspace-remote-dialog-invalid-port")),
-                Some(DialogPart::Second),
-            )
-        } else if !key.is_empty() && !key_exists(key) {
-            // `ssh` 对不存在的密钥文件只是跳过，随后的失败看不出原因：在这里先说明。
-            (
-                Some(t!("workspace-remote-dialog-missing-key")),
-                Some(DialogPart::Third),
-            )
-        } else {
-            (None, None)
-        };
-        FormPlan {
-            enabled: dialog.running.is_none() && !host.is_empty() && problem.is_none(),
-            problem: problem.map(str::to_owned),
-            problem_in,
-            confirm: match (dialog.running, self.remote.progress.map(|(stage, _)| stage)) {
-                (None, _) => t!("workspace-remote-dialog-connect"),
-                (Some(_), None) => t!("workspace-remote-dialog-connecting"),
-                (Some(_), Some(Stage::Checking)) => t!("workspace-remote-dialog-checking"),
-                (Some(_), Some(Stage::Fetching)) => t!("workspace-remote-dialog-preparing"),
-                (Some(_), Some(Stage::Uploading)) => t!("workspace-remote-dialog-installing"),
-                (Some(_), Some(Stage::Starting)) => t!("workspace-remote-dialog-starting"),
-            },
-            base: String::new(),
-            base_enabled: false,
-            dir: None,
-        }
-    }
-
-    /// 提交连接对话框：开始连接，对话框留着显示进度。
-    pub(in crate::app) fn submit_connect(&mut self) {
-        let Some(dialog) = &mut self.overlays.form_dialog else {
-            return;
-        };
-        let (host, port, key) = (
-            dialog.name.text().trim().to_owned(),
-            dialog.second.text().trim().to_owned(),
-            dialog.third.text().trim().to_owned(),
-        );
-        let Some(target) = parse_port(&port)
-            .ok()
-            .and_then(|port| Target::with_port(&host, port))
-        else {
-            return;
-        };
-        // 同时只进行一次连接：没有开始的连接不显示为「正在连接」。
-        if let Some(busy) = &self.remote.connecting {
-            let message = self.remote.connection_message(busy);
-            dialog.error = Some(message);
-            self.request_redraw();
-            return;
-        }
-        dialog.running = Some(CONNECTING);
-        dialog.error = None;
-        // 密钥文件按主机记下：此后经最近的目录、重新连接和终端登录这台主机时都用它。
-        if self.state.remote_key(target.as_str()).unwrap_or_default() != key {
-            let host = target.clone();
-            self.update_state(move |state| state.set_remote_key(host.as_str(), &key));
-        }
-        self.remote.form = Some((host, port));
-        self.remote_open(target, String::new(), self.remote.dialog_after);
-        self.request_redraw();
     }
 
     /// 在编辑器中打开用户的 `ssh` 配置文件，没有时先建一个空的：主机的别名、密钥、跳板机等
@@ -975,62 +804,6 @@ impl App {
                 t!("workspace-remote-config-failed", error = error.to_string()),
             ),
         }
-    }
-
-    /// 在系统的面板中选好了密钥文件：填进连接对话框的密钥一行，焦点移到那里。
-    pub(in crate::app) fn key_file_picked(&mut self, path: &Path) {
-        let text = key_text(path, home_dir().as_deref());
-        let dialog =
-            (self.overlays.form_dialog.as_mut()).filter(|d| matches!(d.kind, FormKind::Connect));
-        if let Some(dialog) = dialog {
-            dialog.third.set_text("");
-            dialog.third.insert(&text);
-            dialog.focus = DialogPart::Third;
-            dialog.error = None;
-        }
-        self.request_redraw();
-    }
-
-    /// 连接对话框即将被程序关闭（进入下一步、让位给询问）：这次关闭不算用户取消。
-    pub(in crate::app) fn connect_dialog_steps_aside(&mut self) {
-        let shown = self
-            .overlays
-            .form_dialog
-            .as_ref()
-            .map(|dialog| &dialog.kind);
-        self.remote.stepping = matches!(shown, Some(FormKind::Connect));
-    }
-
-    /// 连接对话框关闭时调用。用户取消（关闭按钮、`Esc`、「取消」）时中止它的主机正在进行的连接，
-    /// 回到主机面板。程序自己关闭时不做任何事。
-    pub(in crate::app) fn connect_dialog_closed(&mut self) {
-        if std::mem::take(&mut self.remote.stepping) {
-            return;
-        }
-        if self.dialog_connecting() {
-            self.cancel_remote();
-        }
-        self.remote.form = None;
-        match self.remote.dialog_after {
-            After::Terminal => self.open_terminal_host_picker(),
-            _ => self.open_remote_picker(),
-        }
-    }
-
-    /// 询问答复之后回到连接对话框：它的主机仍在连接时按「正在连接」显示。
-    pub(in crate::app) fn restore_connect_dialog(&mut self) {
-        let Some((host, port)) = self.remote.form.clone() else {
-            return;
-        };
-        if self.remote.connecting.is_none() {
-            return;
-        }
-        let running = self.dialog_connecting().then_some(CONNECTING);
-        self.open_connect_dialog(&host, &port, false);
-        if let Some(dialog) = &mut self.overlays.form_dialog {
-            dialog.running = running;
-        }
-        self.turn_card(Card::Dialog);
     }
 
     /// 连接目标 `target` 当前是否允许使用：WSL 发行版属于本机子系统，不依赖 SSH 远程模块开关。
@@ -1139,6 +912,78 @@ impl App {
         folder.is_some()
     }
 
+    /// 当前正在连接的远端目标。
+    pub(in crate::app) fn remote_connecting_target(&self) -> Option<&Target> {
+        self.remote.connecting.as_ref()
+    }
+
+    /// 用户在 SSH 登录对话框中修改了账户：中止当前连接并改用 `user` 重连，把已输入的密码作为
+    /// 新连接首次匹配询问的一次性答复。
+    pub(in crate::app) fn reconnect_remote_as_user(
+        &mut self,
+        user: &str,
+        prompt_host: &str,
+        password: String,
+        remember: bool,
+    ) {
+        let Some(old_target) = self.remote.connecting.clone() else {
+            return;
+        };
+        let Some(new_target) = old_target.with_user(user) else {
+            return;
+        };
+        let folder = self.remote.connecting_folder.clone();
+        let after = self.remote.after;
+        let was_dialog = self.dialog_is_for(&old_target);
+        let files = self.remote.files.take().map(|(wanted, list)| {
+            let remap = |path: PathBuf| match winc_backend::locate(&path) {
+                Some(at) if at.target == old_target => {
+                    winc_backend::virtual_path(&new_target, &at.path)
+                }
+                _ => path,
+            };
+            let list = list
+                .into_iter()
+                .map(|target| crate::cli::Target {
+                    path: remap(target.path),
+                    ..target
+                })
+                .collect();
+            (remap(wanted), list)
+        });
+        if let Some(abort) = self.remote.abort.take() {
+            abort.abort();
+        }
+        self.remote.connecting = None;
+        self.remote.questions = None;
+        self.remote.progress = None;
+        self.remote.declined = false;
+        self.remote.outcome = Arc::default();
+        if let (Some(old_ssh), Some(new_ssh)) = (old_target.ssh_target(), new_target.ssh_target())
+            && self.state.remote_key(new_ssh.as_str()).is_none()
+            && let Some(key) = self.state.remote_key(old_ssh.as_str()).map(str::to_owned)
+        {
+            self.update_state(move |state| state.set_remote_key(new_ssh.as_str(), &key));
+        }
+        if was_dialog && let Some((host_field, port_field)) = &mut self.remote.form {
+            let host_text = match new_target.port().filter(|_| !port_field.is_empty()) {
+                Some(port) => new_target
+                    .as_str()
+                    .strip_suffix(&format!(":{port}"))
+                    .unwrap_or(new_target.as_str()),
+                None => new_target.as_str(),
+            };
+            *host_field = host_text.to_owned();
+        }
+        self.remote.files = files;
+        let remember_login = remember.then(|| format!("{user}@{prompt_host}"));
+        self.remote.pending_login = Some((user.to_owned(), password, remember_login));
+        self.remote_open(new_target, folder, after);
+        if was_dialog {
+            self.restore_connect_dialog();
+        }
+    }
+
     /// 在后台连接 `target`（已有连接时沿用）并取得其上目录 `folder` 的真实路径（空表示主目录），
     /// 完成后按 `after` 打开它或从它开始浏览；同时只进行一次连接。
     pub(in crate::app) fn remote_open(&mut self, target: Target, folder: String, after: After) {
@@ -1195,12 +1040,21 @@ impl App {
         self.remote.connecting_folder = folder.clone();
         self.remote.after = after;
         self.remote.password = None;
+        let prefilled = self
+            .remote
+            .pending_login
+            .take()
+            .map(|(user, password, remember_login)| {
+                self.remote.password = remember_login.map(|login| (login, password.clone()));
+                (user, password)
+            });
         let allowed = self.config.remote_remember_passwords == Some(true);
         let slot = Arc::clone(&self.remote.outcome);
         let wake = self.link.proxy.clone();
         let staged = wake.clone();
         let shell = self.format.formatter.shell().clone();
-        let integrate = self.config.terminal_shell_integration != Some(false);
+        let integrate = self.config.terminal_shell_integration != Some(false)
+            || self.config.terminal_git_editor == Some(true);
         self.spawn_blocking_then(UserEvent::RemoteConnected, move || {
             // 首次连接也要在启动 ssh -G 之前取到登录环境，避免与窗口启动或恢复现场竞速。
             if cfg!(unix) && !winc_editor::shell::started_from_terminal() {
@@ -1218,7 +1072,7 @@ impl App {
                 };
                 Arc::new(notify) as Notify
             });
-            let passwords = passwords::Passwords::new(target.as_str(), allowed);
+            let passwords = passwords::Passwords::new(target.as_str(), allowed, prefilled);
             let filled = Arc::clone(&passwords.filled);
             let needs_input = Arc::new(AtomicBool::new(false));
             let asked = Arc::clone(&needs_input);

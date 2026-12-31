@@ -546,7 +546,7 @@ impl App {
             MenuTarget::SectionHeader => vec![MenuEntry::Item(MenuCommand::ToggleOutline, true)],
             // 块把手菜单：作用在被点击把手的那个单元上。
             MenuTarget::MarkdownBlock(element, _) => block_menu(self, *element),
-            MenuTarget::TerminalTab(id, _) => vec![
+            MenuTarget::TerminalTab(id, _) => [
                 MenuEntry::Item(MenuCommand::RenameTerminal, true),
                 MenuEntry::Item(
                     MenuCommand::SplitTerminal(None),
@@ -570,12 +570,17 @@ impl App {
                 ),
                 MenuEntry::Item(MenuCommand::MoveTerminalToEditor, true),
                 MenuEntry::Separator,
+            ]
+            .into_iter()
+            .chain(self.terminal_keeps_running(*id).map(keep_terminal_entry))
+            .chain([
                 MenuEntry::Item(MenuCommand::CloseTerminal, true),
                 MenuEntry::Item(
                     MenuCommand::CloseOtherTerminals,
                     self.terminal.tabs.len() > 1,
                 ),
-            ],
+            ])
+            .collect(),
             MenuTarget::Terminal(_, block, link) => {
                 let Some(tab) = self.terminal.tab() else {
                     return;
@@ -703,6 +708,9 @@ impl App {
                         MenuEntry::Item(MenuCommand::RenameTerminal, true),
                         MenuEntry::Item(MenuCommand::MoveTerminalToPanel, true),
                     ]);
+                    menu.extend(
+                        (self.editor_terminal_keeps_running(doc.id)).map(keep_terminal_entry),
+                    );
                 }
                 if doc.can_lock() && doc.shows_text() {
                     let command = MenuCommand::ReadOnly(!doc.is_locked());
@@ -1152,6 +1160,20 @@ impl App {
                 }
                 menu
             }
+            MenuTarget::CommitText { link, copy } => {
+                let mut menu = Vec::new();
+                if link.is_some() {
+                    menu.push(MenuEntry::Item(MenuCommand::OpenLink, true));
+                    menu.push(MenuEntry::Item(MenuCommand::CopyLinkUrl, true));
+                }
+                if link.is_some() && copy.is_some() {
+                    menu.push(MenuEntry::Separator);
+                }
+                if copy.is_some() {
+                    menu.push(MenuEntry::Item(MenuCommand::Copy, true));
+                }
+                menu
+            }
             MenuTarget::LogCommit(oid) | MenuTarget::HistoryCommit(oid) => {
                 let in_log = matches!(target, MenuTarget::LogCommit(_));
                 let commit = self.log_commit(oid, in_log);
@@ -1456,4 +1478,9 @@ impl App {
             }
         }
     }
+}
+
+/// 终端标签菜单中切换关闭工作区后是否保持运行的一项，`on` 是当前的设置。
+fn keep_terminal_entry(on: bool) -> MenuEntry {
+    MenuEntry::Item(MenuCommand::KeepTerminal(!on), true)
 }

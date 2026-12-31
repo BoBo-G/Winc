@@ -437,6 +437,12 @@ impl App {
             return;
         };
         self.git.log.ref_trees.pressed = None;
+        if let LogBranchRow::Repository { root, .. } = row
+            && self.command_held()
+        {
+            self.set_log_repositories(vec![root.as_ref().clone()]);
+            return;
+        }
         if self.toggle_log_folder(row, None) {
             self.animate_branch_fold(i, before);
         } else if let Some(name) = row

@@ -23,9 +23,8 @@ use title::draw_setting_title;
 use winc_config::ThemeChoice;
 use winc_i18n::t;
 use winc_layout::{
-    ActionButton, PLUGIN_SETTING_INDENT, ProductParts, Setting, SettingControl, SettingRow,
-    SettingsLayout, SettingsPage, SettingsPart, StepperParts, THEME_CHOICES, settings_thumb,
-    theme_segment,
+    ActionButton, ProductParts, Setting, SettingControl, SettingRow, SettingsLayout, SettingsPage,
+    SettingsPart, StepperParts, THEME_CHOICES, setting_text_column, settings_thumb, theme_segment,
 };
 
 /// 返回设置浮层的布局：绘制期间渲染器不在 `App` 中，文字改用 `frame` 量宽度。
@@ -464,17 +463,7 @@ fn draw_row(
     if plugins::draw_plugin_row(app, frame, row, clip) {
         return None;
     }
-    let indent = if searching
-        && matches!(
-            row.setting,
-            Setting::PluginValue(.., winc_layout::SettingsPage::Plugins)
-        ) {
-        PLUGIN_SETTING_INDENT
-    } else {
-        0.0
-    };
-    let x = row.row.x + SETTINGS_INSET + indent;
-    let room = (winc_layout::description_room(row.row, row.control) - indent).max(0.0);
+    let (x, room) = setting_text_column(row.setting, row.row, row.control, searching);
     let text_line = |line: Rect| Rect::new(x, line.y, room, line.h);
     match row.setting.control() {
         // 主题和产品预览铺满整行，标题由组名给出。
@@ -506,10 +495,7 @@ fn draw_row(
                 }
                 // 说明按布局时的宽度折行，最后一行仍放不下时在末尾截短。
                 setting => {
-                    let text = app.settings.listed.plugin_value(setting).map_or_else(
-                        || app.settings.listed.description(setting).unwrap_or_default(),
-                        |value| Cow::Borrowed(&value.description),
-                    );
+                    let text = app.settings.listed.description(setting).unwrap_or_default();
                     let size = app.fonts.ui_small;
                     let mut measure = |s: &str| frame.measure(Font::ui(size), s);
                     let lines = winc_layout::description_lines(setting, &text, room, &mut measure);

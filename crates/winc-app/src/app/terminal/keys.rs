@@ -51,11 +51,10 @@ impl App {
     /// 一次空的粘贴。
     pub(in crate::app) fn terminal_paste(&mut self) {
         let text = self.clipboard_text().unwrap_or_default();
-        let Some(tab) = self.terminal.tab().map(|t| (t.id, t.modes, t.cwd.clone())) else {
+        let Some((id, modes)) = self.terminal.tab().map(|t| (t.id, t.modes)) else {
             return;
         };
-        let (id, modes, cwd) = tab;
-        if self.paste_files_or_image(id, &cwd, text.is_empty()) {
+        if self.paste_files_or_image(text.is_empty()) {
             return;
         }
         if input::paste_needs_confirm(&text, modes) {
@@ -291,16 +290,17 @@ impl App {
         let Some(tab) = self.terminal.tab() else {
             return false;
         };
-        let (id, cwd, modes) = (tab.id, tab.cwd.clone(), tab.modes);
-        let ready = tab.busy().is_some()
-            && modes.has(Modes::BRACKETED_PASTE)
-            && !modes.has(Modes::ALT_SCREEN)
-            && winc_backend::is_remote(&bytes_path(&cwd));
-        if !ready {
+        if tab.busy().is_none()
+            || !tab.modes.has(Modes::BRACKETED_PASTE)
+            || tab.modes.has(Modes::ALT_SCREEN)
+        {
             return false;
         }
+        let Some(target) = tab.upload_target() else {
+            return false;
+        };
         let empty = self.clipboard_text().is_none_or(|text| text.is_empty());
-        self.paste_files_or_image(id, &cwd, empty)
+        self.upload_paste(target, empty)
     }
 
     /// 返回编码终端按键和鼠标上报时使用的修饰键。

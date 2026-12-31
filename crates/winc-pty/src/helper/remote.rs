@@ -13,6 +13,7 @@ const INPUT_WINDOW: usize = 64 << 10;
 const STOPPED: i32 = 255;
 
 /// 一个远端终端的传送状态。
+#[derive(Default)]
 pub(super) struct Remote {
     /// 待发给主程序的请求。
     pub(super) requests: Vec<RemoteRequest>,
@@ -86,6 +87,8 @@ impl Helper {
             RemoteEvent::End(code) => {
                 remote.end.get_or_insert(code);
             }
+            RemoteEvent::Process(name) => self.send(&FromHelper::Process { tab: id, name }),
+            RemoteEvent::Attached { .. } => {}
         }
     }
 
@@ -96,16 +99,9 @@ impl Helper {
             if tab.remote.is_none() {
                 continue;
             }
-            let waiting = tab.unfed.len();
             read_output(tab, &mut self.buf, READ_BUDGET);
-            let read = waiting - tab.unfed.len();
-            let Some(remote) = &mut tab.remote else {
-                continue;
-            };
-            let Some(end) = remote.end.filter(|_| tab.unfed.is_empty()) else {
-                if read > 0 {
-                    remote.requests.push(RemoteRequest::Read(read as u32));
-                }
+            let end = tab.remote.as_ref().and_then(|remote| remote.end);
+            let Some(end) = end.filter(|_| tab.unfed.is_empty()) else {
                 continue;
             };
             tab.remote = None;

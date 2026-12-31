@@ -92,7 +92,10 @@ impl App {
             return;
         };
         match workspace.add_folder(path) {
-            Ok(_) => self.save_folder_changes(),
+            Ok(folder) => {
+                workspace.choose_folders([folder]);
+                self.save_folder_changes();
+            }
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
                 self.notify(NoticeKind::Warning, t!("workspace-add-folder-overlaps"));
             }
@@ -273,6 +276,7 @@ impl App {
         self.index_folder();
         self.remember_session();
         self.refresh_project_icon();
+        self.code_watch_host();
         self.update_window_title();
         self.relayout();
         self.request_redraw();
@@ -286,6 +290,9 @@ impl App {
         let Some(session) = session else {
             return;
         };
+        if let Some(workspace) = &mut self.editor.workspace {
+            workspace.choose_folders(session.chosen_folders.iter().cloned());
+        }
         let project = (session.project.as_deref())
             .and_then(|file| super::project::project_folders(file).ok())
             .filter(|project| project.root == session.folder);

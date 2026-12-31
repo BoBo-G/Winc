@@ -782,20 +782,27 @@ impl Link {
     /// 取得写锁后再次检查请求。取消时已发出的分段由取消帧清除。
     fn write_pending(&self, pending: &Pending) -> io::Result<()> {
         let Frame { kind, id, payload } = &pending.frame;
+        let active = || {
+            let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            waiting.replies.contains_key(id)
+                && pending.deadline.is_none_or(|at| Instant::now() < at)
+        };
+        let compress = self.compression.load(Ordering::Acquire)
+            && (*kind == kind::SAVE_DATA || wire::file_write(*kind));
         let mut rest = payload.as_slice();
         loop {
+            if compress && rest.len() >= wire::MIN_BYTES && !active() {
+                return Ok(());
+            }
+            let (part, later) = rest.split_at(rest.len().min(wire::MAX_READ as usize));
+            let code = if later.is_empty() { *kind } else { kind::PART };
+            let (code, part) = wire::encode(compress, code, part);
             let _turn = self.writes.acquire(schedule::bulk_frame(*kind, rest.len()));
             let mut output = self.output.lock().unwrap_or_else(PoisonError::into_inner);
             let output = output.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
-            let waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-            if !waiting.replies.contains_key(id)
-                || pending.deadline.is_some_and(|at| Instant::now() >= at)
-            {
+            if !active() {
                 return Ok(());
             }
-            drop(waiting);
-            let (part, later) = rest.split_at(rest.len().min(wire::MAX_READ as usize));
-            let code = if later.is_empty() { *kind } else { kind::PART };
             if code == kind::FILE
                 && let Some(deadline) = pending.deadline
             {
@@ -807,7 +814,7 @@ impl Link {
                 );
                 self.write_locked(output, kind::TIMED, *id, &timed)?;
             } else {
-                self.write_locked(output, code, *id, part)?;
+                self.write_locked(output, code, *id, &part)?;
             }
             if later.is_empty() {
                 if let Some(sent) = &pending.sent {

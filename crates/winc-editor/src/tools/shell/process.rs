@@ -79,9 +79,7 @@ pub(crate) fn run(
 /// 命令运行途中每读到一段输出（标准输出或标准错误）就调用一次，在读取的线程上。
 pub(crate) type Watch = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
-/// 和 [`run`] 相同，另外把运行途中读到的输出随时交给 `watch`。
-///
-/// 在远端运行的命令结束后才取回输出，途中不调用 `watch`。
+/// 和 [`run`] 相同，另外把运行途中读到的输出随时交给 `watch`（本机与远端均流式回调）。
 pub(crate) fn run_watched(
     command: &mut Command,
     input: Vec<u8>,
@@ -92,7 +90,7 @@ pub(crate) fn run_watched(
     if let Some(dir) = command.get_current_dir()
         && winc_backend::is_remote(dir)
     {
-        return run_remote(command, dir, input, timeout, cancel);
+        return run_remote(command, dir, input, timeout, cancel, watch);
     }
     let watch = [watch.clone(), watch];
     let feed = Feed::Once(input);
@@ -393,6 +391,7 @@ fn run_remote(
     input: Vec<u8>,
     timeout: Duration,
     cancel: &Cancel,
+    watch: Option<Watch>,
 ) -> Result<Output, RunError> {
     use winc_backend::remote;
 
@@ -407,7 +406,12 @@ fn run_remote(
     let deadline = Instant::now() + timeout;
     let stop = || cancel.is_cancelled() || Instant::now() >= deadline;
     let answer = |ask: &remote::Ask| askpass.as_ref().and_then(|askpass| askpass.answer(ask));
-    let output = match remote::exec_asking(dir, &exec, &stop, &answer) {
+    let on_output = |data: &[u8]| {
+        if let Some(watch) = &watch {
+            watch(data);
+        }
+    };
+    let output = match remote::exec_watching(dir, &exec, &stop, &answer, &on_output) {
         Ok(output) => output,
         Err(_) if cancel.is_cancelled() => return Err(RunError::Cancelled),
         Err(e) if e.kind() == io::ErrorKind::Interrupted => return Err(RunError::Timeout),

@@ -624,9 +624,9 @@ impl Document {
         self.inlays.resolve(line, nth, hint)
     }
 
-    /// 返回第 `line` 行内联提示和颜色色块占用的虚拟宽度。
+    /// 返回第 `line` 行内联提示、颜色色块及源码自动间距的虚拟宽度。
     pub fn inlay_gaps(&self, line: usize) -> Gaps<'_> {
-        self.inlays.gaps(line)
+        self.inlays.gaps(line, self.advance)
     }
 
     /// 按位置依次返回第 `lines` 行范围内的内联提示及其（行号，行内列）。
@@ -634,12 +634,12 @@ impl Document {
         self.inlays.within(lines)
     }
 
-    /// 返回内联提示和颜色色块的变化计数：每变化一次加 1。
+    /// 返回行内虚拟宽度的变化计数：每变化一次加 1。
     pub fn inlay_epoch(&self) -> u64 {
         self.inlay_epoch
     }
 
-    /// 内联提示或颜色色块有变化时重新断开相关行，并使缓存的行宽失效。
+    /// 内联提示、颜色色块或自动间距变化时重新断开相关行，并使缓存的行宽失效。
     pub(super) fn inlays_changed(&mut self, mut lines: Vec<usize>) {
         lines.sort_unstable();
         self.folds.edit_inlays(

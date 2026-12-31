@@ -928,6 +928,8 @@ pub enum MenuCommand {
     MoveTerminalToPanel,
     /// 终端标签：改名字。
     RenameTerminal,
+    /// 终端标签：关闭工作区后保持运行，或者不再保持运行。
+    KeepTerminal(bool),
     CloseTerminal,
     /// 终端标签：关闭其他终端标签。
     CloseOtherTerminals,

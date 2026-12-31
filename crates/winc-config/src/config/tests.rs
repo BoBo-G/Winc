@@ -787,12 +787,16 @@ fn command_writes_do_not_replace_unreadable_raw_entries() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// 全局远端 `remote.serverDir` 与 `remote.env` 正常解析与写回，非法环境变量名被忽略并报告。
+/// 远端默认值与各主机的压缩选择分别写回，非法环境变量名被忽略并报告。
 #[test]
 fn remote_default_server_dir_and_env_round_trip() {
     let text = r#"{
         "remote": {
             "serverDir": "  ~/.local/share/winc-server  ",
+            "hosts": {
+                "build": {"compression": true},
+                "prod": {"compression": false}
+            },
             "env": {
                 "HTTP_PROXY": "http://127.0.0.1:7890",
                 "BAD=NAME": "ignored"
@@ -809,12 +813,15 @@ fn remote_default_server_dir_and_env_round_trip() {
         Some("http://127.0.0.1:7890")
     );
     assert!(!config.remote_env.contains_key("BAD=NAME"));
+    assert_eq!(config.remote_hosts["build"].compression, Some(true));
+    assert_eq!(config.remote_hosts["prod"].compression, Some(false));
     assert_eq!(problems.len(), 1);
 
     let (reparsed, reparsed_problems) = Config::parse(&config.to_json());
     assert!(reparsed_problems.is_empty());
     assert_eq!(reparsed.remote_server_dir, config.remote_server_dir);
     assert_eq!(reparsed.remote_env, config.remote_env);
+    assert_eq!(reparsed.remote_hosts, config.remote_hosts);
 }
 
 #[test]

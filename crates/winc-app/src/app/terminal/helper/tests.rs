@@ -85,7 +85,13 @@ fn launched(
     windows: bool,
 ) -> (Option<String>, Vec<String>, String) {
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    let launch = launch(shell, cwd.as_bytes().to_vec(), windows, Integration::Off);
+    let launch = launch(
+        shell,
+        cwd.as_bytes().to_vec(),
+        windows,
+        Integration::Off,
+        false,
+    );
     (
         launch.program.as_deref().map(text),
         launch.args.iter().map(|arg| text(arg)).collect(),
@@ -295,7 +301,7 @@ fn a_docker_container_opens_docker_exec_locally_and_over_ssh() {
     let local = winc_backend::Target::docker("my-dev", None).unwrap();
     let local_at =
         winc_backend::locate(&winc_backend::virtual_path(&local, b"/workspace")).unwrap();
-    let launch = remote_launch(&local_at, Integration::Off, None, None, None);
+    let launch = remote_launch(&local_at, Integration::Off, None, None, None, false);
     assert_eq!(launch.program.as_deref(), Some(&b"docker"[..]));
     let args: Vec<String> = launch
         .args
@@ -309,7 +315,7 @@ fn a_docker_container_opens_docker_exec_locally_and_over_ssh() {
     let remote = winc_backend::Target::docker("gpu-box", Some(&host)).unwrap();
     let remote_at =
         winc_backend::locate(&winc_backend::virtual_path(&remote, b"/srv/app")).unwrap();
-    let launch = remote_launch(&remote_at, Integration::Off, None, None, None);
+    let launch = remote_launch(&remote_at, Integration::Off, None, None, None, false);
     assert_eq!(launch.program.as_deref(), Some(&b"ssh"[..]));
     let args: Vec<String> = launch
         .args

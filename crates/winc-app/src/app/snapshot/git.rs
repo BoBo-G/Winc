@@ -392,7 +392,7 @@ fn press_alert(app: &mut App, button: usize) {
         } else {
             layout.cancel
         };
-        app.click_form_dialog(rect.x + 4.0, rect.y + 4.0);
+        click(app, (rect.x + 4.0, rect.y + 4.0));
         app.poll_branch_ops();
         return;
     }

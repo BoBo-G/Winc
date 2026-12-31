@@ -16,6 +16,7 @@ pub(crate) mod groups;
 mod helper;
 pub(in crate::app) use helper::reported_path;
 pub(crate) mod images;
+mod keep;
 mod keys;
 pub(crate) mod link;
 mod list_edge;
@@ -256,6 +257,9 @@ pub(crate) struct TerminalPanel {
     /// `want` 里各标签上次保存最近输出的文件名（恢复现场时），和 `want` 一一对应：建标签时先
     /// 写回其中的输出，沿用文件名；空的或数量不足的部分新起一个。
     want_outputs: Vec<String>,
+    /// `want` 里各标签上次保持运行时的地址的文件名（见 [`keep`]），和 `want` 一一对应：先接回仍在
+    /// 运行的终端，空的或数量不足的部分直接新建。
+    want_kept: Vec<String>,
     /// 本机可选的 shell（[`shells`]），检测完成前为空。
     pub shells: Vec<shells::ShellChoice>,
     /// 是否已经开始检测本机的 shell。
@@ -271,6 +275,8 @@ pub(crate) struct TerminalPanel {
     /// 延后写入终端的输入：Python 交互式解释器会将与括号粘贴紧邻到达的回车并入粘贴内容，发送
     /// 代码后的回车需延后单独写入。
     held_input: Option<HeldInput>,
+    /// 系统按文件逐条发送的远端终端拖放，在本轮事件结束时合并上传。
+    pending_drop: Option<(upload::UploadTarget, Vec<PathBuf>)>,
     /// 辅助进程意外退出了：标签和最后一屏还留着，等用户重新启动。
     pub crashed: bool,
     /// 正在询问是否加载的 Python 环境目录；回答之前等着建的标签不建。
@@ -389,6 +395,7 @@ impl TerminalPanel {
             | FromHelper::Process { .. }
             | FromHelper::Exited { .. }
             | FromHelper::Disconnected { .. }
+            | FromHelper::Kept { .. }
             | FromHelper::Remote { .. } => false,
         }
     }
@@ -673,18 +680,19 @@ impl App {
     pub(super) fn close_all_terminal_tabs(&mut self) {
         let t = &mut self.terminal;
         let documents: Vec<_> = t.groups.iter().filter_map(|group| group.editor).collect();
-        let all: Vec<(u16, bool)> = (t.all_tabs().flat_map(TermTab::panes))
-            .map(|tab| (tab.id, tab.output.is_some()))
+        let all: Vec<(u16, bool, bool)> = (t.all_tabs().flat_map(TermTab::panes))
+            .map(|tab| (tab.id, tab.output.is_some(), tab.kept().is_some()))
             .collect();
         if let Some(client) = &t.client {
-            for &(tab, saved) in &all {
+            // 保持运行的终端由辅助进程在断开后保存并继续持有。
+            for &(tab, saved, _) in all.iter().filter(|(.., kept)| !kept) {
                 if saved {
                     client.send(&ToHelper::Record { tab, save: true });
                 }
                 client.send(&ToHelper::Close { tab });
             }
         }
-        let ids: Vec<u16> = all.into_iter().map(|(id, _)| id).collect();
+        let ids: Vec<u16> = all.into_iter().map(|(id, ..)| id).collect();
         t.tabs.clear();
         t.groups.clear();
         t.group_at = 0;
@@ -696,6 +704,7 @@ impl App {
         t.want_names.clear();
         t.want_shells.clear();
         t.want_outputs.clear();
+        t.want_kept.clear();
         t.want_into.clear();
         t.want_editor.clear();
         t.want_active = None;
@@ -751,10 +760,12 @@ impl App {
         t.client.is_some() && t.tabs.get(t.active).is_some()
     }
 
-    /// 终端中是否有程序在运行、关闭前需要确认；设置中关闭了确认（`terminal.confirmClose`）时为假。
+    /// 终端中是否有程序会随窗口结束、关闭前需要确认。设置中关闭了确认（`terminal.confirmClose`）时
+    /// 为假。
     pub(crate) fn terminal_busy(&self) -> bool {
         self.config.terminal_confirm_close != Some(false)
-            && (self.terminal.all_tabs().flat_map(TermTab::panes)).any(|t| t.busy().is_some())
+            && (self.terminal.all_tabs().flat_map(TermTab::panes))
+                .any(|t| t.kept().is_none() && t.busy().is_some())
     }
 
     /// 退出、关闭窗口、换目录或关闭目录（`request`）前，终端中仍有程序在运行时先确认
@@ -776,7 +787,7 @@ impl App {
                     .group_of(tab.id)
                     .and_then(|at| self.terminal.editor_at(at))
                     .is_some_and(|id| ids.contains(&id)),
-                _ => true,
+                _ => tab.kept().is_none(),
             })
             .filter_map(|t| t.busy())
             .collect();

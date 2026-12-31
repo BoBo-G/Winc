@@ -1,6 +1,7 @@
 //! 测试远端选择面板的目录导航、筛选和容器选择。
 
 use super::*;
+use crate::app::remote::path::typed_file;
 
 /// 目录阶段的输入框显示当前目录（主目录之下写成 `~/…`）：其后的文字用来筛选，进入、回到
 /// 上级、改写路径时随之更新。
@@ -219,4 +220,28 @@ fn container_picker_reserves_message_row_alongside_ssh_hosts() {
         app.remote_picker_message(),
         Some(t!("workspace-picker-remote-no-matching-containers").to_owned())
     );
+}
+
+#[test]
+fn remote_typed_path_resolves_against_connected_host_and_displays_cleanly() {
+    let target = Target::new("router").unwrap();
+    let root = winc_backend::virtual_path(&target, b"/etc/config");
+
+    let resolved = typed_file(&root, " /etc/dropbear/dropbear.conf ").unwrap();
+    assert_eq!(
+        resolved,
+        winc_backend::virtual_path(&target, b"/etc/dropbear/dropbear.conf")
+    );
+    assert!(typed_file(&root, "dropbear.conf").is_none());
+    assert!(typed_file(&root, "/etc/dropbear/").is_none());
+    assert!(typed_file(&root, "/").is_none());
+    assert!(typed_file(&root, "/etc/..").is_none());
+
+    let mut index = winc_editor::FileIndex::default();
+    let pos = index.outside(resolved.clone());
+    assert_eq!(
+        index.file(pos).map(|file| file.path),
+        Some("router:/etc/dropbear/dropbear.conf")
+    );
+    assert_eq!(index.absolute(pos), Some(resolved));
 }

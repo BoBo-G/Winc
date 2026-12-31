@@ -835,6 +835,8 @@ impl App {
         let workspace = self.editor.workspace.as_ref();
         // 第 0 项是打开的目录。
         let mut folders = workspace.map_or_else(Vec::new, |ws| ws.listed_folders().split_off(1));
+        let mut chosen_folders = folders.clone();
+        chosen_folders.retain(|folder| workspace.is_some_and(|ws| ws.is_chosen(folder)));
         let mut project = workspace.and_then(|ws| ws.project().map(Path::to_path_buf));
         // 单独打开着一组中的打开的目录：这一组保持原样。
         if self.disk.solo
@@ -842,6 +844,7 @@ impl App {
             && let Some(session) = self.state.session_for(&folder)
         {
             folders = session.folders.clone();
+            chosen_folders = session.chosen_folders.clone();
             project = session.project.clone();
         }
         let sidebar_hidden = !self.panels.sidebar.visible;
@@ -912,6 +915,7 @@ impl App {
                 run_folder,
                 python,
                 folders,
+                chosen_folders,
                 name,
                 project,
                 readonly,

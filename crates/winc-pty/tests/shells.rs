@@ -133,7 +133,11 @@ impl Shell {
             match m {
                 FromHelper::Blocks { blocks: b, .. } => blocks.clone_from(b),
                 FromHelper::Event {
-                    event: event @ (Event::Open { .. } | Event::OpenUrl(_) | Event::OpenStdin(_)),
+                    event:
+                        event @ (Event::Open { .. }
+                        | Event::OpenUrl(_)
+                        | Event::OpenStdin(_)
+                        | Event::OpenWait { .. }),
                     ..
                 } => {
                     self.opens.push(event.clone());
@@ -421,6 +425,7 @@ fn only_ssh_shells_offer_winc_and_send_ordered_open_requests() {
                 banner: Vec::new(),
                 replay: Vec::new(),
                 record: None,
+                keep: None,
             });
             Shell {
                 client,
@@ -437,7 +442,17 @@ fn only_ssh_shells_offer_winc_and_send_ordered_open_requests() {
         assert_eq!(wsl.run(has_function).exit, Some(1), "WSL 启动脚本 {shell}");
         drop(wsl);
 
-        let start_ssh = |open| start(remote_command(false, "0", Some(&program), open, deployed));
+        let start_ssh = |open| {
+            start(remote_command(
+                false,
+                "0",
+                Some(&program),
+                open,
+                true,
+                open,
+                deployed,
+            ))
+        };
         let mut ssh_without_open = start_ssh(false);
         assert_eq!(
             ssh_without_open.run(has_function).exit,
@@ -451,7 +466,10 @@ fn only_ssh_shells_offer_winc_and_send_ordered_open_requests() {
         assert_eq!(ssh.run(has_function).exit, Some(0), "SSH {shell}");
         let usage = ssh.run("winc");
         assert_eq!(usage.exit, Some(0));
-        assert_eq!(ssh.output(&usage), "Usage: winc <path[:line[:col]]|-> ...");
+        assert_eq!(
+            ssh.output(&usage),
+            "Usage: winc [-w|--wait] <path[:line[:col]]|-> ..."
+        );
         assert!(ssh.opens.is_empty());
         // 助手不依赖外部程序。超限的网址应报告失败，同一次调用中的其他网址仍须原样送达。
         if shell == "bash" {

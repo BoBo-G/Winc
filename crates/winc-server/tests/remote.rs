@@ -513,6 +513,7 @@ fn system() -> String {
 /// 把刚构建的服务进程作为本机系统的程序，上传目录为 `dir`。
 fn deployment(dir: &str, digest: &str) -> remote::Deploy {
     remote::Deploy {
+        compression: false,
         dir: dir.to_owned(),
         programs: vec![remote::Program::with_content(
             system(),
@@ -578,6 +579,7 @@ fn the_server_is_uploaded_once_and_started_from_the_upload_directory() {
 
     // 第二次连接：程序已在，不再取出、上传；若要取出则连接失败。
     let mut reused = deploy.clone();
+    reused.compression = true;
     reused.programs[0].fetch = std::sync::Arc::new(|| Err("fetched again".to_owned()));
     let connection =
         Connection::deploy(bootstrap(&reused), &reused, &remote::Abort::default()).unwrap();

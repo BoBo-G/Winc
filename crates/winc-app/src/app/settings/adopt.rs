@@ -79,6 +79,7 @@ impl App {
         }
         let git = old.git_enabled != new.git_enabled;
         let git_program = old.git_path != new.git_path;
+        let latex_program = old.latex_path != new.latex_path;
         let scan_depth = old.repository_scan_depth != new.repository_scan_depth;
         let trust_all = old.git_trust_all_repositories != new.git_trust_all_repositories;
         let forget_credentials = old.git_remember_credentials != Some(false)
@@ -258,6 +259,9 @@ impl App {
         if images {
             self.preview.markdown.forget_images();
         }
+        if latex_program {
+            self.preview.latex.forget_tool();
+        }
         if git {
             self.git_folder_changed();
         } else if git_program {
@@ -344,6 +348,7 @@ impl App {
     /// 界面语言改变后更新设置浮层中预先写好的文字：格式化页和语言服务器页的各行、出错提示，
     /// 以及含有旧文字的快照。
     pub(in crate::app) fn settings_locale_changed(&mut self) {
+        self.measure_fonts();
         self.sync_terminal_labels();
         #[cfg(target_os = "macos")]
         if self.window.handle.is_some() {

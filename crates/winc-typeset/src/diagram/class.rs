@@ -317,6 +317,7 @@ fn plain_node() -> Node {
         id: String::new(),
         label: String::new(),
         shape: Shape::Rect,
+        style: Default::default(),
     }
 }
 
@@ -330,6 +331,7 @@ fn plain_edge(from: usize, to: usize, label: &str) -> Edge {
         head: Head::None,
         tail: Head::None,
         span: 1,
+        style: Default::default(),
     }
 }
 

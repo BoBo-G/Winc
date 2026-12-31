@@ -270,7 +270,6 @@ impl App {
         if self.reformat_first() || self.check_todo_first() {
             return;
         }
-        let message = self.git.commit.commit_message();
         let Some(status) = self.git.status.as_ref() else {
             return;
         };
@@ -280,6 +279,7 @@ impl App {
             self.set_focus(Focus::CommitMessage);
             return;
         }
+        let message = self.git.commit.commit_message().to_owned();
         if !self.git.commit.staging() {
             return self.git_commit_picked(message, rebasing);
         }

@@ -1,9 +1,9 @@
 //! 运行在远端主机上的服务进程。
 //!
-//! 由本机的 winc 经 `ssh` 启动，从标准输入读取请求，把应答写到标准输出（见
-//! `winc_backend::remote::serve`）；不监听端口，不写任何文件，标准输入结束时退出。主机可以是
-//! Unix 或 Windows，路径的写法见 `winc_backend::host_path`。以 `watch <目录>` 为参数时监视该
-//! 目录，把变化写到标准输出（见 `winc_watch`）。环境中有 `WINC_ASKPASS_SOCKET` 时作为 `git` 或
+//! 由本机的 winc 经 `ssh` 启动，从标准输入读取请求，把应答写到标准输出，标准输入结束时退出。
+//! 仅以 `--zlib` 启动时在握手中确认支持逐帧压缩。主机可以是 Unix 或 Windows，路径的写法见
+//! `winc_backend::host_path`。以 `watch <目录>` 为参数时监视目录，把变化写到标准输出
+//! （见 `winc_watch`）。环境中有 `WINC_ASKPASS_SOCKET` 时作为 `git` 或
 //! `ssh` 的 askpass 程序运行，把提示交给启动那条命令的服务进程，答复写到标准输出。以 `search`
 //! 等为参数时在本机搜索或列出文件（见 `winc_search::host`），以 `resolve` 等为参数时查询主机
 //! （见 [`host`]）。在 Unix 上以 `terminal` 为参数时运行一个终端（见
@@ -33,7 +33,7 @@ fn main() -> ExitCode {
     if command.as_ref().is_some_and(|arg| arg == "terminal") {
         return ExitCode::from(winc_backend::remote::serve_terminal());
     }
-    if command.is_some_and(|arg| arg == "watch") {
+    if command.as_ref().is_some_and(|arg| arg == "watch") {
         let first = args.next();
         let (shallow, root) = match first.as_deref() {
             Some(flag) if flag == "--shallow" => (true, args.next()),
@@ -60,7 +60,8 @@ fn main() -> ExitCode {
     // 输出由多个线程共用，不能持有标准输出的锁；每一帧写完都会刷新。
     let input = std::io::BufReader::new(std::io::stdin().lock());
     let output = std::io::BufWriter::new(std::io::stdout());
-    match winc_backend::remote::serve(input, output) {
+    let compression = command.is_some_and(|arg| arg == "--zlib");
+    match winc_backend::remote::serve_with_compression(input, output, compression) {
         Ok(()) => ExitCode::SUCCESS,
         // 不合协议的请求或输入输出错误：没有可以应答的对象，直接结束。
         Err(_) => ExitCode::FAILURE,

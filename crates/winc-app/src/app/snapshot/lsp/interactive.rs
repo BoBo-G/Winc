@@ -24,6 +24,142 @@ pub(super) fn count(trace: &Path, method: &str) -> usize {
     methods(trace).iter().filter(|m| *m == method).count()
 }
 
+/// 差异视图右侧显示与已打开文档版本一致的工作区文件时，激活差异期间应排定语义标记并在
+/// 右侧叠加语义颜色；只读快照（左侧、暂存/提交视图）及版本不匹配的右侧不套用工作区语义标记。
+#[test]
+fn diff_semantic_highlighting_applies_only_to_synced_editable_side() {
+    use winc_editor::diff_view::{DiffSide, DiffView, LEFT, RIGHT};
+
+    let (mut app, dir, trace) = ready("lsp-diff-semantic");
+    let file = dir.join("short.rs");
+    let source_doc = app.editor.active().unwrap();
+    let source_id = source_doc.id;
+    let source_rev = source_doc.revision;
+    let content = text(&app);
+    let language = winc_syntax::detect("short.rs");
+    let bg_rgb = color_rgb(app.palette.editor_bg);
+    let param_rgb = color_rgb(app.palette.syntax_parameter);
+    let func_rgb = color_rgb(app.palette.syntax_function);
+    assert_ne!(param_rgb, func_rgb);
+
+    assert_eq!(count(&trace, "textDocument/semanticTokens/full"), 0);
+    assert_eq!(count(&trace, "textDocument/semanticTokens/range"), 0);
+
+    app.show_compare(
+        "short.rs (worktree)",
+        DiffView::new(
+            DiffSide::new("HEAD", &content, None, language),
+            DiffSide::new("worktree", &content, Some(file.clone()), language),
+        ),
+    );
+    paint(&mut app);
+    // 首帧同步后右侧应记录源文档当前版本。
+    let view = app.editor.active().unwrap().diff.as_deref().unwrap();
+    assert_eq!(view.source, Some(source_rev));
+
+    // 在差异标签处于激活状态时触发语义标记调度，等待服务端返回并接收。
+    app.lsp_feature_tick(Instant::now());
+    wait_for(&mut app, |app| {
+        let doc = app.editor.document(source_id).unwrap();
+        let mut tokens = vec![winc_syntax::Token {
+            start: 3,
+            end: 7,
+            kind: winc_syntax::TokenKind::Function,
+        }];
+        let mut merged = Vec::new();
+        app.lsp_highlight_line(doc, 0, 0, 7, &mut tokens, &mut merged);
+        tokens
+            .iter()
+            .any(|t| t.start == 3 && t.end == 7 && t.kind == winc_syntax::TokenKind::Parameter)
+    });
+    assert!(
+        count(&trace, "textDocument/semanticTokens/full") > 0
+            || count(&trace, "textDocument/semanticTokens/range") > 0
+    );
+
+    let side_uses_parameter = |app: &mut App, side: usize| -> bool {
+        paint(app);
+        let (peak, best_bg_dist) = diff_peak_pixel(app, side, 0, 3..7);
+        assert!(best_bg_dist > 0);
+        blend_cosine(peak, bg_rgb, param_rgb) > blend_cosine(peak, bg_rgb, func_rgb)
+    };
+
+    // 1. 正常未暂存差异：右侧（工作区）叠加语义色，左侧（HEAD 只读快照）保持词法函数色。
+    assert!(side_uses_parameter(&mut app, RIGHT));
+    assert!(!side_uses_parameter(&mut app, LEFT));
+
+    // 2. 右侧为只读快照（new.path 为 None，例如暂存/提交视图）时不得套用工作区语义标记。
+    app.show_compare(
+        "short.rs (staged)",
+        DiffView::new(
+            DiffSide::new("HEAD", &content, None, language),
+            DiffSide::new("index", &content, None, language),
+        ),
+    );
+    assert!(!side_uses_parameter(&mut app, RIGHT));
+
+    // 3. 右侧版本与源文档不一致（例如后台重比较未完成）时不得套用工作区语义标记。
+    let mut stale = DiffView::new(
+        DiffSide::new("HEAD", &content, None, language),
+        DiffSide::new("worktree", &content, Some(file), language),
+    );
+    stale.source = Some(source_rev + 1);
+    assert!(app.diff_shown_document(&stale, RIGHT).is_none());
+
+    finish_server_fixture(app, dir);
+}
+
+/// 光标停稳在标识符上时应请求 `textDocument/documentHighlight`，区分读写种类并抑制纯文本
+/// 同名高亮；光标在同一引用范围内移动时复用缓存不重复请求。
+#[test]
+fn idle_caret_triggers_semantic_document_highlights_and_reuses_cache() {
+    let (mut app, dir, trace) = ready("lsp-doc-highlight");
+    app.jump_to(2, 0, 0);
+    app.run(Command::Insert(
+        "    main();\n    let _ = x + main;\n".into(),
+    ));
+    app.jump_to(0, 7, 0);
+    let now = Instant::now();
+    assert_eq!(count(&trace, "textDocument/documentHighlight"), 0);
+    app.lsp_feature_tick(now);
+    assert_eq!(count(&trace, "textDocument/documentHighlight"), 0);
+    app.lsp_feature_tick(now + Duration::from_millis(250));
+    wait_for(&mut app, |app| {
+        let doc = app.editor.active().unwrap();
+        app.lsp_document_highlights(doc).is_some()
+    });
+    assert_eq!(count(&trace, "textDocument/documentHighlight"), 1);
+
+    let doc = app.editor.active().unwrap();
+    let hl = app.lsp_document_highlights(doc).unwrap();
+    assert_eq!(hl.write_lines.as_ref(), &[0]);
+    assert_eq!(hl.read_lines.as_ref(), &[2, 3]);
+    assert_eq!(hl.marks.len(), 3);
+    assert!(app.lsp_highlights_suppress_textual(doc));
+
+    // 光标在已高亮的 `main` 范围内移动时复用缓存，不发起新请求。
+    app.jump_to(0, 4, 0);
+    app.lsp_feature_tick(now + Duration::from_millis(600));
+    assert_eq!(count(&trace, "textDocument/documentHighlight"), 1);
+    assert!(
+        app.lsp_document_highlights(app.editor.active().unwrap())
+            .is_some()
+    );
+
+    // 光标移出标识符后立即隐藏旧高亮（不产生残留帧），并在下一次 tick 清空缓存。
+    app.jump_to(0, 9, 0);
+    assert!(
+        app.lsp_document_highlights(app.editor.active().unwrap())
+            .is_none()
+    );
+    app.lsp_feature_tick(now + Duration::from_millis(900));
+    let doc = app.editor.active().unwrap();
+    assert!(app.lsp_document_highlights(doc).is_none());
+    assert!(!app.lsp_highlights_suppress_textual(doc));
+
+    finish_server_fixture(app, dir);
+}
+
 /// 比较的文件均未单独打开。首次导航就应把请求发给对应侧的文档。
 #[test]
 fn diff_navigation_uses_the_selected_file_without_a_tab() {

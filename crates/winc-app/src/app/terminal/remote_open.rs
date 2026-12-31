@@ -63,14 +63,23 @@ impl App {
         id: u16,
     ) -> Option<(winc_backend::Target, winc_backend::remote::Session)> {
         let target = self.terminal_open_target(id)?;
-        let Some(session) = winc_backend::remote::Session::capture(&target) else {
+        let session = self.terminal_session(&target)?;
+        Some((target, session))
+    }
+
+    /// 打开文件和上传附件都固定在请求时的连接上。
+    pub(super) fn terminal_session(
+        &mut self,
+        target: &winc_backend::Target,
+    ) -> Option<winc_backend::remote::Session> {
+        let Some(session) = winc_backend::remote::Session::capture(target) else {
             self.notify(
                 NoticeKind::Error,
                 t!("workspace-remote-lost", host = target.display_name()),
             );
             return None;
         };
-        Some((target, session))
+        Some(session)
     }
 
     /// 终端报告的绝对路径属于启动时连接的主机。独立远端终端用自己的目录解析相对路径。
@@ -146,13 +155,45 @@ impl App {
             self.open_folder(&path);
             return;
         }
-        let pos = (line > 0).then(|| {
-            let line = i64::try_from(line).unwrap_or(i64::MAX);
-            let col = (col > 0).then(|| usize::try_from(col).unwrap_or(usize::MAX));
-            winc_editor::goto::TargetPos::point(line, col)
-        });
+        let pos = pos_from_1based(line, col);
         self.open_path_or_new(&path, pos);
         self.raise();
+    }
+
+    /// 远端 `GIT_EDITOR` 或 `winc --wait` 请求：打开文件并经独占 FIFO 等待标签全部关闭后返回 `ok`。
+    pub(super) fn terminal_open_wait(
+        &mut self,
+        id: u16,
+        fifo: &[u8],
+        files: &[(Vec<u8>, u64, u64)],
+    ) {
+        if !winc_pty::protocol::is_remote_fifo_path(fifo, b"wait")
+            || files.is_empty()
+            || files.len() > 64
+            || !files
+                .iter()
+                .all(|(path, _, _)| winc_pty::protocol::is_remote_open_path(path))
+        {
+            return;
+        }
+        let Some((target, session)) = self.connected_terminal(id) else {
+            return;
+        };
+        let targets: Vec<crate::cli::Target> = files
+            .iter()
+            .map(|(path, line, col)| crate::cli::Target {
+                path: winc_backend::virtual_path(&target, path),
+                pos: pos_from_1based(*line, *col),
+            })
+            .collect();
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+        self.sync_documents(|path| targets.iter().any(|t| t.path == path));
+        self.open_files_for_caller(&targets, Some(answer_tx));
+        let waiting = !matches!(
+            answer_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+        spawn_remote_wait(session, fifo.to_vec(), waiting, answer_rx);
     }
 
     /// 标准输入只能从原终端所在的主机读取，不把管道路径交给普通文件或保存流程。
@@ -179,4 +220,68 @@ impl App {
             self.request_redraw();
         }
     }
+}
+
+/// 将 1 起算的行列号转为编辑器的跳转位置；`line == 0` 表示未指定位置。
+fn pos_from_1based(line: u64, col: u64) -> Option<winc_editor::goto::TargetPos> {
+    (line > 0).then(|| {
+        let line = i64::try_from(line).unwrap_or(i64::MAX);
+        let col = (col > 0).then(|| usize::try_from(col).unwrap_or(usize::MAX));
+        winc_editor::goto::TargetPos::point(line, col)
+    })
+}
+
+/// 路径单独传参，禁止把普通文件或符号链接当作等待管道。先向 stdout 与 fd 3 发送 `.\n` 确认
+/// 已接通，再等待主程序经 stdin 送来结果行（`ok` 或关闭）。
+const WAIT_PIPE: &str = r#"
+[ -p "$1" ] && [ ! -L "$1" ] && [ ! -L "${1%/*}" ] || exit 1
+exec 3> "$1" || exit 1
+if [ -d /dev/fd ]; then [ -p /dev/fd/3 ] || exit 1; fi
+printf '.\n'
+printf '.\n' >&3 || exit 1
+IFS= read -r status || exit 1
+printf '%s\n' "$status" >&3 || exit 1
+"#;
+
+/// 在后台线程通过远端 `WAIT_PIPE` 保持 FIFO 直到所有等待的标签关闭。
+fn spawn_remote_wait(
+    session: winc_backend::remote::Session,
+    fifo: Vec<u8>,
+    waiting: bool,
+    answer_rx: std::sync::mpsc::Receiver<bool>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("winc-remote-wait".into())
+        .spawn(move || {
+            use std::io::{Read, Write};
+            use std::time::{Duration, Instant};
+
+            let exec = winc_backend::remote::Exec::new("sh")
+                .arg("-c")
+                .arg(WAIT_PIPE)
+                .arg("winc-wait")
+                .arg(fifo)
+                .keep_stdin();
+            let Ok(mut running) = session.spawn_at_root(exec, &|| !session.current()) else {
+                return;
+            };
+            running.forward_stderr(|_| {});
+            let mut feed = running.input();
+            running.read_until(Some(Instant::now() + Duration::from_secs(35)));
+            let mut ready = [0; 2];
+            if running.read_exact(&mut ready).is_err() || ready != *b".\n" {
+                return;
+            }
+            running.read_until(None);
+            if waiting {
+                while answer_rx.recv().is_ok() {}
+                if session.current() {
+                    let _ = feed.write_all(b"ok\n");
+                }
+            }
+            drop(feed);
+            // 等待远端脚本读完结果行、写入 FIFO 并退出，避免提前丢弃 `running` 终止进程。
+            running.read_until(Some(Instant::now() + Duration::from_secs(5)));
+            let _ = std::io::copy(&mut running, &mut std::io::sink());
+        });
 }

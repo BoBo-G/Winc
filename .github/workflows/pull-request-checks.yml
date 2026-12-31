@@ -1,7 +1,8 @@
 # Pull request checks that the branch rules require, read from a pull request without building it.
 #
 # - "Commit messages": the title and the subject of every commit use `type: subject` in printable
-#   ASCII. The rules are in "Commit Messages" in CONTRIBUTING.md.
+#   ASCII, and commit messages contain no AI `Co-Authored-By:` trailers. The rules are in
+#   "AI Assistance" and "Commit Messages" in CONTRIBUTING.md.
 # - "Source branch": a pull request into `main` comes from `dev` of this repository.
 # - "Release version": a pull request into `main` carries a version that is not released yet.
 #
@@ -27,6 +28,8 @@ jobs:
   commits:
     name: Commit messages
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     concurrency:
       group: commits-${{ github.event.pull_request.number }}
       cancel-in-progress: true
@@ -40,6 +43,11 @@ jobs:
         Use "type: subject" in printable ASCII, for example "fix: keep the cursor column after
         undo". Types: build, chore, ci, docs, feat, fix, perf, refactor, revert, style, test.
     steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
       # Pull requests into `main` are merged with a merge commit, so their title may also start
       # with "Merge".
       - name: Title
@@ -63,11 +71,14 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          git init -q
-          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
-          git fetch -q --no-tags --filter=tree:0 origin "${BASE}" "${HEAD}"
-          commits="$(git log --no-merges --format='%H %s' "${BASE}..${HEAD}")"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "${tmp}"' EXIT
+          git -C "${tmp}" init -q
+          git -C "${tmp}" remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          git -C "${tmp}" fetch -q --no-tags --filter=tree:0 origin "${BASE}" "${HEAD}"
+          commits="$(git -C "${tmp}" log --no-merges --format='%H %s' "${BASE}..${HEAD}")"
           status=0
+          ai_status=0
           while IFS= read -r line; do
             [[ -n "${line}" ]] || continue
             sha="${line%% *}"
@@ -76,11 +87,26 @@ jobs:
               echo "::error title=Invalid commit subject::${sha:0:12} ${subject}"
               status=1
             fi
+            msg="$(git -C "${tmp}" show -s --format=%B "${sha}")"
+            bad="$(MSG="${msg}" node -e '
+              const { findAiCoAuthors } = require("./.github/scripts/ai-policy.js");
+              for (const line of findAiCoAuthors(process.env.MSG)) console.log(line);
+            ')"
+            if [[ -n "${bad}" ]]; then
+              while IFS= read -r trailer; do
+                [[ -n "${trailer}" ]] || continue
+                echo "::error title=AI co-author not allowed::${sha:0:12} ${trailer}"
+                ai_status=1
+              done <<< "${bad}"
+            fi
           done <<< "${commits}"
           if ((status != 0)); then
             echo "${HINT} Reword the commits with \`git rebase -i\`, then force-push."
           fi
-          exit "${status}"
+          if ((ai_status != 0)); then
+            echo "AI tools cannot be listed as commit co-authors (Co-Authored-By:). Remove those trailers with \`git rebase -i\`, force-push, and declare AI Model and AI Harness in the pull request description instead."
+          fi
+          exit $((status || ai_status))
 
   # `main` holds released code: only `dev` of this repository merges into it. The job also runs
   # when a pull request is retargeted, because that raises the `edited` event.

@@ -149,6 +149,7 @@ color_groups! {
         "currentLine" => current_line ["editor.lineHighlightBackground"],
         "selectionInactive" => selection_inactive ["editor.inactiveSelectionBackground"],
         "occurrence" => occurrence ["editor.wordHighlightBackground"],
+        "occurrenceWrite" => occurrence_write ["editor.wordHighlightStrongBackground"],
         "matchBrace" => match_brace ["editorBracketMatch.background"],
         "indentGuide" => indent_guide [
             "editorIndentGuide.background1", "editorIndentGuide.background"

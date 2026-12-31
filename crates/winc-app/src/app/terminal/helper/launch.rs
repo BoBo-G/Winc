@@ -1,6 +1,9 @@
 //! 终端启动参数、路径换算与环境变量构造。
 
-use std::path::PathBuf;
+use std::hash::Hasher;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use super::channel::uses_connection;
 use super::host_env;
@@ -8,6 +11,9 @@ use crate::app::terminal::python::TermPython;
 
 /// 辅助进程的路径：环境变量 `WINC_PTY` 指定的，否则是和主程序放在一起的 `winc-pty`（Windows 上
 /// 是 `winc-pty.exe`；安装包中是 `Contents/MacOS/winc-pty`，开发时是 `target/debug/winc-pty`）。
+///
+/// 保持运行的终端使辅助进程在主程序退出后继续运行，这时安装目录中的文件不能使用的，返回缓存目录中的
+/// 副本，无法复制时仍使用原来的文件。
 #[allow(
     clippy::disallowed_methods,
     reason = "只访问本机：辅助进程与主程序在同一目录"
@@ -20,7 +26,85 @@ pub(super) fn helper_path() -> Option<PathBuf> {
     let path = exe
         .parent()?
         .join(format!("winc-pty{}", std::env::consts::EXE_SUFFIX));
-    path.exists().then_some(path)
+    if !path.exists() {
+        return None;
+    }
+    if needs_copy()
+        && let Some(cache) = winc_config::files::cache_dir()
+    {
+        match copy_helper(&path, &cache.join("terminal")) {
+            Ok(copy) => return Some(copy),
+            Err(error) => eprintln!("winc: 无法复制终端组件：{error}"),
+        }
+    }
+    Some(path)
+}
+
+/// 安装目录中的文件能否由主程序退出后仍在运行的进程使用：Windows 上运行中的程序不能替换，会使更新
+/// 失败，AppImage 的文件在主程序退出后不再可读。
+#[cfg(any(windows, target_os = "macos"))]
+fn needs_copy() -> bool {
+    cfg!(windows)
+}
+
+/// 同上。
+#[cfg(not(any(windows, target_os = "macos")))]
+fn needs_copy() -> bool {
+    crate::shell_command::current_appimage().is_some()
+}
+
+/// 把辅助进程 `program` 和同一目录中它要用的文件复制到 `base` 中以内容命名的目录，返回副本的路径。
+/// 已有副本时直接使用，新建副本后在后台删掉其他版本的、没有在运行的副本。
+#[allow(
+    clippy::disallowed_methods,
+    reason = "只访问本机：安装目录和缓存目录都在本机"
+)]
+fn copy_helper(program: &Path, base: &Path) -> io::Result<PathBuf> {
+    static HASH: OnceLock<u64> = OnceLock::new();
+    let (Some(from), Some(name)) = (program.parent(), program.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let mut files = vec![name];
+    files.extend(["conpty.dll", "OpenConsole.exe"].map(std::ffi::OsStr::new));
+    files.retain(|file| from.join(file).exists());
+    let hash = match HASH.get() {
+        Some(hash) => *hash,
+        None => {
+            let mut hasher = std::hash::DefaultHasher::new();
+            for file in &files {
+                hasher.write(&std::fs::read(from.join(file))?);
+            }
+            *HASH.get_or_init(|| hasher.finish())
+        }
+    };
+    let dir = base.join(format!("{hash:016x}"));
+    let complete = || files.iter().all(|file| dir.join(file).exists());
+    if !complete() {
+        // 先在临时目录中复制完再改名：另一个主程序不会使用不完整的副本。
+        let part = base.join(format!("{hash:016x}-{}", std::process::id()));
+        std::fs::create_dir_all(&part)?;
+        for file in &files {
+            std::fs::copy(from.join(file), part.join(file))?;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(error) = std::fs::rename(&part, &dir) {
+            let _ = std::fs::remove_dir_all(&part);
+            if !complete() {
+                return Err(error);
+            }
+        }
+        let (base, name, current) = (base.to_owned(), name.to_owned(), dir.clone());
+        std::thread::spawn(move || {
+            for entry in std::fs::read_dir(base).into_iter().flatten().flatten() {
+                let old = entry.path();
+                // Windows 上运行中的程序不能删除，它的目录留到以后。
+                if old != current && std::fs::remove_file(old.join(&name)).is_ok() {
+                    let _ = std::fs::remove_dir_all(old);
+                }
+            }
+        });
+    }
+    Ok(dir.join(name))
 }
 
 /// 设置中的默认 shell 是否用于在目录 `dir` 新建的终端：目录在远端主机上，或在 Windows 上位于
@@ -146,6 +230,7 @@ pub(in crate::app::terminal) fn launch(
     cwd: Vec<u8>,
     windows: bool,
     integration: Integration,
+    git_editor: bool,
 ) -> Launch {
     if let Some(at) = winc_backend::locate(&bytes_path(&cwd)) {
         use winc_backend::remote::{Host, Shell};
@@ -165,7 +250,14 @@ pub(in crate::app::terminal) fn launch(
                 own.as_deref()
                     .and_then(crate::app::terminal::shells::program_path)
             });
-        return remote_launch(&at, integration, scripts.as_deref(), shell.as_deref(), host);
+        return remote_launch(
+            &at,
+            integration,
+            scripts.as_deref(),
+            shell.as_deref(),
+            host,
+            git_editor,
+        );
     }
     // Windows 上 `/` 开头的目录来自 WSL 中的 shell，不是 Windows 程序可用的工作目录。
     let cwd = if windows && cwd.first() == Some(&b'/') {
@@ -222,18 +314,25 @@ pub(super) fn remote_launch(
     scripts: Option<&str>,
     shell: Option<&str>,
     host: Option<winc_backend::remote::Host>,
+    git_editor: bool,
 ) -> Launch {
+    let remote_open = host.is_some_and(|host| !host.is_windows());
     // 集成脚本已写到那台主机上（`scripts` 有值）时由其中的启动脚本启动 shell（见
-    // `winc_pty::scripts`），否则直接启动登录 shell。`shell` 是那台主机上的路径，由调用方
-    // 确认过在那台主机上存在。
+    // `winc_pty::scripts`）；关闭集成但开启 `terminal.gitEditor` 时仍经它导出 `GIT_EDITOR`。
+    // `shell` 是那台主机上的路径，由调用方确认过在那台主机上存在。
     let start = match (integration, shell, scripts) {
         (Integration::On { prompt, python }, _, Some(dir)) => winc_pty::scripts::remote_command(
             prompt,
             python.remote_arg(),
             shell,
-            host.is_some_and(|host| !host.is_windows()),
+            remote_open,
+            true,
+            git_editor && remote_open,
             dir,
         ),
+        (Integration::Off, _, Some(dir)) if git_editor && remote_open => {
+            winc_pty::scripts::remote_command(false, "0", shell, true, false, true, dir)
+        }
         (_, Some(shell), _) => format!("exec {} -l", winc_pty::scripts::single_quoted(shell)),
         (_, None, _) if !at.target.is_ssh() => {
             r#"exec "${SHELL:-$(command -v bash || echo /bin/sh)}""#.to_owned()

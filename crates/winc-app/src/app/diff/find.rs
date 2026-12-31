@@ -208,18 +208,59 @@ impl App {
         self.in_diff_source(f)
     }
 
-    /// 返回差异 `index` 右侧文件已打开的文档下标，且差异右侧显示的正是该文档当前的内容。
-    fn diff_shown_source(&self, index: usize, side: usize) -> Option<usize> {
-        let view = self.editor.documents.get(index)?.diff.as_deref()?;
-        let doc = self.file_compare_document(view.editable_path(side)?)?;
+    /// 返回差异 `view` 第 `side` 侧当前对应的已打开文档下标，且该侧显示的文本与该文档的当前版本一致。
+    ///
+    /// 只读快照（Git `HEAD`、暂存区、历史版本）或后台重新比较尚未完成时返回 `None`，
+    /// 避免把工作区文档的语义标记或插件着色错套到其他版本上。
+    pub(crate) fn diff_shown_index(&self, view: &DiffView, side: usize) -> Option<usize> {
+        let index = self.file_compare_index(view.editable_path(side)?)?;
+        let doc = &self.editor.documents[index];
         let shown = match &view.file_pair {
             Some(pair) => pair.versions[side] == Some((doc.id, doc.revision)),
             None => view.source == Some(doc.revision),
         };
-        if shown {
-            self.editor.index_of(doc.id)
-        } else {
-            None
+        shown.then_some(index)
+    }
+
+    /// 返回差异 `view` 第 `side` 侧当前对应的已打开文档，版本校验规则同 [`Self::diff_shown_index`]。
+    pub(crate) fn diff_shown_document(&self, view: &DiffView, side: usize) -> Option<&Document> {
+        self.diff_shown_index(view, side)
+            .map(|i| &self.editor.documents[i])
+    }
+
+    /// 返回标签 `tab_id` 中当前正在显示的源文档 `id`（含普通编辑区、普通差异双侧和合并差异段）。
+    pub(in crate::app) fn tab_displayed_document(
+        &self,
+        tab_id: DocumentId,
+        id: DocumentId,
+    ) -> Option<&Document> {
+        if tab_id == id {
+            return self.editor.document(id);
         }
+        if let Some(view) = self
+            .editor
+            .document(tab_id)
+            .and_then(|doc| doc.diff.as_deref())
+        {
+            return [LEFT, RIGHT]
+                .into_iter()
+                .find_map(|side| self.diff_shown_document(view, side).filter(|d| d.id == id));
+        }
+        self.combined_tab()
+            .filter(|tab| tab.doc == tab_id)?
+            .sections
+            .iter()
+            .find_map(|s| {
+                let crate::app::git::combined::Body::Ready(view) = &s.body else {
+                    return None;
+                };
+                self.diff_shown_document(view, RIGHT).filter(|d| d.id == id)
+            })
+    }
+
+    /// 返回差异 `index` 右侧文件已打开的文档下标，且差异右侧显示的正是该文档当前的内容。
+    fn diff_shown_source(&self, index: usize, side: usize) -> Option<usize> {
+        let view = self.editor.documents.get(index)?.diff.as_deref()?;
+        self.diff_shown_index(view, side)
     }
 }

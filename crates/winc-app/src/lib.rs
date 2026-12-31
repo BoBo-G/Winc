@@ -279,11 +279,11 @@ pub fn run() {
             .as_deref()
             .and_then(winc_config::terminal_outputs_dir)
     {
-        let keep = (state.terminal_outputs())
-            .filter(|_| {
-                config.terminal_restore_session != Some(false)
-                    && config.terminal_restore_output != Some(false)
-            })
+        // 保持运行的终端的地址只随终端的恢复关闭。
+        let restore = config.terminal_restore_session != Some(false);
+        let output = restore && config.terminal_restore_output != Some(false);
+        let keep = (state.terminal_outputs().filter(|_| output))
+            .chain(state.kept_terminals().filter(|_| restore))
             .map(str::to_owned)
             .collect();
         app::terminal::output::prune_in_background(dir, keep);
@@ -313,10 +313,9 @@ pub fn run() {
     }
     // 没有命令行目标时恢复上次的现场；没有现场则显示开始页。上次打开的是项目时，窗口建好后按
     // 项目文件打开（见 `App::open_folder_now`）。只给出文件、文件在上次退出时开着的某个目录里
-    // 时同样恢复，恢复的是那个目录（见 `launch_home`），文件开在其中；不在其中时恢复上次没有
-    // 打开目录的窗口中的标签（见 `standalone_at_launch`）。只给出一个有现场的目录时恢复该目录
-    // 的现场。
-    let home = launch_home(&state, &args);
+    // 时优先恢复那个目录。目录外的文件优先沿用无目录窗口，否则按窗口偏好复用上次的本地目录。
+    // 只给出一个有现场的目录时恢复该目录的现场。
+    let home = launch_home(&state, &args, &config);
     let standalone = (home.is_none())
         .then(|| standalone_at_launch(&state, &config, &args, &editor, &opened))
         .flatten();
@@ -632,7 +631,8 @@ fn open_launch_targets(editor: &mut Editor, args: &cli::Args, wait_for_pages: bo
     for target in local.filter(|t| !winc_backend::is_remote(&t.path)) {
         if args.add {
             let result = match &mut editor.workspace {
-                Some(workspace) => workspace.add_folder(&target.path).map(|_| ()),
+                Some(workspace) => (workspace.add_folder(&target.path))
+                    .map(|folder| workspace.choose_folders([folder])),
                 None => editor.open_folder(&target.path),
             };
             if let Err(e) = result {
@@ -881,18 +881,21 @@ pub(crate) fn standalone_at_launch<'a>(
 /// 只给出一个本机目录且有它上次的现场时，返回该目录，启动时恢复其现场。
 ///
 /// 只给出本机的文件时，上次退出时开着、包含第一个文件的目录或项目文件（`State::last` 和
-/// `State::others` 中的一项，连同加入其中的附加目录）；有几个时取最里面的。没有时返回 `None`。
+/// `State::others` 中的一项，连同加入其中的附加目录）；有几个时取最里面的。
 ///
-/// 启动时打开它而不是单独打开文件，与已在运行时把文件交给开着所在目录的窗口一致。
-pub(crate) fn launch_home(state: &State, args: &cli::Args) -> Option<PathBuf> {
+/// 找不到包含目录时，普通文件与运行中的窗口选择一致，允许复用上次的本地窗口。
+pub(crate) fn launch_home(state: &State, args: &cli::Args, config: &Config) -> Option<PathBuf> {
     use app::workspace::project::{is_project, project_folders};
     let (first, rest) = args.targets.split_first()?;
     let has_windows = state.last.is_some() || !state.others.is_empty();
+    let local = |path: &Path| {
+        !winc_backend::is_remote(path) && winc_editor::wsl::locate_here(path).is_none()
+    };
     // 没有可恢复的窗口时不用再探测命令行文件。单独打开目录还可以恢复较早的现场。
     if args.one_off()
         || args.add
         || (!has_windows && (!rest.is_empty() || state.sessions.is_empty()))
-        || winc_backend::is_remote(&first.path)
+        || !local(&first.path)
     {
         return None;
     }
@@ -904,39 +907,63 @@ pub(crate) fn launch_home(state: &State, args: &cli::Args) -> Option<PathBuf> {
         return state.session_for(&folder).map(|_| folder);
     }
     if !has_windows
-        || is_project(&first.path)
-        || rest
-            .iter()
-            .any(|t| winc_backend::is_remote(&t.path) || t.opens_folder())
+        || config.restore_folder == Some(false)
+        || winc_config::project_kind(&first.path).is_some()
+        || rest.iter().any(|t| !local(&t.path) || t.opens_folder())
     {
         return None;
     }
     // 只有按给出的路径无法判断归属时才解析符号链接，多个候选共用同一次解析。
     let real = std::cell::LazyCell::new(|| winc::real_path(&first.path));
-    let folders = |home: &Path| -> Vec<PathBuf> {
-        if is_project(home) {
-            let project = project_folders(home).ok();
-            project.map_or_else(Vec::new, |p| [p.root].into_iter().chain(p.extra).collect())
-        } else {
-            let extra = state.session_for(home).map(|s| s.folders.clone());
-            [home.to_path_buf()]
-                .into_iter()
-                .chain(extra.into_iter().flatten())
-                .collect()
-        }
-    };
+    let reuse = config.open_files_in_new_window != Some(true)
+        && state.standalone.is_none()
+        && args.diffs.is_empty()
+        && args.merges.is_empty()
+        && !args.new_instance;
     let depth = |home: &Path| {
-        let inside = folders(home).into_iter().filter(|folder| {
+        if !local(home) {
+            return None;
+        }
+        // 本机项目文件也能指向 SSH 主机。按实际根目录判断能否复用，避免把本机文件交给远端窗口。
+        let project;
+        let (root, extra) = if is_project(home) {
+            project = project_folders(home).ok()?;
+            if !local(&project.root) {
+                return None;
+            }
+            (project.root.as_path(), project.extra.as_slice())
+        } else {
+            let extra = state
+                .session_for(home)
+                .map(|s| s.folders.as_slice())
+                .unwrap_or_default();
+            (home, extra)
+        };
+        let extra = extra
+            .iter()
+            .map(PathBuf::as_path)
+            .filter(|path| local(path));
+        let inside = std::iter::once(root).chain(extra).filter(|folder| {
             first.path.starts_with(folder)
                 || winc_config::files::canonicalize(folder).is_ok_and(|f| real.starts_with(f))
         });
-        inside.map(|folder| folder.components().count()).max()
+        // 找不到包含目录时才复用上次的本机窗口，优先级低于任何匹配的根目录。
+        inside
+            .map(|folder| folder.components().count())
+            .max()
+            .or_else(|| (reuse && Some(home) == state.last.as_deref()).then_some(0))
     };
-    let homes = state.last.iter().chain(&state.others);
-    let deepest = homes
+    let others = state
+        .others
+        .iter()
+        .filter(|home| Some(*home) != state.last.as_ref());
+    state
+        .last
+        .iter()
+        .chain(others)
         .filter_map(|home| Some((depth(home)?, home)))
-        .max_by_key(|(d, _)| *d);
-    deepest.map(|(_, home)| home.clone())
+        .max_by_key(|(d, _)| *d)
+        .map(|(_, home)| home.clone())
 }
 
 /// 打开上次退出时的项目目录，返回是否打开成功。

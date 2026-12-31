@@ -50,9 +50,18 @@ impl App {
         }
         let (old_x, old_y) = self.pointer.mouse;
         // 追溯卡片中的「查看提交」同样如此。
-        if let Some(card) = self.hits.blame_card
-            && card.open.contains(old_x, old_y) != card.open.contains(x, y)
+        if let Some(card) = &self.hits.blame_card
+            && (card.open.contains(old_x, old_y) != card.open.contains(x, y)
+                || card.link_at(old_x, old_y) != card.link_at(x, y))
         {
+            self.request_redraw();
+        }
+        if let Some(card) = &self.hits.history_card
+            && card.link_at(old_x, old_y) != card.link_at(x, y)
+        {
+            self.request_redraw();
+        }
+        if self.log_link_at(old_x, old_y) != self.log_link_at(x, y) {
             self.request_redraw();
         }
         // 诊断卡片的复制按钮随指针进出卡片显示、隐藏；它和「快速修复」在指针进出时改变底色。
@@ -410,6 +419,10 @@ impl App {
                 start_x,
                 start_width,
             } => self.drag_log_refs_edge(x, (start_x, start_width)),
+            Drag::LogCommitInfoDivider {
+                start_y,
+                start_height,
+            } => self.drag_log_commit_info_divider(start_y, start_height, y),
             Drag::LogDivider {
                 start_x,
                 start_width,

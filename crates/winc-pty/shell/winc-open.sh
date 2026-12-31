@@ -13,8 +13,10 @@ _winc_open_number() {
 
 if [[ -n ${ZSH_VERSION-} ]]; then
   _winc_stdin_script=$_winc_dir/../winc-stdin.sh
+  _winc_editor_script=$_winc_dir/../winc-editor.sh
 else
   _winc_stdin_script=${BASH_SOURCE[0]%/*}/winc-stdin.sh
+  _winc_editor_script=${BASH_SOURCE[0]%/*}/winc-editor.sh
 fi
 
 # 解析路径和行列号，通过终端发送打开请求。
@@ -27,9 +29,20 @@ function winc {
   cd_options=(-P)
   if [[ -n ${ZSH_VERSION-} ]]; then cd_options=(-q -P); fi
   if (( $# == 0 )); then
-    builtin printf '%s\n' 'Usage: winc <path[:line[:col]]|-> ...'
+    builtin printf '%s\n' 'Usage: winc [-w|--wait] <path[:line[:col]]|-> ...'
     return 0
   fi
+
+  for arg in "$@"; do
+    case $arg in
+      --) break ;;
+      -w|--wait)
+        # 优先传独立的编辑器随机数；未启用 gitEditor 时退回主随机数。
+        WINC_EDITOR_NONCE=${WINC_EDITOR_NONCE:-$_winc_nonce} builtin command sh "$_winc_editor_script" "$@"
+        return $?
+        ;;
+    esac
+  done
 
   for arg in "$@"; do
     if [[ $arg == - ]]; then

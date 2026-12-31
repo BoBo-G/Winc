@@ -446,3 +446,43 @@ fn rollback_spares_a_file_where_a_folder_belongs() {
 
     let _ = remove_repo(&root);
 }
+
+/// 回滚或丢弃已删除的跟踪文件时，若同路径存在被忽略的目录，应在恢复前拒绝并保留目录内容。
+#[test]
+fn rollback_and_discard_spare_an_ignored_directory_at_the_same_path() {
+    let Some(git) = real_git() else {
+        return;
+    };
+    let dir = crate::test_util::scratch("git-rollback-ignored-dir");
+    let root = winc_config::files::canonicalize(&dir).unwrap();
+    init_repo(&root);
+    set_identity(&root, "t", "t@t");
+    fixtures::append_config(&root, "[core]\n\tautocrlf = false\n");
+    let run = |args: &[&str]| {
+        let done = fixture_command(&root).args(args).output().unwrap();
+        assert!(done.status.success(), "{args:?}");
+    };
+    let item = root.join("item");
+    let note = item.join("notes");
+    std::fs::write(&item, "tracked\n").unwrap();
+    run(&["add", "item"]);
+    run(&["commit", "-qm", "init"]);
+    std::fs::remove_file(&item).unwrap();
+    std::fs::create_dir(&item).unwrap();
+    std::fs::write(&note, "only copy\n").unwrap();
+    std::fs::write(root.join(".git/info/exclude"), "/item/\n").unwrap();
+
+    let paths = std::slice::from_ref(&item);
+    assert!(git.rollback(&root, paths, &[]).is_err());
+    assert!(git.discard_unstaged(&root, paths).is_err());
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "only copy\n");
+
+    std::fs::remove_dir_all(&item).unwrap();
+    git.discard_unstaged(&root, paths).unwrap();
+    assert_eq!(std::fs::read_to_string(&item).unwrap(), "tracked\n");
+    std::fs::remove_file(&item).unwrap();
+    git.rollback(&root, paths, &[]).unwrap();
+    assert_eq!(std::fs::read_to_string(&item).unwrap(), "tracked\n");
+
+    let _ = remove_repo(&root);
+}

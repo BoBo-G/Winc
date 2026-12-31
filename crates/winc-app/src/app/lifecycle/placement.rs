@@ -161,6 +161,7 @@ pub(super) fn place_settings(
             height: fitted.height,
             scale: s_scale,
             maximized: false,
+            fullscreen: false,
         };
         return (
             Some(frame),
@@ -424,6 +425,7 @@ impl App {
             height: size.height,
             scale,
             maximized: false,
+            fullscreen: false,
         });
     }
 
@@ -471,6 +473,7 @@ impl App {
         }
         let window = self.window.handle.as_ref()?;
         let maximized = window.is_maximized();
+        let fullscreen = window.fullscreen().is_some();
         // 全屏期间关闭窗口时，仍保存临时还原前的最大化状态。
         #[cfg(windows)]
         let effective_maximized = maximized || self.window.fullscreen_was_maximized;
@@ -478,13 +481,14 @@ impl App {
         let effective_maximized = maximized;
         let frame = match self.window.frame {
             Some(frame) => frame,
-            // 窗口初始即为最大化且尚未记录正常大小时，仍需保存最大化状态。
-            None if effective_maximized => WindowFrame {
+            // 窗口初始即为最大化或全屏且尚未记录正常大小时，仍需保存状态。
+            None if effective_maximized || fullscreen => WindowFrame {
                 position: None,
                 width: DEFAULT_WIDTH,
                 height: DEFAULT_HEIGHT,
                 scale: window.scale_factor(),
-                maximized: true,
+                maximized: effective_maximized,
+                fullscreen,
             },
             None => return None,
         };
@@ -500,6 +504,7 @@ impl App {
         };
         Some(WindowFrame {
             maximized: effective_maximized,
+            fullscreen,
             ..frame
         })
     }

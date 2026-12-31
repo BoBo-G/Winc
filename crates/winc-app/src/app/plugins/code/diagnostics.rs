@@ -182,7 +182,7 @@ impl App {
     pub(super) fn code_set_diagnostics(&mut self, plugin: &str, update: DiagnosticsUpdate) {
         let source: String = self.plugin_display_name(plugin);
         let all_files = self.code_file_root(plugin).is_ok_and(|root| root.is_none());
-        let (root, real_root) = super::super::file_pages::editor_roots(&self.editor);
+        let roots = super::super::file_pages::editor_roots(&self.editor);
         let (mut unreachable, mut refused) = (0, 0);
         let mut stale_paths = Vec::new();
         let mut files = Vec::with_capacity(update.files.len());
@@ -197,11 +197,13 @@ impl App {
                 winc_backend::fs::lexical_normalize(&path)
             };
             if !winc_backend::is_remote(&path)
-                && let (Some(logical), Some(real)) = (root, real_root)
-                && logical != real
-                && let Some(rel) = winc_backend::fs::strip_root_relative(&path, real)
+                && let Some(logical) = self
+                    .editor
+                    .workspace
+                    .as_ref()
+                    .and_then(|ws| ws.links().logical(&path))
             {
-                path = logical.join(rel);
+                path = logical;
             }
             let opened = self.editor.documents.iter().find(|doc| {
                 doc.path
@@ -211,8 +213,7 @@ impl App {
             if let Some(doc_path) = opened.and_then(|doc| doc.path.as_deref()) {
                 path = doc_path.to_path_buf();
             }
-            let allowed =
-                opened.is_some() || all_files || scope::inside_roots(&path, root, real_root);
+            let allowed = opened.is_some() || all_files || scope::inside_roots(&path, roots);
             if !allowed {
                 unreachable += 1;
                 continue;

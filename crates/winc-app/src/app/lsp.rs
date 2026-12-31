@@ -18,6 +18,7 @@ mod expand;
 mod failure;
 pub(in crate::app) mod features;
 mod folding;
+mod highlights;
 pub(crate) mod hover;
 mod hub;
 mod inlays;
@@ -59,6 +60,7 @@ pub(crate) use association::LspSource;
 use association::{NavigationOrigin, Reuse, Startup};
 pub(crate) use completion::{CompletionRow, symbol_kind};
 pub(super) use configured::{ProjectLspUpdate, ProjectStamp};
+pub(crate) use highlights::HighlightMark;
 pub(crate) use hub::Hub;
 #[cfg(all(test, unix))]
 pub(crate) use hub::IDLE_SHUTDOWN_AFTER;
@@ -304,6 +306,8 @@ pub(crate) struct Manager {
     actions: actions::Actions,
     /// 光标处联动编辑范围的查询。
     linked: linked::Linked,
+    /// 光标处符号的语义引用高亮。
+    highlights: highlights::DocumentHighlights,
     /// 诊断卡片的缓存及其位置上的代码操作。
     card: card::CardState,
     /// 正在就地重命名的符号。

@@ -190,12 +190,14 @@ impl App {
             _ => width,
         };
         let place = TopRow::of(doc);
-        // 设置「超长行完整显示」的变化在此生效：各行的宽度和段数随之变化。
-        let whole = doc.show_whole_lines(self.config.whole_lines == Some(true));
-        if whole {
-            self.caches.line_widths.1.clear();
-            self.caches.max_scroll_x = None;
+        // 源码间距与整行显示都在断行前生效，行宽和段数可能随之改变。
+        let epoch = doc.inlay_epoch();
+        let spacing = doc.sync_markdown_spacing(self.config.markdown_auto_spacing == Some(true));
+        let spacing_changed = doc.inlay_epoch() != epoch;
+        if spacing_changed && let Some(last) = self.caches.line_widths.widest.get_mut(&doc.id) {
+            last.remeasure = true;
         }
+        let whole = doc.show_whole_lines(self.config.whole_lines == Some(true));
         doc.ensure_wrap(width, tab_width);
         let job = doc.take_wrap_job().map(|job| (doc.id, job));
         // 大文件在后台断行；完成前先断开屏幕附近两屏的显示行，使换行立即生效。
@@ -204,7 +206,7 @@ impl App {
             doc.preview_wrap(top, 2 * visible);
         }
         let wrapping = doc.is_wrapping();
-        if doc.wrap_width() != before || whole {
+        if doc.wrap_width() != before || whole || spacing_changed {
             place.restore(doc, wrapping);
             self.caches.sticky_cache.clear();
             self.motion.fold_motion = None;
@@ -213,6 +215,15 @@ impl App {
         if let Some((id, job)) = job {
             self.spawn_wrap_job(id, job);
         }
+        if let Some(index) = spacing {
+            self.spawn_then(UserEvent::MarkdownSpaced, index);
+        }
+    }
+
+    /// 收下当前文档的间距结果，在绘制前更新断行和滚动范围。
+    pub(in crate::app) fn poll_markdown_spacing(&mut self) {
+        self.sync_wrap();
+        self.request_redraw();
     }
 
     /// 在后台线程启动大文件断行任务，完成后推入 `caches.wraps` 并唤醒界面。
@@ -236,8 +247,6 @@ impl App {
         doc.show_whole_line(line);
         let wrapping = doc.is_wrapping();
         place.restore(doc, wrapping);
-        self.caches.line_widths.1.remove(&line);
-        self.caches.max_scroll_x = None;
         self.caches.sticky_cache.clear();
         self.motion.fold_motion = None;
         self.clamp_scroll();
@@ -490,6 +499,18 @@ impl App {
             .text_x(t.x + self.text_pad() - doc.scroll_x)
             .units(x);
         let tab = self.editor.active_tab_width();
+        if !self.hits.bidi.is_empty() {
+            let (line, part) = doc.line_and_part(row);
+            if let Some(hit) = self.hits.bidi_hit(doc, line, part) {
+                let col = if under {
+                    hit.layout.col_under(units)
+                } else {
+                    hit.layout.col_at(units)
+                };
+                let pos = (hit.start + col).min(hit.last);
+                return Some(winc_core::movement::snap_to_grapheme(doc.text(), pos));
+            }
+        }
         if doc.is_wrapping() {
             return Some(if under {
                 doc.pos_under_x(row, units, tab)
@@ -522,12 +543,13 @@ impl App {
 
     /// 返回当前文档文字的最大横向滚动量（逻辑像素）；差异视图和自动换行时为 0。
     ///
-    /// 范围只按可见行中最长的一行计算。
+    /// 按滚动经过的最宽行计算，不为确定滚动范围扫描整篇文件。
     pub(crate) fn text_max_scroll_x(&mut self) -> f32 {
         let width = self.layout.text.w;
         let pad = self.text_pad();
         let visible = self.visible_lines() + 1;
         let cell = self.metrics.cell;
+        let hints = self.lsp_inlays_enabled();
         let tab_width = self.editor.active_tab_width();
         let Some(doc) = self.editor.active_mut() else {
             return 0.0;
@@ -536,104 +558,16 @@ impl App {
             return 0.0;
         }
 
-        let segments =
-            doc.folds()
-                .segments(doc.scroll_line as usize, visible, doc.text().line_count());
-        // 绘制滚动条与限制滚动位置每帧都会调用，可见行、宽度和留白不变时可复用结果。
-        // 每条超长行需测量前 `MAX_LINE_CHARS` 个字符，逐帧重算开销过大。
-        let key = MaxScrollKey {
-            doc: doc.id,
-            revision: doc.revision,
-            segments: segments.clone(),
-            tab_width,
-            width: width.to_bits(),
-            pad: pad.to_bits(),
-            cell: cell.to_bits(),
-            advance: self.metrics.advance,
-            epoch: doc.long_lines_epoch(),
-            inlays: doc.inlay_epoch(),
+        let aligned = doc.columns(tab_width).is_some();
+        let style = WidthStyle {
+            rule: doc.cell_rule(tab_width),
+            aligned,
+            swatches: self.config.color_decorators != Some(false),
+            hints,
+            truncation: self.metrics.truncation_units(aligned),
         };
-        if let Some((cached, max_x)) = &self.caches.max_scroll_x
-            && *cached == key
-        {
-            return *max_x;
-        }
-        let mut widest = 0;
-        // CSV 按列对齐时，行宽按最后一列的起始位置加上该行自身的宽度估算，结果可能偏大，
-        // 仅用于限制滚动范围。
-        let columns = doc.columns(tab_width);
-        let shift = columns
-            .as_ref()
-            .map_or(0, |c| c.starts.last().copied().unwrap_or(0));
-
-        // 行宽按行缓存：滚动时每帧通常只有少数行新进入可见范围。
-        let widths = &mut self.caches.line_widths;
-        let widths_key = (doc.id, doc.revision, tab_width, doc.inlay_epoch());
-        if widths.0 != widths_key {
-            // 编辑不影响改动之上的行，这些行宽仍然有效：在超长行中输入时无需每次按键重新测量整屏。
-            let (id, revision, tab, inlays) = widths.0;
-            let kept = match (id, tab, inlays) == (doc.id, tab_width, doc.inlay_epoch()) {
-                true => doc.unchanged_lines_since(revision),
-                false => 0,
-            };
-            widths.1.retain(|&line, _| line < kept);
-            widths.0 = widths_key;
-        }
-        if widths.1.len() > LINE_WIDTHS_MAX {
-            widths.1.clear();
-        }
-        // 截断的行之后有一句说明和「显示整行」，滚动范围为它们留出位置；遇到截断的行时才测量。
-        let (renderer, size) = (&self.frame.renderer, self.fonts.ui_small);
-        let mut note = None;
-        let mut note_cells = || {
-            *note.get_or_insert_with(|| {
-                let note = t!("editor-line-truncated", count = MAX_LINE_CHARS);
-                let text = format!("{note}{}", t!("editor-line-show-whole"));
-                let estimate = text.chars().count() as f32 * size;
-                let measured = renderer
-                    .as_ref()
-                    .map(|r| r.font_system().measure(Font::ui(size), &text));
-                ((measured.unwrap_or(estimate) + 24.0) / cell).ceil() as usize
-            })
-        };
-        for line in segments.into_iter().flatten() {
-            let units = match widths.1.get(&line) {
-                Some(&units) => units,
-                None => {
-                    let (units, exact) = match doc.whole_line_units(line, tab_width) {
-                        Some(width) => width,
-                        None => {
-                            let content = doc.text().line_prefix(line, MAX_LINE_BYTES);
-                            let slice = content.slice();
-                            let cut = slice.len_chars() > MAX_LINE_CHARS;
-                            let note = if cut { note_cells() } else { 0 };
-                            let gaps = doc.inlay_gaps(line);
-                            let mut rule = doc.cell_rule(tab_width);
-                            if columns.is_some() {
-                                rule = rule.with_advance(text::Advance::GRID);
-                            }
-                            let units = if gaps.is_empty() {
-                                head_units(slice, rule)
-                            } else {
-                                use text::CellLayout;
-                                text::Units { rule, gaps }.col_to_cell(slice, MAX_LINE_CHARS)
-                                    + gaps.at(slice.len_chars()) * text::SUB
-                            };
-                            (units + note * text::SUB, true)
-                        }
-                    };
-                    // 展开的行在列索引延伸到行尾之前只有估计的宽度，不缓存。
-                    if exact {
-                        widths.1.insert(line, units);
-                    }
-                    units
-                }
-            };
-            widest = widest.max(shift * text::SUB + units);
-        }
-        let max_x = (self.metrics.text_x(0.0).x(widest) - width + pad + cell * 8.0).max(0.0);
-        self.caches.max_scroll_x = Some((key, max_x));
-        max_x
+        let units = self.caches.line_widths.max_units(doc, visible, style);
+        (self.metrics.text_x(0.0).x(units) - width + pad + cell * 8.0).max(0.0)
     }
 
     /// 把 `text` 写入剪贴板。
@@ -1170,32 +1104,174 @@ fn json_problem_message(
     }
 }
 
-/// [`App::text_max_scroll_x`] 的结果所依据的条件；条件相同时结果不变。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct MaxScrollKey {
-    doc: DocumentId,
-    revision: u64,
-    /// 可见的各段行（行号，左闭右开）。
-    segments: Vec<std::ops::Range<usize>>,
-    tab_width: usize,
-    /// 文字区宽度、左侧留白和单元格宽度（逻辑像素）的位表示。
-    width: u32,
-    pad: u32,
-    cell: u32,
-    advance: text::Advance,
-    /// 超长行列索引的计数：展开的行的宽度随之变化，见 `Document::long_lines_epoch`。
-    epoch: u64,
-    /// 内联提示的变化计数：提示改变行宽，见 `Document::inlay_epoch`。
-    inlays: u64,
+/// 行宽包括内联提示和截断说明，后者取决于界面字体与语言。
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WidthStyle {
+    rule: text::CellRule,
+    aligned: bool,
+    swatches: bool,
+    hints: bool,
+    truncation: usize,
 }
 
-/// [`App::text_max_scroll_x`] 缓存行宽的最大行数（行）；超出时清空。
-///
-/// 只需覆盖近期滚动经过的行，取值远大于一屏的行数。
+/// 每篇文档保留最近测量的行段和滚动经过的最宽行。宽度以定点单位表示，与视口宽度无关。
+struct WidestLine {
+    /// 自动间距变化也影响屏幕外的文字，需要按新间距重新测量最宽行。
+    remeasure: bool,
+    style: WidthStyle,
+    revision: u64,
+    inlays: u64,
+    epoch: u64,
+    segments: Vec<std::ops::Range<usize>>,
+    line: usize,
+    units: usize,
+}
+
+/// 各文档共用的行宽明细上限，只需覆盖近期滚动经过的行。
 const LINE_WIDTHS_MAX: usize = 8192;
 
-/// 各行的定点宽度以行号为键，文档、版本、制表位或虚拟宽度变化时更新。
-pub(crate) type LineWidths = ((DocumentId, u64, usize, u64), HashMap<usize, usize>);
+#[derive(Default)]
+pub(in crate::app) struct LineWidths {
+    widest: HashMap<DocumentId, WidestLine>,
+    /// 按文档和行号缓存精确行宽。
+    rows: HashMap<(DocumentId, usize), MeasuredLine>,
+}
+
+struct MeasuredLine {
+    revision: u64,
+    inlays: Option<u64>,
+    whole: bool,
+    units: usize,
+}
+
+impl LineWidths {
+    /// 文档编号不复用，已关闭文档的明细随容量淘汰，不必为每个标签遍历整张表。
+    pub(in crate::app) fn forget(&mut self, id: DocumentId) {
+        self.widest.remove(&id);
+    }
+
+    fn max_units(
+        &mut self,
+        doc: &winc_editor::Document,
+        visible: usize,
+        style: WidthStyle,
+    ) -> usize {
+        let count = doc.text().line_count();
+        let segments = doc
+            .folds()
+            .segments(doc.scroll_line as usize, visible, count);
+        let revision = doc.revision;
+        let inlays = doc.inlay_epoch();
+        let epoch = doc.long_lines_epoch();
+        let previous = self.widest.get(&doc.id);
+        if self.rows.len() > LINE_WIDTHS_MAX {
+            self.rows.clear();
+        } else if previous.is_some_and(|last| last.style != style) {
+            self.rows.retain(|&(id, _), _| id != doc.id);
+        }
+
+        // 折叠或筛选可能只隐藏屏幕外的最宽行，此时可见行段没有变化。
+        let previous = previous.filter(|p| p.line < count && !doc.folds().is_hidden(p.line));
+        let mut outside = None;
+        let mut retained = None;
+        if let Some(last) = previous {
+            let same = !last.remeasure
+                && last.style == style
+                && last.revision == revision
+                && last.epoch == epoch;
+            if same && last.inlays == inlays && last.segments == segments {
+                return last.units;
+            }
+            let shown = segments.iter().any(|r| r.contains(&last.line));
+            // 滚动会淘汰远处的色块和内联提示，不能因此缩短离屏行。回到该行时随新提示更新。
+            if same && (!shown || last.inlays == inlays) {
+                retained = Some((last.line, last.units));
+            } else if !shown {
+                outside = Some(last.line);
+            }
+        }
+        let widest = segments
+            .iter()
+            .cloned()
+            .flatten()
+            .chain(outside)
+            .filter(|&line| retained.is_none_or(|(kept, _)| kept != line))
+            .map(|line| (line, self.measure(doc, line, style)))
+            .chain(retained)
+            .max_by_key(|&(_, units)| units);
+        let Some((line, units)) = widest else {
+            return 0;
+        };
+        self.widest.insert(
+            doc.id,
+            WidestLine {
+                remeasure: false,
+                style,
+                revision,
+                inlays,
+                epoch,
+                segments,
+                line,
+                units,
+            },
+        );
+        units
+    }
+
+    /// 编辑后可复用改动位置之前未变的行。对齐表格中其他行的编辑也可能改变列起点。
+    fn measure(&mut self, doc: &winc_editor::Document, line: usize, style: WidthStyle) -> usize {
+        use text::CellLayout;
+        let key = (doc.id, line);
+        let whole = !style.aligned && doc.shows_whole_line(line);
+        // 色块随视口增减，只有带虚拟宽度的行需要跟随内联提示版本重新测量。
+        let gaps = doc.inlay_gaps(line);
+        let inlays = (!gaps.is_empty()).then(|| doc.inlay_epoch());
+        if let Some(row) = self.rows.get_mut(&key)
+            && row.whole == whole
+            && row.inlays == inlays
+            && (row.revision == doc.revision
+                || !style.aligned && line < doc.unchanged_lines_since(row.revision))
+        {
+            row.revision = doc.revision;
+            return row.units;
+        }
+        let rule = style.rule;
+        let units =
+            if whole && let Some((units, exact)) = doc.whole_line_units(line, rule.tab_width) {
+                // 列索引延伸到行尾之前只有估计值，不能作为精确行宽复用。
+                if !exact {
+                    return units;
+                }
+                units
+            } else {
+                let content = doc.text().line_prefix(line, MAX_LINE_BYTES);
+                let slice = content.slice();
+                let units = if style.aligned {
+                    doc.col_to_x(line, MAX_LINE_CHARS, rule.tab_width)
+                } else if gaps.is_empty() {
+                    head_units(slice, rule)
+                } else {
+                    text::Units { rule, gaps }.col_to_cell(slice, MAX_LINE_CHARS)
+                        + gaps.at(slice.len_chars()) * text::SUB
+                };
+                if slice.len_chars() > MAX_LINE_CHARS {
+                    units + style.truncation
+                } else {
+                    units
+                }
+            };
+        self.rows.insert(
+            key,
+            MeasuredLine {
+                revision: doc.revision,
+                inlays,
+                whole,
+                units,
+            },
+        );
+        units
+    }
+}
 
 #[cfg(test)]
 mod json_budget_tests {

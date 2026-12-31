@@ -34,8 +34,8 @@ use winc_i18n::t;
 use crate::app::Focus;
 use crate::app::git::log::{
     AUTHOR_PAD, AVATAR_W, LOG_FILTER_GAP, LOG_LIST_PAD, LogColumn, LogParts, LogPill, LogTarget,
-    SUBJECT_MIN, TextRun, details_top, display_time, is_relative_time, list_time, log_author_width,
-    short, since_label,
+    SUBJECT_MIN, TextRun, display_time, is_relative_time, list_time, log_author_width, short,
+    since_label,
 };
 use crate::app::{StatusEntry, StatusRow};
 use crate::icons::Direction;
@@ -102,7 +102,7 @@ pub(in crate::view) fn draw_log(app: &mut App, frame: &mut Frame<'_>, id: Docume
     let mut long_branches = Vec::new();
     let mut truncated_badges = Vec::new();
     let mut runs = Vec::new();
-    let details_bottom;
+    let (files_bottom, info_bottom);
     let branches_max;
     let rail_max;
     let shown = (app.log_document(id))
@@ -143,6 +143,7 @@ pub(in crate::view) fn draw_log(app: &mut App, frame: &mut Frame<'_>, id: Docume
     let names = app.animate_log_names();
     app.git.log.details_names.begin_frame(names);
     app.git.log.branch_names.begin_frame(names);
+    let mut log_links = Vec::new();
     {
         let app = &*app;
         let Some(view) = app.log_document(id).and_then(|d| d.log.as_deref()) else {
@@ -160,28 +161,44 @@ pub(in crate::view) fn draw_log(app: &mut App, frame: &mut Frame<'_>, id: Docume
         // 分支面板放不下的名字可以伸到提交列表上面，后画。
         branches_max = draw_branches(app, frame, view, &parts, (&mut hits, &mut long_branches));
         // 切换到另一个提交时内容淡入（`App::note_log_details_shown`）。
-        draw_details_footer(app, frame, view, &parts);
         let opacity = app.git.log.fade.map_or(1.0, |c| 0.4 + 0.6 * c.progress());
-        details_bottom = frame.with_opacity(opacity, |frame| {
+        (files_bottom, info_bottom) = frame.with_opacity(opacity, |frame| {
             draw_details(
                 app,
                 frame,
                 view,
                 &parts,
-                (&mut hits, &mut long_files, &mut runs),
+                (&mut hits, &mut long_files, &mut runs, &mut log_links),
             )
         });
     }
     app.git.log.details_names.end_frame();
     app.git.log.branch_names.end_frame();
-    // 详情一栏的最大滚动位置：内容下方留 16 逻辑像素，使底部的提示行（高 30 逻辑像素）不遮挡
-    // 最后一行内容。
+    // 文件列表区与底部「提交信息」抽屉各自维护最大滚动位置。
     let details = parts.details;
+    let comparing = app
+        .log_document(id)
+        .and_then(|d| d.log.as_deref())
+        .is_some_and(|v| v.compare.is_some());
+    let (files_area, _, info_content) = app.log_details_split(details);
+    let info_max = if comparing || info_content.h <= 0.0 {
+        0.0
+    } else {
+        let content = info_bottom + app.git.log.commit_info_scroll - info_content.y + 8.0;
+        (content - info_content.h).max(0.0)
+    };
+    app.git.log.commit_info_max = info_max;
+    app.git.log.commit_info_scroll = app.git.log.commit_info_scroll.min(info_max);
     if let Some(view) =
         (app.git.panel.doc_mut(&mut app.editor, id)).and_then(|d| d.log.as_deref_mut())
     {
-        let content = details_bottom + view.details_scroll - details.y + 16.0;
-        let max = (content - (details.h - 30.0)).max(0.0);
+        let (view_y, view_h) = if comparing {
+            (details.y, details.h.max(0.0))
+        } else {
+            (files_area.y, files_area.h)
+        };
+        let content = files_bottom + view.details_scroll - view_y + 12.0;
+        let max = (content - view_h).max(0.0);
         app.git.log.details_max = max;
         view.details_scroll = view.details_scroll.min(max);
     }
@@ -207,6 +224,7 @@ pub(in crate::view) fn draw_log(app: &mut App, frame: &mut Frame<'_>, id: Docume
         );
     }
     app.hits.log = hits;
+    app.hits.log_links = log_links;
     app.git.log.clipped = clipped;
     app.git.log.author_room = author_room;
     app.git.log.refs_room = refs_room;

@@ -156,7 +156,7 @@ impl Cx<'_, '_> {
                         border: mix(look.label_bg, color, 0.6),
                         ..look
                     };
-                    draw_shape(shape, r, tinted, out);
+                    draw_shape(shape, r, tinted, Default::default(), out);
                     self.put_label(&spot.label, cx, cy, out);
                 }
             }

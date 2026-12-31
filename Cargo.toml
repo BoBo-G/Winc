@@ -41,6 +41,7 @@ cpui-icons = "0.4.1"
 # 只把 LF、CR、CRLF 当换行。默认的 `unicode_lines` 还认 VT、FF、U+0085、U+2028、U+2029，
 # 行号会和编译器、git、grep 报的对不上（C 和 Python 源码里常见分页符 FF）。
 ropey = { version = "1.6", default-features = false, features = ["simd", "cr_lines"] }
+unicode-bidi = "0.3"
 unicode-segmentation = "1"
 # 泰文、老挝文、高棉文、缅甸文的词边界（Markdown 预览按词折行）；仅非 macOS 平台使用
 # （macOS 直接调用系统 CoreFoundation 的 CFStringTokenizer，不嵌入词典）。

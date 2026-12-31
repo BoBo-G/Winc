@@ -1,21 +1,21 @@
-//! 粘贴到远端终端的图片和文件：先传到那台主机上，再把那里的路径粘贴给程序。
+//! 粘贴、拖放到远端终端的图片和文件：先传到那台主机上，再把那里的路径粘贴给程序。
 //!
 //! 终端里的程序（Claude Code、Codex、Pi 等）粘贴图片时读的是程序所在机器的剪贴板；程序在远端
 //! 主机上运行时，本机剪贴板里的截图和从文件管理器复制的文件它都读不到。这些程序都接受粘贴进来
 //! 的图片路径（与把文件拖进终端相同），因此把剪贴板里的图片或本机文件传到那台主机上的缓存目录
-//! （[`PREPARE`]），再把那里的路径作为一次粘贴发给程序。
+//! （[`PREPARE`]），再把那里的路径按程序的粘贴模式发给它。
 //!
 //! 传到的是标签所在的那台主机：在标签里又 `ssh` 到别的主机时，那里的程序打不开这个路径。
 
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use winc_backend::Target;
 use winc_backend::remote::{self, Exec};
+use winc_backend::{Target, fs};
 use winc_i18n::t;
 
-use super::editor::{shell_quote, shell_safe};
+use super::editor::{path_text, shell_safe};
 use super::*;
 use crate::app::NoticeKind;
 use crate::app::editor::clipboard::ClipImage;
@@ -37,11 +37,13 @@ const PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 传下去。取自调参。
 pub(crate) const MAX_UPLOAD: u64 = 50 << 20;
 
-/// 要传到远端的剪贴板内容。
-pub(crate) enum Payload {
+/// 与其他后台文件请求相同，单次传输最多等待一分钟。
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+
+enum Payload {
     /// 剪贴板里的图片，在后台线程上编码。
     Image(ClipImage),
-    /// 从文件管理器复制的文件（不含目录，总大小不超过 [`MAX_UPLOAD`]）。
+    /// 本机文件需要上传，同一主机上的文件保留原路径。
     Files(Vec<PathBuf>),
 }
 
@@ -49,47 +51,99 @@ pub(crate) enum Payload {
 #[cfg(test)]
 pub(crate) static CACHE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
-/// 把 `payload` 传到 `target` 上的存放目录，返回各文件在那台主机上的路径。
-///
-/// 等待远端的应答，读文件、编码图片也在这里：在后台线程上调用。名字是 `<毫秒时间戳>-<名字>`
-/// （图片的名字是 `paste.png`），重名时在时间戳后加编号；文件名里 shell 需要引号的字符换成
-/// `_`，粘贴后的路径不需要引号，各个程序都能认出来。
-///
-/// # Errors
-///
-/// 连接已断开、目录无法创建、读不了本机文件、图片超过 [`MAX_UPLOAD`]、写入失败时返回对应的
-/// 错误。
-pub(crate) fn upload(target: &Target, payload: Payload) -> io::Result<Vec<String>> {
-    let items: Vec<(String, Vec<u8>)> = match payload {
+/// 在收到拖放或粘贴时固定终端实例、主机和连接，重建终端或同名主机重连后不再发送。
+#[derive(Debug)]
+pub(super) struct UploadTarget {
+    tab: (u16, u64),
+    host: Target,
+    session: remote::Session,
+}
+
+impl UploadTarget {
+    fn current(&self, panel: &TerminalPanel) -> bool {
+        !panel.crashed
+            && panel.tab().is_some_and(|tab| {
+                (tab.id, tab.instance) == self.tab
+                    && tab.ended.is_none()
+                    && tab.upload_target().as_ref() == Some(&self.host)
+            })
+            && self.session.current()
+    }
+}
+
+/// 远端可用的路径。拖放时每个附件单独粘贴。
+#[derive(Debug)]
+pub(crate) struct Uploaded {
+    to: UploadTarget,
+    paths: Vec<PathBuf>,
+    dropped: bool,
+}
+
+/// 在后台核对整批文件，再逐个分块上传。每个文件按核对过的长度读取，文件增长或
+/// 缩短时不发布，不能用一次元数据检查替代传输过程中的大小限制。
+fn upload(
+    target: &Target,
+    session: &remote::Session,
+    payload: Payload,
+) -> io::Result<Vec<PathBuf>> {
+    let mut pending = Vec::new();
+    let mut total = 0_u64;
+    let mut paths = match payload {
         Payload::Image(image) => {
             let png = image
                 .into_png()
                 .ok_or_else(|| io::Error::other(t!("terminal-upload-no-image")))?;
-            if png.len() as u64 > MAX_UPLOAD {
-                return Err(io::Error::other(too_large(png.len() as u64)));
-            }
-            vec![("paste.png".to_owned(), png)]
+            total = png.len() as u64;
+            pending.push((0, total, Some(png)));
+            vec![PathBuf::from("paste.png")]
         }
-        Payload::Files(files) => (files.iter())
-            .map(|file| {
-                let name = file.file_name().map(|n| n.to_string_lossy());
-                let name = safe_name(name.as_deref().unwrap_or("file"));
-                Ok((name, winc_backend::fs::read(file)?))
-            })
-            .collect::<io::Result<_>>()?,
+        Payload::Files(files) => {
+            for (i, file) in files.iter().enumerate() {
+                if winc_backend::is_remote(file) {
+                    continue;
+                }
+                let meta = fs::metadata(file)?;
+                if meta.is_dir() {
+                    return Err(io::Error::other(t!(
+                        "terminal-upload-folder",
+                        name = winc_editor::display_name(file)
+                    )));
+                }
+                total = total.saturating_add(meta.len);
+                pending.push((i, meta.len, None));
+            }
+            files
+        }
     };
-    let dir = prepare(target)?;
+    if total > MAX_UPLOAD {
+        return Err(io::Error::other(too_large(total)));
+    }
+    let dir = prepare(target, session)?;
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis());
-    let mut uploaded = Vec::new();
-    for (name, bytes) in items {
-        uploaded.push(write_new(&dir, stamp, &name, &bytes)?);
+    for (i, len, png) in pending {
+        let source = &paths[i];
+        let name = source.file_name().map(|n| n.to_string_lossy());
+        let name = safe_name(name.as_deref().unwrap_or("file"));
+        let access = fs::FileAccess {
+            root: Some(&dir),
+            limit: len as usize,
+            session: Some(session),
+            deadline: Instant::now() + UPLOAD_TIMEOUT,
+            cancelled: &|| false,
+        };
+        paths[i] = write_new(&dir, stamp, &name, |dest| {
+            let send = |reader: &mut dyn Read| {
+                access.write_from_checked(dest, reader, len as usize, &mut None, &[])
+            };
+            match &png {
+                Some(bytes) => send(&mut bytes.as_slice()),
+                None => send(&mut fs::open(source, 0)?.reader()?),
+            }
+        })?;
     }
-    Ok(uploaded
-        .iter()
-        .map(|path| winc_backend::host_text(path))
-        .collect())
+    Ok(paths)
 }
 
 /// 说明 `size` 字节超过了 [`MAX_UPLOAD`]、没有传的提示。
@@ -102,9 +156,14 @@ fn too_large(size: u64) -> String {
     )
 }
 
-/// 在 `dir` 中新建 `<stamp>-<name>` 并写入 `bytes`，返回它的路径；已有同名文件时在时间戳后加
+/// 在 `dir` 中新建 `<stamp>-<name>` 并由 `create` 写入内容，返回它的路径；已有同名文件时在时间戳后加
 /// 编号再试，不覆盖已有的文件。
-pub(super) fn write_new(dir: &Path, stamp: u128, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+pub(super) fn write_new(
+    dir: &Path,
+    stamp: u128,
+    name: &str,
+    mut create: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
     let mut n = 0;
     loop {
         let file = match n {
@@ -112,7 +171,7 @@ pub(super) fn write_new(dir: &Path, stamp: u128, name: &str, bytes: &[u8]) -> io
             n => format!("{stamp}-{n}-{name}"),
         };
         let path = winc_backend::join(dir, &file);
-        match winc_backend::fs::create_new(&path, bytes) {
+        match create(&path) {
             Ok(()) => return Ok(path),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && n < 100 => n += 1,
             Err(e) => return Err(e),
@@ -122,9 +181,8 @@ pub(super) fn write_new(dir: &Path, stamp: u128, name: &str, bytes: &[u8]) -> io
 
 /// 在 `target` 上准备存放目录（[`PREPARE`]），返回它的虚拟路径。Windows 主机上没有 `sh`，由服务
 /// 进程准备同样的目录（在 `%LOCALAPPDATA%` 之下）。
-fn prepare(target: &Target) -> io::Result<PathBuf> {
-    let windows =
-        winc_backend::remote::host(target).is_some_and(winc_backend::remote::Host::is_windows);
+fn prepare(target: &Target, session: &remote::Session) -> io::Result<PathBuf> {
+    let windows = session.host().is_windows();
     #[allow(unused_mut, reason = "测试中另设缓存目录")]
     let mut exec = match windows {
         true => Exec::this_server().arg("paste-dir"),
@@ -136,9 +194,11 @@ fn prepare(target: &Target) -> io::Result<PathBuf> {
     }
     let root = winc_backend::virtual_path(target, b"/");
     let deadline = Instant::now() + PREPARE_TIMEOUT;
-    let output = remote::exec(&root, &exec, &|| Instant::now() >= deadline)?;
-    if output.code != Some(0) || !output.stdout.starts_with(b"/") {
-        let reason = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let mut task = session.spawn(&root, exec, deadline, &|| false)?;
+    let mut stdout = Vec::new();
+    task.read_to_end(&mut stdout)?;
+    if task.code() != Some(Some(0)) || !stdout.starts_with(b"/") {
+        let reason = String::from_utf8_lossy(task.stderr()).trim().to_owned();
         let reason = if reason.is_empty() {
             t!("terminal-upload-no-folder").to_owned()
         } else {
@@ -146,7 +206,7 @@ fn prepare(target: &Target) -> io::Result<PathBuf> {
         };
         return Err(io::Error::other(reason));
     }
-    Ok(winc_backend::virtual_path(target, &output.stdout))
+    Ok(winc_backend::virtual_path(target, &stdout))
 }
 
 /// 把文件名中 shell 需要引号的字符（见 [`shell_safe`]）换成 `_`；`/` 也换掉。
@@ -156,75 +216,132 @@ fn safe_name(name: &str) -> String {
         .collect()
 }
 
-/// 把传好的路径写成一次粘贴的文字：以空格隔开，需要时加引号（主目录里有空格时）。
-///
-/// Windows 主机上的路径（`C:\…`）在 cmd 和 PowerShell 中都用双引号；文件名中已没有需要引号的
-/// 字符（见 [`safe_name`]），引号只是为了目录中的空格。
-pub(super) fn paste_text(paths: &[String]) -> String {
-    let quoted: Vec<String> = (paths.iter())
-        .map(|path| match path.as_bytes().get(1..3) {
-            Some(b":\\") if path.contains(' ') => format!("\"{path}\""),
-            Some(b":\\") => path.clone(),
-            _ => shell_quote(Path::new(path)),
-        })
-        .collect();
-    quoted.join(" ")
-}
-
 impl App {
-    /// 标签 `id` 在远端主机 `target` 上：把剪贴板里的本机文件，或者（`text_empty` 为真，剪贴板里
-    /// 没有文字时）图片传到那台主机，传好后把那里的路径粘贴给程序（[`App::terminal_uploaded`]）。
-    /// 返回是否这样处理了；剪贴板里没有可传的内容时返回 `false`，按原来的方式粘贴。
-    ///
-    /// 文件先于文字：从文件管理器复制文件时剪贴板里也有文件名的文字。复制的是目录、或文件总共
-    /// 超过 [`MAX_UPLOAD`] 时说明原因，不传。传输在后台进行；测试中没有事件循环，就地完成。
-    pub(super) fn upload_paste(&mut self, id: u16, target: Target, text_empty: bool) -> bool {
+    /// 剪贴板里没有图片或文件时，交还原来的文字粘贴流程。
+    pub(super) fn upload_paste(&mut self, target: Target, text_empty: bool) -> bool {
         let files = self.clipboard.files();
         let payload = if !files.is_empty() {
-            if let Some(folder) = files.iter().find(|file| winc_backend::fs::is_dir(file)) {
-                let name = winc_editor::display_name(folder);
-                self.notify(
-                    NoticeKind::Warning,
-                    t!("terminal-upload-folder", name = name),
-                );
-                return true;
-            }
-            let size = (files.iter())
-                .filter_map(|file| winc_backend::fs::metadata(file).ok())
-                .map(|meta| meta.len)
-                .sum::<u64>();
-            if size > MAX_UPLOAD {
-                self.notify(NoticeKind::Warning, too_large(size));
-                return true;
-            }
             Payload::Files(files)
         } else if text_empty && let Some(image) = self.clipboard.image() {
             Payload::Image(image)
         } else {
             return false;
         };
-        let host = target.as_str().to_owned();
-        let task = move || upload(&target, payload).map_err(|e| e.to_string());
-        match self.link.proxy.clone() {
-            Some(proxy) => {
-                self.flash(t!("terminal-upload-started", host = host));
-                winc_editor::background::spawn_blocking(move || {
-                    let _ = proxy.send_event(UserEvent::TerminalUploaded(id, task()));
-                });
-            }
-            None => {
-                let result = winc_backend::remote::allow_blocking(task);
-                self.terminal_uploaded(id, result);
-            }
+        if let Some(to) = self.upload_receiver(target) {
+            self.upload_terminal(to, payload, false);
         }
         true
     }
 
-    /// 剪贴板里的内容已传到远端（[`App::upload_paste`]）：把那里的路径粘贴到标签 `id`；该标签
-    /// 已不是正在看的标签时不粘贴，提示传到了哪里。失败时说明原因。
-    pub(crate) fn terminal_uploaded(&mut self, id: u16, result: Result<Vec<String>, String>) {
-        let paths = match result {
-            Ok(paths) => paths,
+    fn upload_receiver(&mut self, host: Target) -> Option<UploadTarget> {
+        let tab = self.terminal.tab()?;
+        if tab.ended.is_some() || self.terminal.crashed {
+            return None;
+        }
+        Some(UploadTarget {
+            tab: (tab.id, tab.instance),
+            session: self.terminal_session(&host)?,
+            host,
+        })
+    }
+
+    /// macOS 和 X11 逐个传递同一次拖放的文件。按整批核算大小，落点变化时不转发给其他终端。
+    pub(super) fn queue_remote_drop(&mut self, target: Target, paths: &[PathBuf]) {
+        let (to, mut files) = match self.terminal.pending_drop.take() {
+            Some((to, files)) if to.current(&self.terminal) => (to, files),
+            Some(_) => return,
+            None => {
+                let Some(to) = self.upload_receiver(target) else {
+                    return;
+                };
+                (to, Vec::new())
+            }
+        };
+        files.extend_from_slice(paths);
+        self.terminal.pending_drop = Some((to, files));
+    }
+
+    pub(in crate::app) fn flush_terminal_drop(&mut self) {
+        if let Some((to, paths)) = self.terminal.pending_drop.take()
+            && to.current(&self.terminal)
+        {
+            self.upload_terminal(to, Payload::Files(paths), true);
+        }
+    }
+
+    fn upload_terminal(&mut self, to: UploadTarget, payload: Payload, dropped: bool) {
+        if let Payload::Files(paths) = &payload {
+            let mut local = false;
+            for path in paths {
+                match winc_backend::locate(path) {
+                    Some(at) if at.target == to.host => {}
+                    None if winc_editor::wsl::locate_here(path).is_none()
+                        && !winc_backend::is_remote(path) =>
+                    {
+                        local = true
+                    }
+                    _ => {
+                        self.notify(NoticeKind::Warning, t!("terminal-upload-other-host"));
+                        return;
+                    }
+                }
+            }
+            if !local {
+                self.send_remote_paths(&to, paths, dropped);
+                return;
+            }
+        }
+        let host = to.host.as_str().to_owned();
+        let task = move || {
+            let paths = upload(&to.host, &to.session, payload).map_err(|e| e.to_string())?;
+            Ok(Uploaded { to, paths, dropped })
+        };
+        match self.link.proxy.clone() {
+            Some(proxy) => {
+                self.flash(t!("terminal-upload-started", host = host));
+                winc_editor::background::spawn_blocking(self.window_job(move || {
+                    let _ = proxy.send_event(UserEvent::TerminalUploaded(task()));
+                }));
+            }
+            None => self.terminal_uploaded(remote::allow_blocking(task)),
+        }
+    }
+
+    /// 拖入多个附件时每个路径是一次独立的粘贴。未开启括号粘贴的 shell 沿用尾随空格。
+    fn send_remote_paths(&mut self, to: &UploadTarget, paths: &[PathBuf], dropped: bool) {
+        let paths: Vec<_> = paths.iter().map(|path| path_text(path)).collect();
+        if !to.current(&self.terminal) {
+            self.notify(
+                NoticeKind::Done,
+                t!("terminal-upload-elsewhere", path = paths.join(" ")),
+            );
+            return;
+        }
+        let id = to.tab.0;
+        if paths.iter().any(|p| p.contains(char::is_control)) {
+            return;
+        }
+        if !dropped {
+            self.confirmed_terminal_paste(id, paths.join(" "));
+            return;
+        }
+        let Some(tab) = self.terminal.tab() else {
+            return;
+        };
+        let mut bytes = Vec::new();
+        for (index, path) in paths.iter().enumerate() {
+            input::paste(path, tab.modes, &mut bytes);
+            if !tab.modes.has(Modes::BRACKETED_PASTE) || index + 1 < paths.len() {
+                bytes.push(b' ');
+            }
+        }
+        self.terminal_input_to(id, &bytes);
+    }
+
+    /// 重连或当前标签已变时，只提示文件的位置，不再向终端写入内容。
+    pub(crate) fn terminal_uploaded(&mut self, result: Result<Uploaded, String>) {
+        let uploaded = match result {
+            Ok(uploaded) => uploaded,
             Err(error) => {
                 self.notify(
                     NoticeKind::Error,
@@ -233,47 +350,15 @@ impl App {
                 return;
             }
         };
-        let text = paste_text(&paths);
-        if self.terminal.tab().is_some_and(|tab| tab.id == id) {
-            self.confirmed_terminal_paste(id, text);
-        } else {
-            self.notify(
-                NoticeKind::Done,
-                t!("terminal-upload-elsewhere", path = text),
-            );
-        }
+        self.send_remote_paths(&uploaded.to, &uploaded.paths, uploaded.dropped);
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn uploaded_names_need_no_quotes() {
-        assert_eq!(
-            safe_name("Screenshot 2026-11-18 at 10.png"),
-            "Screenshot_2026-11-18_at_10.png"
-        );
-        assert_eq!(safe_name("a'b\"c$(d).txt"), "a_b_c__d_.txt");
-        assert_eq!(safe_name("截图 1.png"), "截图_1.png");
-        assert_eq!(
-            paste_text(&["/home/me/.cache/winc/paste/paste-1.png".into()]),
-            "/home/me/.cache/winc/paste/paste-1.png"
-        );
-        assert_eq!(
-            paste_text(&["/home/a b/x.png".into(), "/tmp/y.png".into()]),
-            "'/home/a b/x.png' /tmp/y.png"
-        );
-        // Windows 主机上的路径：只在有空格时加双引号，cmd 和 PowerShell 都认。
-        assert_eq!(
-            paste_text(&[r"C:\Users\a b\x.png".into(), r"C:\Temp\y.png".into()]),
-            r#""C:\Users\a b\x.png" C:\Temp\y.png"#
-        );
-    }
+    use super::{PREPARE, Path};
 
     /// 准备目录的脚本：目录建在 `$XDG_CACHE_HOME` 下，只有本人可以访问，旧文件被删掉。
-    #[cfg(unix)]
     #[test]
     #[allow(clippy::disallowed_methods, reason = "测试只访问本机的临时目录")]
     fn the_paste_folder_is_private_and_old_files_are_removed() {

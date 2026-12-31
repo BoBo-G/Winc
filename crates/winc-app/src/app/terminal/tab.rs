@@ -189,6 +189,10 @@ pub(crate) struct TermTab {
     pub typed: bool,
     /// 保存最近输出的文件名（见 `App::terminal_outputs_dir`）；不保存时为 `None`。
     pub output: Option<String>,
+    /// 保持运行时的地址的文件名（见 [`super::keep`]），没有设置过时为 `None`。
+    pub(super) endpoint: Option<String>,
+    /// 关闭工作区后是否保持运行。
+    pub(super) keep: bool,
     /// 启动目录所在的远端目标，包括 SSH、容器和经服务器连接的 WSL 发行版。
     pub(crate) remote_target: Option<winc_backend::Target>,
     /// 本机通过 `wsl.exe` 启动的发行版，未使用编辑器的远端连接。
@@ -362,6 +366,8 @@ impl TermTab {
             shell: None,
             typed: false,
             output: None,
+            endpoint: None,
+            keep: false,
             remote_target: None,
             local_wsl: None,
             host_shown: false,

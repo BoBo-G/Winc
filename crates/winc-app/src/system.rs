@@ -171,6 +171,14 @@ pub fn openable_url(url: &str) -> bool {
     check_openable_url(url).is_ok()
 }
 
+/// 在 `text` 中查找所有可打开的 `http://` / `https://` 链接，返回按顺序排列的字节范围。
+pub fn find_http_urls(text: &str) -> Vec<std::ops::Range<usize>> {
+    winc_editor::links::http_url_ranges(text)
+        .into_iter()
+        .filter(|range| openable_url(&text[range.clone()]))
+        .collect()
+}
+
 fn percent_decode_ascii(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(bytes.len());

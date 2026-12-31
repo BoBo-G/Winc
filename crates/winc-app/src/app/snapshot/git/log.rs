@@ -69,6 +69,10 @@ fn shoot_git_log() {
         app.select_log_row(row);
         shoot(&mut app, &format!("log-{theme}"));
 
+        app.toggle_log_commit_info();
+        shoot(&mut app, &format!("log-collapsed-{theme}"));
+        app.toggle_log_commit_info();
+
         // 在详情中选中正文的一段（可以选中并复制）。
         paint(&mut app);
         let body = app.git.log.runs[1].clone();
@@ -555,6 +559,23 @@ fn selecting_a_log_range_across_branches_merges_its_changes() {
         );
     }
 
+    paint(&mut app);
+    let header = app.log_parts().details_header;
+    let close = app
+        .hits
+        .log
+        .iter()
+        .find(|(_, t)| *t == crate::app::git::log::LogTarget::CloseCompare)
+        .expect("missing CloseCompare hit")
+        .0;
+    assert!(header.w > 0.0, "expected side-by-side details header");
+    assert!(
+        close.y >= header.y && close.bottom() <= header.bottom(),
+        "CloseCompare ({close:?}) should sit inside details_header ({header:?})"
+    );
+    app.press_log(crate::app::git::log::LogTarget::CloseCompare);
+    assert!(app.log_view().unwrap().compare.is_none());
+
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1029,4 +1050,62 @@ fn switching_repositories_restores_cached_log_and_reloads_on_ref_change() {
 
     let _ = fs::remove_dir_all(&root_a);
     let _ = fs::remove_dir_all(&root_b);
+}
+
+/// 详情栏改为「文件列表在上、提交信息抽屉在下」：默认即可直接看到改动文件；拖动分隔线
+/// 与折叠抽屉都会更新高度并跨序列化保留状态。
+#[test]
+fn log_commit_info_collapse_lifts_files_and_persists_state() {
+    use crate::app::git::log::LogTarget;
+
+    let Some((mut app, root)) = history_app("git-log-collapse-commit-info", 3, false) else {
+        return;
+    };
+    assert!(show_all_log(&mut app));
+    paint(&mut app);
+
+    let find_y = |app: &App, target: LogTarget| {
+        app.hits
+            .log
+            .iter()
+            .find(|(_, t)| *t == target)
+            .unwrap_or_else(|| panic!("missing {target:?}"))
+            .0
+            .y
+    };
+    let file_y = find_y(&app, LogTarget::File(0));
+    let toggle_y_open = find_y(&app, LogTarget::ToggleCommitInfo);
+    assert!(
+        file_y < toggle_y_open,
+        "changed files should appear above the commit info drawer ({file_y} < {toggle_y_open})"
+    );
+    let divider_y = find_y(&app, LogTarget::CommitInfoDivider);
+
+    // 拖动抽屉分隔线调整高度并持久化。
+    let start_h = app.log_details_split(app.log_parts().details).1.h;
+    app.drag_log_commit_info_divider(divider_y, start_h, divider_y - 40.0);
+    assert!(app.state.log_commit_info_height.is_some());
+    assert_eq!(
+        winc_config::State::parse(&app.state.to_json()).log_commit_info_height,
+        app.state.log_commit_info_height
+    );
+
+    // 收起抽屉：清空选区，标题行落到底部为文件列表让出空间，状态持久化。
+    app.toggle_log_commit_info();
+    assert_eq!(app.state.log_commit_info, Some(false));
+    assert!(app.git.log.text_sel.is_none());
+    paint(&mut app);
+    assert_eq!(app.git.log.commit_info_max, 0.0);
+
+    let toggle_y_closed = find_y(&app, LogTarget::ToggleCommitInfo);
+    assert!(
+        toggle_y_closed > toggle_y_open,
+        "drawer header should move down when collapsed ({toggle_y_closed} > {toggle_y_open})"
+    );
+    assert_eq!(
+        winc_config::State::parse(&app.state.to_json()).log_commit_info,
+        Some(false)
+    );
+
+    let _ = fs::remove_dir_all(&root);
 }

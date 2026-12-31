@@ -620,7 +620,7 @@ impl DialogLayout {
     /// 主按钮的字随连接的进度变化（「连接」「正在安装服务程序…」等），按字定宽：`confirm_w`
     /// 是这一帧的按钮宽度，不足标准宽度时取标准宽度。
     pub fn connect_form(window: Rect, confirm_w: f32) -> Self {
-        let mut layout = Self::question(window, 0, 0, 3, false);
+        let mut layout = Self::question(window, 1, 0, 3, false);
         layout.widen_confirm(confirm_w);
         layout.place_choose(layout.third);
         layout

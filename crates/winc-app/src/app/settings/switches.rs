@@ -86,6 +86,7 @@ impl App {
             Setting::PreviewOnClick => self.config.preview_on_click == Some(true),
             Setting::RemoteImages => self.config.markdown_remote_images != Some(false),
             Setting::MarkdownFitTables => self.config.markdown_fit_tables == Some(true),
+            Setting::MarkdownAutoSpacing => self.config.markdown_auto_spacing == Some(true),
             Setting::MarkdownLineNumbers => self.config.markdown_line_numbers != Some(false),
             Setting::MarkdownStrictBreaks => self.config.markdown_strict_breaks == Some(true),
             Setting::MarkdownFrontVertical => self.config.markdown_front_vertical == Some(true),
@@ -316,6 +317,7 @@ impl App {
             Setting::PreviewOnClick => self.config.preview_on_click = Some(on),
             Setting::RemoteImages => self.config.markdown_remote_images = Some(on),
             Setting::MarkdownFitTables => self.config.markdown_fit_tables = Some(on),
+            Setting::MarkdownAutoSpacing => self.config.markdown_auto_spacing = Some(on),
             Setting::MarkdownLineNumbers => self.config.markdown_line_numbers = Some(on),
             Setting::MarkdownStrictBreaks => self.config.markdown_strict_breaks = Some(on),
             Setting::MarkdownFrontVertical => self.config.markdown_front_vertical = Some(on),
@@ -450,6 +452,7 @@ impl App {
         if matches!(
             setting,
             Setting::Minimap
+                | Setting::MarkdownAutoSpacing
                 | Setting::LineNumbers
                 | Setting::StatusBar
                 | Setting::Outline

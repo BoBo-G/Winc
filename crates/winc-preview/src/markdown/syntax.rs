@@ -1,8 +1,10 @@
-//! 解析时启用的语法扩展，以及维基链接的地址。
+//! 解析时启用的语法扩展、原文中的正文和代码范围，以及维基链接的地址。
 
 use std::ops::Range;
 
 use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
+
+use super::{autolink, emphasis};
 
 /// 维基链接 `[[名字]]` 的地址前缀，其后是名字（可以带 `#标题`）：按文件名查找，不是路径。
 pub const WIKI: &str = "\u{1}wiki:";
@@ -46,6 +48,80 @@ pub(super) fn parse(text: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>
     Parser::new_ext(&text[..head], metadata)
         .into_offset_iter()
         .chain(rest)
+}
+
+/// 返回适合在源码中调整字间距的正文范围，按原文的 UTF-8 字节位置递增，互不重叠。
+///
+/// 只取文字事件，保留标题和紧凑列表项里的正文。代码、公式、HTML、元数据、表格、图片和链接
+/// 不参与排版，范围之间不跨越 Markdown 标记。
+pub fn prose_ranges(text: &str) -> Vec<Range<usize>> {
+    let input = emphasis::Input::new(text);
+    let mut events = input.events().peekable();
+    let links = autolink::may_have_url(text);
+    let mut ranges = Vec::new();
+    let mut skip_to = 0;
+    let mut html_depth = 0usize;
+    while let Some((event, mut range)) = events.next() {
+        match event {
+            // 结束事件的范围从块首开始。先结束本块中未配对的行内标签，再判断嵌套范围。
+            Event::End(TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item) => html_depth = 0,
+            // 开始事件覆盖整个元素，连同它包含的文字和嵌套标记一起跳过。
+            _ if range.start < skip_to => continue,
+            Event::Start(
+                Tag::CodeBlock(_)
+                | Tag::HtmlBlock
+                | Tag::MetadataBlock(_)
+                | Tag::Table(_)
+                | Tag::Image { .. }
+                | Tag::Link { .. },
+            ) => skip_to = range.end,
+            Event::InlineHtml(tag) if tag.starts_with("</") => {
+                html_depth = html_depth.saturating_sub(1);
+            }
+            Event::InlineHtml(tag) if opens_element(&tag) => html_depth += 1,
+            Event::Text(_) if html_depth == 0 => {
+                // 裸网址可能被解析器分成多个相邻的文字事件，先还原连续的原文范围。
+                while let Some((_, next)) = events.next_if(|(event, next)| {
+                    matches!(event, Event::Text(_)) && range.end == next.start
+                }) {
+                    range.end = next.end;
+                }
+                if links {
+                    for (start, end) in autolink::urls(text, range.clone()) {
+                        if range.start < start {
+                            ranges.push(range.start..start);
+                        }
+                        range.start = end;
+                    }
+                }
+                if !range.is_empty() {
+                    ranges.push(range);
+                }
+            }
+            _ => {}
+        }
+    }
+    ranges
+}
+
+/// 行内 HTML 中只有成对标签包含正文，注释、自闭合标签和空元素不改变嵌套层数。
+fn opens_element(tag: &str) -> bool {
+    let Some(body) = tag.strip_prefix('<') else {
+        return false;
+    };
+    if !body.starts_with(|c: char| c.is_ascii_alphabetic()) || body.ends_with("/>") {
+        return false;
+    }
+    let name = body
+        .split([' ', '\t', '\r', '\n', '>'])
+        .next()
+        .unwrap_or_default();
+    ![
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ]
+    .iter()
+    .any(|void| name.eq_ignore_ascii_case(void))
 }
 
 /// 已闭合的 Markdown 围栏代码块。

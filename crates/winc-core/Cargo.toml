@@ -11,6 +11,7 @@ homepage.workspace = true
 [dependencies]
 winc-emoji.workspace = true
 ropey.workspace = true
+unicode-bidi.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 

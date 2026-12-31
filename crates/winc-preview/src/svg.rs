@@ -68,6 +68,10 @@ const MAX_EFFECT_WORK: usize = 3_000;
 const MAX_FILTER_WORK: usize = 300;
 /// 图案里最多再嵌套几层图案（层）：图案每层引用十个上一层时，绘制的图块数按层数指数增长。
 const MAX_PATTERN_NESTING: usize = 2;
+/// `<image>` 中内嵌 SVG（`data:image/svg+xml`）的最大嵌套层数。
+const MAX_NESTED_SVG_DEPTH: u8 = 2;
+/// 单个内嵌 SVG 负载的最大字节数（512 KiB）。
+const MAX_NESTED_SVG_BYTES: usize = 512 * 1024;
 /// `XLink` 的命名空间 URI，用于识别 `xlink:href` 属性。
 const XLINK: &str = "http://www.w3.org/1999/xlink";
 
@@ -438,13 +442,14 @@ struct Parser<'a, 'input> {
     inside_effect: usize,
     /// 正在展开的图案的层数，见 [`MAX_PATTERN_NESTING`]。
     patterns: usize,
+    /// 当前 `<image>` 内嵌 SVG 的嵌套层数，见 [`MAX_NESTED_SVG_DEPTH`]。
+    nested_depth: u8,
     /// 文档内嵌或下载的 SVG 没有所在目录，不能通过绝对路径读取本机文件。
     base: Option<&'a Path>,
     /// 页面图片对内嵌位图使用的像素上限。
     image_limit: Option<u64>,
-    /// 已解码的位图，按 `href` 索引：同一张图被多次引用（`<use>`）时只解码一次，内存中也只
-    /// 保留一个副本。
-    images: HashMap<&'a str, Option<Arc<Pixels>>>,
+    /// 已解码的位图或已校验的内嵌 SVG，按 `href` 索引：同一张图被多次引用时只解码一次。
+    images: HashMap<&'a str, Option<bitmap::LoadedImage>>,
     /// 调用方预先解码并共享的位图（如 PPTX 多页共用的母版背景图），优先按 `href` 命中，
     /// 避免 base64 往返与重复解码。
     preloaded: Option<&'a HashMap<String, Arc<Pixels>>>,
@@ -541,37 +546,8 @@ impl Drawing {
             return Err(winc_i18n::t!("preview-svg-not-svg").to_owned());
         }
 
-        let view_box = view_box(root);
-        // 百分比、无法解析和不大于 0 的宽高都按没写处理。
-        let size = |name: &str| {
-            root.attribute(name)
-                .map(str::trim)
-                .filter(|v| !v.ends_with('%'))
-                .and_then(|v| length(v, 0.0))
-                .filter(|l| *l > 0.0)
-        };
-        let (width, height) = match (size("width"), size("height"), view_box) {
-            (Some(w), Some(h), _) => (w, h),
-            // 只写了宽或高且有 viewBox 时：另一边按 viewBox 的宽高比推算。
-            (Some(w), None, Some(v)) => (w, w * v[3] / v[2]),
-            (None, Some(h), Some(v)) => (h * v[2] / v[3], h),
-            (None, None, Some(v)) => (v[2], v[3]),
-            (w, h, None) => (w.unwrap_or(DEFAULT_SIZE.0), h.unwrap_or(DEFAULT_SIZE.1)),
-        };
-        let view_box = view_box.unwrap_or([0.0, 0.0, width, height]);
-
-        let mut ids = HashMap::new();
-        let mut sheet = css::Sheet::default();
-        let mut unknown_css = false;
-        for node in root.descendants().filter(Node::is_element) {
-            if let Some(id) = node.attribute("id") {
-                ids.entry(id).or_insert(node);
-            }
-            if node.tag_name().name() == "style" {
-                let css: String = node.children().filter_map(|c| c.text()).collect();
-                unknown_css |= sheet.add(&css);
-            }
-        }
+        let (width, height, view_box) = svg_dimensions(root);
+        let (ids, sheet, unknown_css) = collect_ids_and_styles(root);
 
         let mut parser = Parser {
             ids,
@@ -584,6 +560,7 @@ impl Drawing {
             filter_work: 0,
             inside_effect: 0,
             patterns: 0,
+            nested_depth: 0,
             base,
             image_limit,
             images: HashMap::new(),
@@ -625,6 +602,46 @@ fn view_box(node: Node) -> Option<[f32; 4]> {
         .map(numbers)
         .filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0)
         .map(|v| [v[0], v[1], v[2], v[3]])
+}
+
+/// 按 `<svg>` 根元素的 `width`、`height` 和 `viewBox` 计算固有宽高与视口框。
+pub(super) fn svg_dimensions(root: Node) -> (f32, f32, [f32; 4]) {
+    let view_box = view_box(root);
+    // 百分比、无法解析和不大于 0 的宽高都按没写处理。
+    let size = |name: &str| {
+        root.attribute(name)
+            .map(str::trim)
+            .filter(|v| !v.ends_with('%'))
+            .and_then(|v| length(v, 0.0))
+            .filter(|l| *l > 0.0)
+    };
+    let (width, height) = match (size("width"), size("height"), view_box) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some(v)) => (w, w * v[3] / v[2]),
+        (None, Some(h), Some(v)) => (h * v[2] / v[3], h),
+        (None, None, Some(v)) => (v[2], v[3]),
+        (w, h, None) => (w.unwrap_or(DEFAULT_SIZE.0), h.unwrap_or(DEFAULT_SIZE.1)),
+    };
+    (width, height, view_box.unwrap_or([0.0, 0.0, width, height]))
+}
+
+/// 收集 SVG 子树内的 `id` 索引与 `<style>` 规则表，并报告是否出现无法解析的选择器。
+fn collect_ids_and_styles<'a, 'input>(
+    root: Node<'a, 'input>,
+) -> (HashMap<&'a str, Node<'a, 'input>>, css::Sheet, bool) {
+    let mut ids = HashMap::new();
+    let mut sheet = css::Sheet::default();
+    let mut unknown_css = false;
+    for node in root.descendants().filter(Node::is_element) {
+        if let Some(id) = node.attribute("id") {
+            ids.entry(id).or_insert(node);
+        }
+        if node.tag_name().name() == "style" {
+            let css: String = node.children().filter_map(|c| c.text()).collect();
+            unknown_css |= sheet.add(&css);
+        }
+    }
+    (ids, sheet, unknown_css)
 }
 
 impl<'a, 'input> Parser<'a, 'input> {

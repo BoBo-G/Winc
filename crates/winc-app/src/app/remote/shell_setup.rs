@@ -31,14 +31,6 @@ fn host_shells(target: &Target) -> Option<Arc<HostShells>> {
 /// 没有写好、没有检测到处理。
 const SHELLS_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 同一次探测的多条命令共用截止时间，只读取成功退出的命令的标准输出。
-fn run(connection: &Connection, exec: Exec, deadline: Instant) -> Option<Vec<u8>> {
-    let output = connection
-        .exec_at_root(exec, &|| Instant::now() >= deadline)
-        .ok()?;
-    (output.code == Some(0)).then_some(output.stdout)
-}
-
 /// 正在写集成脚本、列出 shell 的主机，每个 [`Setup`] 一项；这些主机上的终端等完成后再启动。
 static SHELL_SETUP: Mutex<Vec<Target>> = Mutex::new(Vec::new());
 
@@ -129,9 +121,11 @@ fn detect_shells(connection: &Connection) -> Vec<ShellChoice> {
     for path in shells::remote_candidates() {
         exec = exec.arg(path);
     }
-    run(connection, exec, Instant::now() + SHELLS_TIMEOUT).map_or_else(Vec::new, |output| {
-        shells::remote_shells(&String::from_utf8_lossy(&output))
-    })
+    connection
+        .query_at_root(exec, Instant::now() + SHELLS_TIMEOUT)
+        .map_or_else(Vec::new, |output| {
+            shells::remote_shells(&String::from_utf8_lossy(&output))
+        })
 }
 
 /// 列出 Windows 主机上的 shell：先取得服务进程的环境变量，再请它判断
@@ -141,7 +135,9 @@ fn detect_windows_shells(connection: &Connection) -> Vec<ShellChoice> {
 
     let deadline = Instant::now() + SHELLS_TIMEOUT;
     let ask = |exec| {
-        run(connection, exec, deadline).map(|out| String::from_utf8_lossy(&out).into_owned())
+        connection
+            .query_at_root(exec, deadline)
+            .map(|out| String::from_utf8_lossy(&out).into_owned())
     };
     ask(Exec::this_server().arg("env")).map_or_else(Vec::new, |env| {
         // Windows 的环境变量名不区分大小写。
@@ -200,7 +196,8 @@ impl HostShells {
         for (name, content) in winc_pty::scripts::remote() {
             exec = exec.arg(name).arg(content.as_ref());
         }
-        let written = run(connection, exec, Instant::now() + SHELLS_TIMEOUT)
+        let written = connection
+            .query_at_root(exec, Instant::now() + SHELLS_TIMEOUT)
             .and_then(|output| String::from_utf8(output).ok())
             .filter(|dir| !dir.is_empty() && !dir.chars().any(char::is_control));
         if let Some(dir) = written {

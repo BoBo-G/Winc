@@ -99,3 +99,27 @@ fn docker_container_targets_validate_and_roundtrip() {
         assert_eq!(Target::new(text), None, "{text:?}");
     }
 }
+
+#[test]
+fn with_user_replaces_ssh_login_and_rejects_invalid_users() {
+    let bare = Target::new("192.168.1.10").unwrap();
+    assert_eq!(bare.with_user("alice"), Target::new("alice@192.168.1.10"));
+
+    let existing = Target::new("old@devbox:2222").unwrap();
+    assert_eq!(existing.with_user("bob"), Target::new("bob@devbox:2222"));
+
+    let ipv6 = Target::new("old@[::1]:22022").unwrap();
+    assert_eq!(ipv6.with_user("root"), Target::new("root@[::1]:22022"));
+
+    let remote_docker = Target::docker("web", Some(&existing)).unwrap();
+    assert_eq!(
+        remote_docker.with_user("bob"),
+        Target::docker("web", Target::new("bob@devbox:2222").as_ref())
+    );
+    assert_eq!(Target::wsl("Ubuntu").unwrap().with_user("bob"), None);
+    assert_eq!(Target::docker("web", None).unwrap().with_user("bob"), None);
+
+    for bad in ["", "-oProxyCommand=sh", "a@b", "a b", "a/b"] {
+        assert_eq!(bare.with_user(bad), None, "{bad:?}");
+    }
+}

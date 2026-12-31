@@ -17,12 +17,16 @@ pub fn same_host(a: &Path, b: &Path) -> bool {
 #[must_use]
 pub fn resolve(root: &Path, text: &str) -> PathBuf {
     if let Some(remote) = winc_backend::locate(root) {
-        let absolute = match on_windows(&remote) {
-            true => winc_backend::host_path::from_windows_text(text),
-            false => text.starts_with('/').then(|| text.as_bytes().to_vec()),
+        let converted = if on_windows(&remote) {
+            winc_backend::host_path::from_windows_text(text)
+                .map(|wire| String::from_utf8_lossy(&wire).into_owned())
+                .or_else(|| text.contains('\\').then(|| text.replace('\\', "/")))
+        } else {
+            None
         };
-        if let Some(wire) = absolute {
-            return winc_backend::virtual_path(&remote.target, &wire);
+        let path = converted.as_deref().unwrap_or(text);
+        if let Some(resolved) = winc_backend::resolve(root, path) {
+            return resolved;
         }
     }
     let path = Path::new(text);

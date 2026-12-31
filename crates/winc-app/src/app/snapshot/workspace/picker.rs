@@ -2,6 +2,7 @@
 //! 滚动、滚动条与卡片高度动画。
 
 use super::*;
+use crate::app::workspace::picker::{PICKER_ROW, PickerMode, picker_span};
 
 #[test]
 fn typing_a_wildcard_only_opens_a_file_in_the_requested_scope() {
@@ -101,4 +102,36 @@ fn rewalking_keeps_a_selected_history_only_file() {
     let doc = app.editor.active().unwrap();
     assert_eq!(doc.path.as_deref(), Some(root.join(".env").as_path()));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn picker_wraps_on_step_and_clamps_on_page() {
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    app.overlays.picker.open = true;
+    app.overlays.picker.mode = PickerMode::Text;
+    app.layout.picker = cpui_render::Rect::new(0.0, 0.0, 560.0, 320.0);
+    app.overlays.picker.hits = (0..25).collect();
+    app.overlays.picker.selected = 0;
+
+    app.picker_move(false);
+    assert_eq!(app.overlays.picker.selected, 24);
+    app.picker_move(true);
+    assert_eq!(app.overlays.picker.selected, 0);
+
+    let page = ((picker_span(&app) / PICKER_ROW).floor() as usize).max(1);
+    app.picker_page(true);
+    assert_eq!(app.overlays.picker.selected, page.min(24));
+    app.overlays.picker.selected = 23;
+    app.picker_page(true);
+    assert_eq!(app.overlays.picker.selected, 24);
+    app.overlays.picker.selected = 1;
+    app.picker_page(false);
+    assert_eq!(app.overlays.picker.selected, 0);
+
+    app.overlays.picker.hits = vec![0];
+    app.picker_move(true);
+    assert_eq!(app.overlays.picker.selected, 0);
 }

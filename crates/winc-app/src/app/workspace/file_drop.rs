@@ -44,14 +44,20 @@ impl App {
     /// 返回在 (`x`, `y`) 处松手时拖入的文件或目录的落点。
     ///
     /// 文件树显示搜索面板或侧栏收起时，落在侧栏位置上也算打开。
-    /// 落在编辑区中的终端上时与其他标签相同，打开文件或拆分窗格。
+    /// 编辑器终端的正文接收拖放，标签栏和拆分边缘仍按编辑区处理。
     pub(in crate::app) fn drop_zone(&self, x: f32, y: f32) -> DropZone {
         if let Some((doc, id)) = self.page_drop_at(x, y) {
             return DropZone::Page(doc, id);
         }
-        if self.terminal_dock_at(x, y).is_some()
-            && let Some(group) = self.terminal_drop_group(x, y)
-        {
+        if let Some(group) = self.terminal_drop_group(x, y) {
+            if self.terminal.editor_at(group).is_some()
+                && let Some((pane, Some(edge))) = self.pane_drop_at((x, y))
+            {
+                return DropZone::Open(Some(PaneDrop {
+                    pane: pane.id,
+                    edge: Some(edge),
+                }));
+            }
             return DropZone::Terminal(group);
         }
         let on_tree =
@@ -187,6 +193,10 @@ impl App {
     pub(in crate::app) fn drop_files(&mut self, paths: &[PathBuf], at: (f32, f32)) {
         self.end_file_hover();
         let (x, y) = (at.0 / self.zoom(), at.1 / self.zoom());
+        if let DropZone::Terminal(group) = self.drop_zone(x, y) {
+            self.drop_paths_on_terminal(group, x, y, paths);
+            return;
+        }
         for path in paths {
             self.drop_file_at(path, x, y);
         }
@@ -203,7 +213,7 @@ impl App {
                 return;
             }
             DropZone::Terminal(group) => {
-                self.drop_paths_on_terminal(group, x, y, &[path.to_path_buf()]);
+                self.drop_paths_on_terminal(group, x, y, &[path.to_owned()]);
                 return;
             }
             DropZone::Open(Some(drop))

@@ -304,6 +304,64 @@ pub(in crate::view) fn draw_faded_glyphs(
     );
 }
 
+/// 右向左的词一次整形绘制。过宽的词缩至断行时预留的宽度，较窄的词按实际字宽排布。
+fn rtl_face(app: &App, frame: &mut Frame<'_>, word: &str, room: f32) -> Font {
+    let mut face = Font::mono(app.fonts.code);
+    let measured = frame.measure_line(face, word, cpui_render::Direction::Rtl);
+    if measured > room && room > 0.0 {
+        face.size *= room / measured;
+    }
+    face
+}
+
+/// 选区与正文按同一段落层级和字形边界布局。
+pub(super) fn bidi_layout(
+    app: &App,
+    frame: &mut Frame<'_>,
+    para: &text::BidiParagraph,
+    chars: &[char],
+    breaks: &winc_core::wrap::Breaks,
+    part: usize,
+    rule: text::CellRule,
+) -> text::RowX {
+    let range = breaks.range(part, chars.len());
+    let mut layout = para.row(chars, range.clone(), breaks.indent_units(part), rule);
+    if let text::RowX::Visual(visual) = &mut layout {
+        shape_bidi(app, frame, &chars[range], visual);
+    }
+    layout
+}
+
+/// 将字形簇的实际边界写回显示行，供选区、光标、绘制和点击共同使用。
+fn shape_bidi(app: &App, frame: &mut Frame<'_>, chars: &[char], visual: &mut text::BidiRow) {
+    let px = app.metrics.cell / text::SUB as f32;
+    let mut word = String::new();
+    visual.shape_rtl(chars, |chars, widths| {
+        word.clear();
+        word.extend(chars);
+        let face = rtl_face(app, frame, &word, widths.iter().sum::<usize>() as f32 * px);
+        let mut at = 0;
+        frame.clusters(face, &word, cpui_render::Direction::Rtl, |cluster| {
+            let count = word[cluster.range].chars().count();
+            let cells = &mut widths[at..at + count];
+            at += count;
+            // 一个连字可以覆盖多个源字符。组合符号不独立占宽，保留字素的边界。
+            if let Some(total) = std::num::NonZeroUsize::new(cells.iter().sum()) {
+                let units = |x: f32| (x / px).round() as usize;
+                let width = units(cluster.x + cluster.width) - units(cluster.x);
+                let mut used = 0;
+                let mut assigned = 0;
+                for cell in cells {
+                    used += *cell;
+                    let end = width * used / total;
+                    *cell = end - assigned;
+                    assigned = end;
+                }
+            }
+        });
+    });
+}
+
 /// 按段内的字符边界绘制文字，连字和整形均限于本段。
 pub(in crate::view) fn draw_glyph_run(
     app: &App,
@@ -333,15 +391,34 @@ pub(in crate::view) fn draw_glyph_run(
     let mut joined = start;
     let mut shaped_until = start;
     let mut gap = text::GapCursor::new(gaps, start);
+    let mut run_limit = start;
     for col in range {
-        let c = chars[col];
-        let x = axis.x(row.x_of(col - start) + gap.at(col) * text::SUB);
-        let width = axis.x(row.x_of(col + 1 - start)) - x;
-        if x > clip.right() {
-            break;
+        if col < joined {
+            continue;
         }
-
-        if c == ' ' || c == '\t' || col < joined {
+        // 同一行可能在左右方向之间切换。只对双向行限制连字与整形的区间。
+        let (x, width, rtl) = if let text::RowX::Visual(visual) = row {
+            if col >= run_limit {
+                run_limit = start + visual.run_end(col - start);
+            }
+            let bounds = visual.bounds(col - start);
+            let left = axis.x(bounds.start);
+            (
+                left,
+                axis.x(bounds.end) - left,
+                visual.rtl(col - start).then_some(visual),
+            )
+        } else {
+            let x = axis.x(row.x_of(col - start) + gap.units_at(col));
+            if x > clip.right() {
+                break;
+            }
+            run_limit = chars.len();
+            (x, axis.x(row.x_of(col + 1 - start)) - x, None)
+        };
+        let chars = &chars[..run_limit];
+        let c = chars[col];
+        if c == ' ' || c == '\t' {
             continue;
         }
         // 序列和字素簇的首字符在裁剪框左侧时仍需绘制：合成的图形可能延伸到裁剪框内。
@@ -387,7 +464,27 @@ pub(in crate::view) fn draw_glyph_run(
             None => tokens.get(token).map_or(chars.len(), |t| t.start),
         }
         .min(fade_end)
-        .min(next_gap(gaps, col));
+        .min(next_gap(gaps, col))
+        .min(chars.len());
+        if let Some(visual) = rtl {
+            // 连接处不能从中间切开。字形簇和光标使用相同的词界。
+            let end = start + visual.word_end(&chars[start..], col - start);
+            let left = axis.x(visual.bounds(end - start - 1).start);
+            if left < clip.right() && x + width > clip.x {
+                let word: String = chars[col..end].iter().collect();
+                let face = rtl_face(app, frame, &word, x + width - left);
+                frame.text_line(
+                    face,
+                    (left, baseline),
+                    &word,
+                    cpui_render::Direction::Rtl,
+                    color,
+                    clip,
+                );
+            }
+            joined = end;
+            continue;
+        }
         let run_end = ligatures
             .then(|| ligature_at(chars, col, (limit, bracket_end), &mut shaped_until))
             .flatten();
@@ -459,10 +556,10 @@ fn ascii_run_end(
     end
 }
 
-/// 返回第 `col` 列之后第一处虚拟宽度所在的列；没有时为 `usize::MAX`。
+/// ASCII 批绘和连字遇到汉字就会停止，只需在整列提示处另行截断。
 fn next_gap(gaps: text::Gaps<'_>, col: usize) -> usize {
-    let after = gaps.0.partition_point(|&(at, _)| at <= col);
-    gaps.0.get(after).map_or(usize::MAX, |&(at, _)| at)
+    let after = gaps.cells.partition_point(|&(at, _)| at <= col);
+    gaps.cells.get(after).map_or(usize::MAX, |&(at, _)| at)
 }
 
 /// 一段连字最多的字符数（字符）：更长的连续符号（如分隔线）分段整形，缓存的键不至过长。

@@ -134,6 +134,7 @@ impl App {
                 | Target::LspTip(_)
                 | Target::BlameCard
                 | Target::BlameOpen(_)
+                | Target::HistoryCard
                 | Target::Change(_)
                 | Target::Merge(_)
                 | Target::Conflict(_)
@@ -203,17 +204,22 @@ impl App {
                 return;
             }
         }
+        let control_click = cfg!(target_os = "macos")
+            && button == MouseButton::Left
+            && self.pointer.modifiers.control_key();
+        let right_click = button == MouseButton::Right || control_click;
+        let left_click = button == MouseButton::Left && !control_click;
         // 语言提示卡片上的按下先于收起卡片处理：点「快速修复」打开代码操作菜单，在卡片其余部分
         // 选择文字，不移动光标。
         match self.target_at(x, y) {
-            Target::LspFix if button == MouseButton::Left => {
+            Target::LspFix if left_click => {
                 self.clear_lsp_tip_selection();
                 if let Some(card) = self.hits.lsp_diagnostic_card {
                     self.open_lsp_quick_fix(card.doc, card.at);
                 }
                 return;
             }
-            Target::LspCopy if button == MouseButton::Left => {
+            Target::LspCopy if left_click => {
                 if let Some(card) = self.hits.lsp_diagnostic_card {
                     self.copy_lsp_diagnostics(card.slot);
                 }
@@ -224,12 +230,42 @@ impl App {
                 self.lsp_tip_mouse_down(index, button);
                 return;
             }
-            Target::BlameOpen(line) if button == MouseButton::Left => {
+            Target::BlameOpen(line) if left_click => {
                 self.dismiss_hover_card();
                 self.click_blame(line);
                 return;
             }
-            Target::BlameCard | Target::BlameOpen(_) => return,
+            target @ (Target::BlameCard | Target::BlameOpen(_) | Target::HistoryCard) => {
+                let hit = match target {
+                    Target::HistoryCard => self.hits.history_card.as_ref().map(|c| {
+                        (
+                            c.card,
+                            c.link_at(x, y).map(str::to_owned),
+                            c.message.clone(),
+                        )
+                    }),
+                    _ => self.hits.blame_card.as_ref().map(|c| {
+                        (
+                            c.card,
+                            c.link_at(x, y).map(str::to_owned),
+                            c.message.clone(),
+                        )
+                    }),
+                };
+                if let Some((card_rect, link, message)) = hit {
+                    if right_click && card_rect.contains(x, y) {
+                        let target = crate::app::input::context_menu::MenuTarget::CommitText {
+                            link,
+                            copy: Some(message),
+                        };
+                        self.open_context_menu(target, (x, y));
+                    } else if left_click && let Some(url) = link {
+                        self.dismiss_hover_card();
+                        self.open_link(&url);
+                    }
+                }
+                return;
+            }
             _ => self.clear_lsp_tip_selection(),
         }
         self.dismiss_hover_card();
@@ -274,21 +310,17 @@ impl App {
             return;
         }
 
-        let control_click = cfg!(target_os = "macos")
-            && button == MouseButton::Left
-            && self.pointer.modifiers.control_key();
         if self.picker_chooses_form_base() {
-            let left = button == MouseButton::Left && !control_click;
             match self.target_at(x, y) {
-                Target::Scrollbar(bar, grab) if left => self.grab_scrollbar(bar, grab),
-                _ if left => _ = self.click_picker(x, y),
+                Target::Scrollbar(bar, grab) if left_click => self.grab_scrollbar(bar, grab),
+                _ if left_click => _ = self.click_picker(x, y),
                 _ if !self.layout.picker.contains(x, y) => self.close_picker(),
                 _ => {}
             }
             return;
         }
 
-        if self.click_branch_suggestions(x, y, button == MouseButton::Left && !control_click) {
+        if self.click_branch_suggestions(x, y, left_click) {
             return;
         }
 
@@ -631,6 +663,7 @@ impl App {
             | Target::LspTip(_)
             | Target::BlameCard
             | Target::BlameOpen(_)
+            | Target::HistoryCard
             | Target::None => {}
             Target::NoticeButton(id, crate::app::NoticeButton::Primary) => {
                 self.run_notice_action(id)
@@ -833,6 +866,16 @@ impl App {
             Target::Log(crate::app::git::log::LogTarget::RefsEdge) => {
                 let double = self.click_count(x, y) == 2;
                 self.press_log_refs_edge(x, double);
+            }
+            Target::Log(crate::app::git::log::LogTarget::CommitInfoDivider) => {
+                if self.click_count(x, y) == 2 {
+                    self.reset_log_commit_info_height();
+                } else {
+                    self.pointer.drag = Drag::LogCommitInfoDivider {
+                        start_y: y,
+                        start_height: self.log_details_split(self.log_parts().details).1.h,
+                    };
+                }
             }
             Target::Log(crate::app::git::log::LogTarget::Divider) => {
                 // 双击回到默认宽度。

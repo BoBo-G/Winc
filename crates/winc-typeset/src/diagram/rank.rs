@@ -984,6 +984,7 @@ fn long_chain_bounds_ranks_and_vertices() {
             id: format!("N{i}"),
             label: format!("N{i}"),
             shape: Shape::Rect,
+            style: Default::default(),
         })
         .collect();
     let edges: Vec<Edge> = (0..n - 1)
@@ -995,6 +996,7 @@ fn long_chain_bounds_ranks_and_vertices() {
             head: Head::Arrow,
             tail: Head::None,
             span: 16,
+            style: Default::default(),
         })
         .collect();
     let flow = Flow {

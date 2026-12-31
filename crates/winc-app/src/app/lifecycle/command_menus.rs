@@ -105,8 +105,8 @@ const TAG_STRIDE: isize = 100;
 /// 建菜单时的状态：键位表、界面文字的版本和各模块的开关；与上次相同时不重建。
 type Built = (usize, Revision, [bool; 5]);
 
-/// 计算菜单项让出的按键时的状态：键位表、焦点所在的区域、已按下的第一段，和用户为插件目标指定的
-/// 可用按键。与上次相同时不重新计算。
+/// 计算菜单项让出的按键时的状态：键位表、焦点所在的区域、已按下的第一段，以及当前生效的插件
+/// 快捷键。与上次相同时不重新计算。
 type Released = (usize, Context, Option<Stroke>, Vec<Stroke>);
 
 thread_local! {
@@ -141,7 +141,7 @@ impl App {
     }
 
     /// 让菜单项让出由键位表处理的按键（见 `crate::macos::release_chord_keys`）：未按下第一段时为
-    /// 焦点所在区域中各组合键的第一段和用户指定的单段按键，等待第二段时为可与第一段组合的第二段。
+    /// 当前区域中各组合键的第一段，以及用户或插件指定的单段按键。等待第二段时只让出相应的第二段。
     /// 方案自带的单段按键不让出。
     ///
     /// 窗口没有焦点或模态界面打开时按键不经过键位表，菜单项保持原样。状态与上次相同时不做任何
@@ -159,17 +159,15 @@ impl App {
         let table = winc_keymap::current();
         let context = self.key_context();
         let pending = self.pending_stroke();
-        let plugin = self.plugin_user_strokes(pending);
         let state = (
             std::sync::Arc::as_ptr(&table).cast::<()>() as usize,
             context,
             pending,
-            plugin.clone(),
+            self.plugin_menu_strokes(context, pending),
         );
         if CHORDS.with_borrow(|last| last.as_ref() == Some(&state)) {
             return;
         }
-        CHORDS.set(Some(state));
         let preset = winc_keymap::current_preset().bindings(Os::CURRENT);
         let bound = table.iter().filter_map(|b| match (pending, b.second) {
             (None, Some(_)) => (winc_keymap::lookup(&table, b.first, None, context)
@@ -190,11 +188,15 @@ impl App {
             (Some(_), None) => None,
         });
         let mut keys: Vec<(String, usize)> = Vec::new();
-        for key in bound.chain(plugin).filter_map(crate::macos::key_equivalent) {
+        for key in bound
+            .chain(state.3.iter().copied())
+            .filter_map(crate::macos::key_equivalent)
+        {
             if !keys.contains(&key) {
                 keys.push(key);
             }
         }
+        CHORDS.set(Some(state));
         crate::macos::release_chord_keys(&keys);
     }
 

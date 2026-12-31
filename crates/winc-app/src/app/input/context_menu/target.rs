@@ -278,6 +278,11 @@ pub enum MenuTarget {
     LogCommits(Vec<String>),
     /// 提交视图中提交历史里的一个提交（完整的提交号）。
     HistoryCommit(String),
+    /// 提交说明或追溯卡片中的网址链接 / 文本（右键打开链接、复制链接、复制文字）。
+    CommitText {
+        link: Option<String>,
+        copy: Option<String>,
+    },
     /// 日志详情（或比较）里改动的一个文件：文件列表里的下标和文件的路径。
     LogFile(usize, PathBuf),
     /// 终端标签栏上的一个标签（编号），第二项为真时是竖向列表中拆分出的一个终端。

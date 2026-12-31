@@ -211,3 +211,84 @@ fn a_remote_login_password_is_remembered_only_when_chosen_and_connected() {
     std::thread::sleep(std::time::Duration::from_millis(50));
     assert!(crate::credentials::find_ssh("failed.remember.test").is_none());
 }
+
+#[test]
+fn editing_ssh_account_keeps_password_focus_and_switches_reconnect_target() {
+    use crate::app::git::question::Asker;
+
+    let _connections = crate::app::snapshot::remote::remote_test();
+    let alice = crate::app::snapshot::remote::loopback("alice@devbox");
+    let remote_dir = sample_folder("question-edit-ssh-remote");
+    let mut app = app_with(
+        &sample_folder("question-edit-ssh-user").join("short.rs"),
+        false,
+    );
+    app.config.remote_enabled = Some(true);
+    app.config.remote_remember_passwords = Some(true);
+    app.open_connect_dialog("devbox", "", false);
+    shoot_if_asked(&mut app, "ssh_connect_dialog");
+    let abort = app.begin_connection_for_test();
+    app.set_connecting_folder_for_test(remote_dir.to_str().unwrap().to_owned());
+    let (reply, answers) = channel();
+    app.open_question(
+        Asker::Remote,
+        Question {
+            prompt: Prompt::SshPassword {
+                account: "me".into(),
+                host: "devbox".into(),
+            },
+            reply,
+            remember: Some(Arc::new(AtomicBool::new(false))),
+        },
+    );
+    paint(&mut app);
+    // 默认焦点仍在密码框，直接键入即填入密码。
+    assert!(app.focused_field().unwrap().is_masked());
+    typed(&mut app, "s3cret");
+    shoot_if_asked(&mut app, "ssh_login_default_focus");
+
+    // 输入非法用户名时在账户栏提示「用户名无效」并禁用登录按钮。
+    app.overlays
+        .form_dialog
+        .as_mut()
+        .unwrap()
+        .name
+        .set_text("bad user");
+    let invalid_plan = app.form_plan(app.overlays.form_dialog.as_ref().unwrap());
+    assert!(!invalid_plan.enabled);
+    assert_eq!(invalid_plan.problem.as_deref(), Some("用户名无效"));
+    shoot_if_asked(&mut app, "ssh_login_invalid_account");
+
+    // 修改账户为 alice 后回车，应中止旧连接并改用 alice@devbox 重连。
+    let dialog = app.overlays.form_dialog.as_mut().unwrap();
+    dialog.name.set_text("alice");
+    dialog.checkout = true;
+    shoot_if_asked(&mut app, "ssh_login_switch_account");
+    enter(&mut app);
+    assert!(abort.is_aborted());
+    assert!(answers.try_recv().is_err());
+    // 无头测试中 `remote_open` 同步复用 `alice@devbox` 回路连接并完成连接，密码随之结清并保存。
+    assert!(!app.remote_password_kept());
+    assert_eq!(
+        app.editor
+            .root()
+            .and_then(winc_backend::locate)
+            .map(|at| at.target),
+        Some(alice.clone())
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let saved = loop {
+        let saved = crate::credentials::find_ssh("alice@devbox");
+        if saved.is_some() || std::time::Instant::now() > deadline {
+            break saved;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let saved = saved.unwrap();
+    assert_eq!(
+        (saved.username.as_str(), saved.password.as_str()),
+        ("alice@devbox", "s3cret")
+    );
+    crate::credentials::forget_ssh("alice@devbox");
+    winc_backend::remote::disconnect(&alice);
+}

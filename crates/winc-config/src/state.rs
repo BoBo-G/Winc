@@ -87,17 +87,6 @@ impl LspState {
     }
 }
 
-/// 上次关闭设置时停留的分类页与滚动位置（逻辑像素）。
-#[derive(Debug, Clone, PartialEq)]
-pub struct SettingsView {
-    /// 分类页的稳定键名（见 `winc_layout::SettingsPage::key`）。
-    pub page: String,
-    /// 右侧内容区的滚动位置（逻辑像素）。
-    pub scroll: f32,
-    /// 左侧分类栏的滚动位置（逻辑像素）。
-    pub nav_scroll: f32,
-}
-
 /// 由程序维护的运行状态：最近目录、各目录的现场和项目工具选择。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct State {
@@ -143,6 +132,10 @@ pub struct State {
     pub log_branches: Option<bool>,
     /// Git 日志是否显示提交详情栏，`None`（没有选过）时显示。所有窗口共用，下次启动沿用。
     pub log_details: Option<bool>,
+    /// Git 日志提交详情栏中是否展开提交信息；`None`（没有选过）时展开。所有窗口共用，下次启动沿用。
+    pub log_commit_info: Option<bool>,
+    /// Git 日志提交详情栏中「提交信息」抽屉展开时的高度（逻辑像素）；`None` 时按默认比例。
+    pub log_commit_info_height: Option<f32>,
     /// Git 日志详情里改动的文件是否按目录分组；`None`（没有选过）时同提交视图（`commit_tree`）。
     /// 所有窗口共用，下次启动沿用。
     pub log_files_tree: Option<bool>,
@@ -297,21 +290,6 @@ const MAX_VIM_HISTORY: usize = 100;
 /// 上限 50 取自调参，作用于工具选择和已信任仓库两项列表。
 const MAX_TOOL_CHOICES: usize = 50;
 
-/// 窗口没有最大化、全屏时的大小和位置，以及关闭时是否最大化。
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct WindowFrame {
-    /// 窗口外框左上角的（横，纵）坐标（物理像素）；系统不告诉应用窗口的位置时为 `None`。
-    pub position: Option<(f64, f64)>,
-    /// 内容区的宽度（逻辑像素）。
-    pub width: f64,
-    /// 内容区的高度（逻辑像素）。
-    pub height: f64,
-    /// 记录时窗口所在显示器的缩放比例，用于在物理像素和逻辑像素之间换算。
-    pub scale: f64,
-    /// 关闭时是否最大化。
-    pub maximized: bool,
-}
-
 /// 一个目录的现场：按顺序排列的标签、活动标签的下标，以及各文件的书签。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Session {
@@ -341,6 +319,8 @@ pub struct Session {
     pub python: Option<PathBuf>,
     /// 附加的目录，按添加的顺序。
     pub folders: Vec<PathBuf>,
+    /// 附加的目录中由用户亲自添加的，不包括项目文件带来的。
+    pub chosen_folders: Vec<PathBuf>,
     /// 用户给这组目录起的名字；没有起名时为 `None`。
     pub name: Option<String>,
     /// 这组目录所属的项目文件（见 [`crate::read_project`]）；不是从项目文件打开的为 `None`。
@@ -428,6 +408,9 @@ pub struct TerminalSession {
     /// 各标签最近输出的保存文件名（见 [`terminal_outputs_dir`]），和 `tabs` 一一对应；空的是没有
     /// 保存，比 `tabs` 短时后面的都没有。
     pub outputs: Vec<String>,
+    /// 各标签在关闭工作区后保持运行时，其地址的文件名（在同一目录中），和 `tabs` 一一对应。空的是
+    /// 随窗口结束，比 `tabs` 短时后面的都是。
+    pub kept: Vec<String>,
     /// 正在看的标签在 `tabs` 中的下标（从 0 起）。
     pub active: usize,
     /// 面板是否展开。
@@ -695,6 +678,12 @@ impl State {
             .unwrap_or(false);
         state.log_branches = root.get("logBranches").and_then(Json::as_bool);
         state.log_details = root.get("logDetails").and_then(Json::as_bool);
+        state.log_commit_info = root.get("logCommitInfo").and_then(Json::as_bool);
+        state.log_commit_info_height = root
+            .get("logCommitInfoHeight")
+            .and_then(Json::as_number)
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite() && *v > 0.0);
         state.log_files_tree = root.get("logFilesTree").and_then(Json::as_bool);
         state.diff_files_tree = root.get("diffFilesTree").and_then(Json::as_bool);
         state.search_tree = (root.get("searchTree").and_then(Json::as_bool)).unwrap_or(false);
@@ -757,18 +746,9 @@ impl State {
         state.plugin_panel_width = widths::read(root, "pluginPanelWidth");
         state.section_heights = sections::read_heights(root.get("sectionHeights"));
         state.panel_sizes = PanelSizes::read(root);
-        state.window = root
-            .get("window")
-            .and_then(Json::as_object)
-            .and_then(window_frame);
-        state.settings_window = root
-            .get("settingsWindow")
-            .and_then(Json::as_object)
-            .and_then(window_frame);
-        state.settings_view = root
-            .get("settingsView")
-            .and_then(Json::as_object)
-            .and_then(settings_view);
+        state.window = root.get("window").and_then(WindowFrame::read);
+        state.settings_window = root.get("settingsWindow").and_then(WindowFrame::read);
+        state.settings_view = root.get("settingsView").and_then(SettingsView::read);
         state.setup_pending = root.get("setupPending").and_then(Json::as_bool) == Some(true);
         state.version = root
             .get("version")
@@ -824,6 +804,14 @@ impl State {
         (self.sessions.iter().chain(&self.standalone))
             .filter_map(|session| session.terminal.as_ref())
             .flat_map(|terminal| terminal.outputs.iter().map(String::as_str))
+            .filter(|name| !name.is_empty())
+    }
+
+    /// 返回各现场中保持运行的终端的地址的文件名，不在其中的不会再被接回。
+    pub fn kept_terminals(&self) -> impl Iterator<Item = &str> {
+        (self.sessions.iter())
+            .filter_map(|session| session.terminal.as_ref())
+            .flat_map(|terminal| terminal.kept.iter().map(String::as_str))
             .filter(|name| !name.is_empty())
     }
 
@@ -942,6 +930,15 @@ impl State {
         if let Some(shown) = self.log_details {
             fields.push(("logDetails", Json::Bool(shown)));
         }
+        if let Some(shown) = self.log_commit_info {
+            fields.push(("logCommitInfo", Json::Bool(shown)));
+        }
+        if let Some(height) = self.log_commit_info_height
+            && height.is_finite()
+            && height > 0.0
+        {
+            fields.push(("logCommitInfoHeight", Json::Number(f64::from(height))));
+        }
         if let Some(tree) = self.log_files_tree {
             fields.push(("logFilesTree", Json::Bool(tree)));
         }
@@ -1029,13 +1026,13 @@ impl State {
             fields.push(("setupPending", Json::Bool(true)));
         }
         if let Some(frame) = &self.window {
-            fields.push(("window", window_json(frame)));
+            fields.push(("window", frame.json()));
         }
         if let Some(frame) = &self.settings_window {
-            fields.push(("settingsWindow", window_json(frame)));
+            fields.push(("settingsWindow", frame.json()));
         }
         if let Some(view) = &self.settings_view {
-            fields.push(("settingsView", settings_view_json(view)));
+            fields.push(("settingsView", view.json()));
         }
 
         let badges = self.badges.iter().map(|(folder, color)| {
@@ -1365,57 +1362,6 @@ fn vim_marks(
     marks
 }
 
-/// 返回写进 `state.json` 的窗口大小和位置，格式见 [`window_frame`]。
-fn window_json(frame: &WindowFrame) -> Json {
-    let mut window = vec![
-        ("width", Json::Number(frame.width)),
-        ("height", Json::Number(frame.height)),
-        ("scale", Json::Number(frame.scale)),
-        ("maximized", Json::Bool(frame.maximized)),
-    ];
-    if let Some((x, y)) = frame.position {
-        window.push(("x", Json::Number(x)));
-        window.push(("y", Json::Number(y)));
-    }
-    Json::object(window)
-}
-
-/// 读取上次关闭设置时停留的分类页与滚动位置；缺少页名或数值非法时忽略该项。
-fn settings_view(object: &BTreeMap<String, Json>) -> Option<SettingsView> {
-    let page = object
-        .get("page")
-        .and_then(Json::as_str)
-        .filter(|page| !page.is_empty())?
-        .to_owned();
-    let finite = |key| {
-        object
-            .get(key)
-            .and_then(Json::as_number)
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .map_or(0.0, |v| v as f32)
-    };
-    Some(SettingsView {
-        page,
-        scroll: finite("scroll"),
-        nav_scroll: finite("navScroll"),
-    })
-}
-
-fn settings_view_json(view: &SettingsView) -> Json {
-    let finite = |v: f32| {
-        if v.is_finite() && v > 0.0 {
-            f64::from(v)
-        } else {
-            0.0
-        }
-    };
-    Json::object(vec![
-        ("page", Json::String(view.page.clone())),
-        ("scroll", Json::Number(finite(view.scroll))),
-        ("navScroll", Json::Number(finite(view.nav_scroll))),
-    ])
-}
-
 /// 读取 `previewMode`：对象按种类取各自的方式，字符串用于全部种类。
 fn preview_modes(json: Option<&Json>) -> BTreeMap<String, String> {
     const KINDS: [&str; 5] = ["markdown", "svg", "table", "latex", "mermaid"];
@@ -1432,21 +1378,6 @@ fn preview_modes(json: Option<&Json>) -> BTreeMap<String, String> {
         }
         _ => BTreeMap::new(),
     }
-}
-
-fn window_frame(json: &std::collections::BTreeMap<String, Json>) -> Option<WindowFrame> {
-    let number = |key: &str| json.get(key).and_then(Json::as_number);
-    let (width, height, scale) = (number("width")?, number("height")?, number("scale")?);
-    (width > 0.0 && height > 0.0 && scale > 0.0).then_some(WindowFrame {
-        position: number("x").zip(number("y")),
-        width,
-        height,
-        scale,
-        maximized: json
-            .get("maximized")
-            .and_then(Json::as_bool)
-            .unwrap_or(false),
-    })
 }
 
 mod aux_layout;
@@ -1466,6 +1397,7 @@ mod session;
 mod sizes;
 mod terminal;
 mod widths;
+mod window;
 pub mod writer;
 
 pub use aux_layout::{AuxKind, AuxPanel, AuxSearch, AuxSession};
@@ -1486,6 +1418,7 @@ use session::read_session;
 pub use sizes::PanelSizes;
 use terminal::terminal_groups_json;
 pub use terminal::{TerminalEditor, TerminalGroup};
+pub use window::{SettingsView, WindowFrame};
 
 #[cfg(test)]
 mod tests;

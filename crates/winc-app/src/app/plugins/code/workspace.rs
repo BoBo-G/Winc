@@ -219,8 +219,31 @@ impl App {
             bodies.push(messages::notification("winc/workspaceChanged", place(root)).into());
         }
         let folders = (self.editor.workspace.as_ref()).map_or(&[][..], |ws| ws.extra_folders());
+        let mut rescan_documents = false;
         if code.folders != folders {
+            let removed = code
+                .folders
+                .iter()
+                .any(|old| !folders.iter().any(|cur| cur == old));
             code.folders = folders.to_vec();
+            if removed {
+                let roots = super::super::file_pages::editor_roots(&self.editor);
+                for process in code.running.values_mut() {
+                    for job in &process.jobs {
+                        if job
+                            .scope_root
+                            .as_deref()
+                            .is_some_and(|dir| !roots.contains_root(dir))
+                        {
+                            job.cancel.cancel();
+                        }
+                    }
+                    process
+                        .transfers
+                        .cancel_roots(|dir| roots.contains_root(dir));
+                }
+            }
+            rescan_documents = code.documents.has_subscribers();
             let params = Json::object([("folders", folder_list(folders))]);
             bodies.push(messages::notification("winc/foldersChanged", params).into());
         }
@@ -246,6 +269,9 @@ impl App {
         }
         if moved {
             self.code_forget_problems();
+        }
+        if rescan_documents {
+            self.editor.watch_plugin_documents(true);
         }
         if bodies.is_empty() {
             return;

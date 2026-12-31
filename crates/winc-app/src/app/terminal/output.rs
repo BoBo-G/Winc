@@ -59,9 +59,18 @@ impl App {
             }
         }
         t.want_outputs.clear();
+        // 保持运行的终端的地址在同一目录中：现场仍恢复终端时留下，否则不再保持运行。
+        let mut keep: HashSet<String> = (self.terminal.all_tabs().flat_map(TermTab::panes))
+            .filter_map(|tab| tab.endpoint.clone())
+            .collect();
+        if self.config.terminal_restore_session == Some(false) {
+            self.release_kept_terminals();
+        } else {
+            keep.extend(self.state.kept_terminals().map(str::to_owned));
+        }
         let dir = self.store.state_path.as_deref();
         if let Some(dir) = dir.and_then(winc_config::terminal_outputs_dir) {
-            prune_in_background(dir, HashSet::new());
+            prune_in_background(dir, keep);
         }
     }
 }
@@ -89,7 +98,8 @@ pub(super) fn start_output(dir: &Path, saved: Option<&str>) -> OutputStart {
     }
 }
 
-/// 在后台删掉 `dir` 中不在 `keep` 里的文件：现场不再记着的输出，以及没写完的临时文件。
+/// 在后台删掉 `dir` 中不在 `keep` 里的文件：现场不再记着的输出和保持运行的终端的地址，以及没写完
+/// 的临时文件。地址删除后，没有窗口接回的终端随之结束。
 pub(crate) fn prune_in_background(dir: PathBuf, keep: HashSet<String>) {
     let prune = move || {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -111,7 +121,7 @@ pub(crate) fn prune_in_background(dir: PathBuf, keep: HashSet<String>) {
 }
 
 /// 新的保存文件名：时间（纳秒）、进程号和计数，不会与已有的重名，只含字母、数字和 `-`。
-fn new_name() -> String {
+pub(super) fn new_name() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
     static NEXT: AtomicU64 = AtomicU64::new(0);

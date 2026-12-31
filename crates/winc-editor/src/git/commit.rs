@@ -42,7 +42,7 @@ impl Git {
         if paths.is_empty() {
             return Ok(());
         }
-        check_restore_paths(root, paths, source.is_some())?;
+        self.check_restore_paths(root, source, paths, source.is_some())?;
         let source = source.map(|rev| format!("--source={rev}"));
         for batch in path_batches(root, paths) {
             let mut command = self.command(root);
@@ -71,7 +71,7 @@ impl Git {
         added: &[PathBuf],
     ) -> Result<(), String> {
         self.require_trust(root)?;
-        check_restore_paths(root, paths, false)?;
+        self.check_restore_paths(root, Some("HEAD"), paths, false)?;
         let cancel = Cancel::default();
         if !added.is_empty() {
             let sparse = self.sparse(root).then_some("--sparse");
@@ -548,8 +548,7 @@ impl Git {
         Ok(history)
     }
 
-    /// 返回配置项 `commit.template` 所指文件的内容，即提交信息模板。没有配置、读不到文件或文件
-    /// 只有空白时为 `None`。
+    /// 返回去掉注释行的提交信息模板。未配置 `commit.template`、读不到文件或只剩空白时为 `None`。
     ///
     /// 取值规则同 `git commit`：仓库的配置优先于全局配置，`~/` 展开为仓库所在主机上用户的主目录，
     /// 相对路径相对于仓库的根目录。文件在仓库所在的主机上读取。
@@ -568,7 +567,13 @@ impl Git {
         if !found.is_file() || found.len > TEMPLATE_LIMIT {
             return None;
         }
-        let template = winc_backend::fs::read_to_string(path).ok()?;
+        let text = winc_backend::fs::read_to_string(path).ok()?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        // 只在读模板时去掉注释，保留正文中的空行。用户写的「#42」即使和模板注释相同也应保留。
+        let template: String = crate::normalize_newlines(text, "\n")
+            .split_inclusive('\n')
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .collect();
         (!template.trim().is_empty()).then_some(template)
     }
 
@@ -841,40 +846,45 @@ impl Git {
 ///
 /// 从日志恢复的是指定版本的文件（`files_only`），不能用它覆盖工作区中的目录及其内容。回滚则
 /// 可能包含子模块或整个目录的改动。合并查询路径和上级目录，远端按批查询。在后台线程调用。
-fn check_restore_paths(root: &Path, paths: &[PathBuf], files_only: bool) -> Result<(), String> {
-    let restored: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
-    let parents: HashSet<&Path> = (paths.iter())
-        .flat_map(|path| path.ancestors().skip(1))
-        .filter(|at| *at != root && at.starts_with(root) && !restored.contains(at))
-        .collect();
-    let mut check: Vec<&Path> = parents.into_iter().collect();
-    let parent_count = check.len();
-    if files_only {
+impl Git {
+    /// 恢复 `paths` 前检查未选中的文件是否占用上级目录，以及待恢复的普通文件位置是否已是目录
+    /// （子模块和目录本身除外）；`files_only` 为真时所有选中位置都不得是目录。
+    fn check_restore_paths(
+        &self,
+        root: &Path,
+        source: Option<&str>,
+        paths: &[PathBuf],
+        files_only: bool,
+    ) -> Result<(), String> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let restored: HashSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        let parents: HashSet<&Path> = (paths.iter())
+            .flat_map(|path| path.ancestors().skip(1))
+            .filter(|at| *at != root && at.starts_with(root) && !restored.contains(at))
+            .collect();
+        let mut check: Vec<&Path> = parents.into_iter().collect();
+        let parent_count = check.len();
         check.extend(paths.iter().map(PathBuf::as_path));
-    }
-    let found = winc_backend::fs::symlink_metadata_many(&check);
-    let blocking = check
-        .iter()
-        .zip(&found)
-        .take(parent_count)
-        .filter(|(_, info)| info.as_ref().is_ok_and(|info| !info.is_dir()))
-        .map(|(at, _)| *at)
-        .min();
-    if let Some(at) = blocking {
-        return Err(winc_i18n::t!(
-            "git-restore-occupied",
-            name = crate::display_name(at)
-        ));
-    }
-    if files_only {
-        for (at, info) in check.into_iter().zip(found) {
+        let found = winc_backend::fs::symlink_metadata_many(&check);
+        let blocking = check
+            .iter()
+            .zip(&found)
+            .take(parent_count)
+            .filter(|(_, info)| info.as_ref().is_ok_and(|info| !info.is_dir()))
+            .map(|(at, _)| *at)
+            .min();
+        if let Some(at) = blocking {
+            return Err(winc_i18n::t!(
+                "git-restore-occupied",
+                name = crate::display_name(at)
+            ));
+        }
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for (at, info) in check.into_iter().zip(found).skip(parent_count) {
             match info {
-                Ok(info) if info.is_dir() && restored.contains(at) => {
-                    return Err(winc_i18n::t!(
-                        "git-restore-directory",
-                        name = crate::display_name(at)
-                    ));
-                }
+                Ok(info) if info.is_dir() => dirs.push(at.to_path_buf()),
                 Err(e) if !winc_backend::fs::is_absent(&e) => {
                     return Err(winc_i18n::t!(
                         "git-read-file-failed",
@@ -885,8 +895,57 @@ fn check_restore_paths(root: &Path, paths: &[PathBuf], files_only: bool) -> Resu
                 _ => {}
             }
         }
+        if dirs.is_empty() {
+            return Ok(());
+        }
+        if files_only {
+            let at = dirs.iter().min().unwrap();
+            return Err(winc_i18n::t!(
+                "git-restore-directory",
+                name = crate::display_name(at)
+            ));
+        }
+        // 回滚或丢弃时，仅拦截目标版本/暂存区中为普通文件或符号链接（非子模块、非目录）的路径。
+        let dir_set: HashSet<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+        let to_path = parse::path_in(root);
+        let cancel = Cancel::default();
+        let mut conflict: Option<PathBuf> = None;
+        for batch in path_batches(root, &dirs) {
+            let mut command = self.command(root);
+            if let Some(rev) = source {
+                command.args(["ls-tree", "-z", rev, "--"]).args(batch);
+            } else {
+                command
+                    .args(["ls-files", "--stage", "-z", "--"])
+                    .args(batch);
+            }
+            let out = self.run(&mut command, STATUS_TIMEOUT, &cancel)?;
+            for record in out.split(|&b| b == 0).filter(|r| !r.is_empty()) {
+                let Some(tab) = record.iter().position(|&b| b == b'\t') else {
+                    continue;
+                };
+                let Some(mode) = record[..tab].split(|&b| b == b' ').next() else {
+                    continue;
+                };
+                if mode == b"160000" || mode == b"040000" {
+                    continue;
+                }
+                let abs = to_path(&record[tab + 1..]);
+                if dir_set.contains(abs.as_path())
+                    && conflict.as_ref().is_none_or(|prev| abs < *prev)
+                {
+                    conflict = Some(abs);
+                }
+            }
+        }
+        if let Some(at) = conflict {
+            return Err(winc_i18n::t!(
+                "git-restore-directory",
+                name = crate::display_name(&at)
+            ));
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// 最近的提交里读出的作者和自己写的提交信息，见 [`Git::recent_history`]。

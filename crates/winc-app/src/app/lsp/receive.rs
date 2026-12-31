@@ -19,14 +19,6 @@ impl App {
         let mut failed = Vec::new();
         let mut notices = Vec::new();
         let mut exited = false;
-        let visible: Vec<_> = self
-            .editor
-            .panes
-            .others
-            .iter()
-            .filter_map(|pane| pane.active)
-            .chain(self.editor.active().map(|doc| doc.id))
-            .collect();
         let active = self.editor.active().map(|doc| doc.id);
         for delivery in mail {
             match delivery {
@@ -59,7 +51,7 @@ impl App {
                         responses.push((key.clone(), 0, pending, Err(RequestError::Closed)));
                     }
                     for (id, sent) in session.documents {
-                        redraw |= visible.contains(&id);
+                        redraw |= self.document_displayed(id);
                         detached.push(id);
                         if let Some(doc) = self.editor.document_mut(id) {
                             doc.detach_lsp(sent.server);
@@ -86,7 +78,7 @@ impl App {
                     }
                 }
                 Delivery::InactiveRegions(key, id, regions) => {
-                    if let Some(session) = self.lsp.sessions.get_mut(&key)
+                    let updated = if let Some(session) = self.lsp.sessions.get_mut(&key)
                         && let Some(sent) = session.documents.get_mut(&id)
                         && sent.uri == regions.uri
                         && !sent.version_stale(regions.version)
@@ -95,7 +87,12 @@ impl App {
                         && doc.set_inactive_regions(sent.server, sent.revision, regions.regions)
                     {
                         sent.inactive_version = regions.version.or(sent.inactive_version);
-                        redraw |= visible.contains(&id);
+                        true
+                    } else {
+                        false
+                    };
+                    if updated {
+                        redraw |= self.document_displayed(id);
                     }
                 }
                 Delivery::Response {

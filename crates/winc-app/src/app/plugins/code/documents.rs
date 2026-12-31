@@ -60,7 +60,7 @@ impl Deliveries {
         id: DocumentId,
         saved: &SavedText,
         file: &scope::Identity,
-        roots: (Option<&Path>, Option<&Path>),
+        roots: scope::WorkspaceRoots<'_>,
     ) -> bool {
         let Some(source) = &saved.source else {
             return false;
@@ -178,6 +178,11 @@ impl Pending {
 }
 
 impl Subscriptions {
+    /// 是否有插件正在订阅文档变化或预览文档。
+    pub(super) fn has_subscribers(&self) -> bool {
+        !self.plugins.is_empty()
+    }
+
     /// 预览所需的文档是否未通过权限检查。
     pub(super) fn denied(&self, plugin: &str, id: DocumentId) -> bool {
         self.previews
@@ -688,7 +693,6 @@ impl App {
                 .or_else(|| self.editor.plugin_document_index(item.id))
         });
         let roots = super::super::file_pages::editor_roots(&self.editor);
-        let folder = roots.0;
         let doc = index.and_then(|at| self.editor.documents.get(at));
         let retained = item.sync.as_ref().filter(|saved| {
             doc.is_none_or(|d| d.revision != saved.revision || d.path.as_ref() != Some(&saved.path))
@@ -724,7 +728,9 @@ impl App {
                 let attached = grants.contains(&Permission::AllFiles)
                     || followed.is_some_and(|f| {
                         f.path.as_ref() == Some(path)
-                            && f.folder.as_deref() == folder
+                            && f.folder
+                                .as_deref()
+                                .is_some_and(|dir| roots.contains_root(dir))
                             && f.stamp == doc.disk_stamp()
                             && f.source
                                 .as_ref()
@@ -791,11 +797,10 @@ impl App {
         } else if item.saved.is_some() && doc.is_none() {
             (Delivery::Accepted(0), true)
         } else {
-            let folder = if item.check.is_some() {
-                folder.map(Path::to_owned)
-            } else {
-                None
-            };
+            let folder = item
+                .check
+                .as_deref()
+                .map(|check| check.folder().to_path_buf());
             let doc = index.and_then(|at| self.editor.documents.get_mut(at));
             let delivery =
                 plugins

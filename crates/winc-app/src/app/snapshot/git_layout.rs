@@ -55,3 +55,44 @@ fn staging_groups_partition_index_and_worktree_changes() {
 
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+/// 普通提交文案放不下第二个按钮，换成较短的 ⌥ 文案却能放下。动作不应随文案或动画改变。
+#[test]
+fn holding_alt_keeps_the_commit_and_push_action_at_the_width_boundary() {
+    let mut app = blank_app(false);
+    app.git.status = Some(Status {
+        entries: vec![Entry {
+            path: PathBuf::from("main.rs"),
+            from: None,
+            staged: None,
+            unstaged: Some(Change::Modified),
+            is_dir: false,
+            is_submodule: false,
+        }],
+        ..Status::default()
+    });
+    app.config.git_generate_commit_message = Some(true);
+    app.layout.sidebar.w = 270.0;
+    let mut labels = CommitLabels {
+        button: 80.0,
+        push: 70.0,
+        ..CommitLabels::default()
+    };
+    app.set_commit_labels(labels);
+    app.pointer.modifiers = winit::keyboard::ModifiersState::ALT;
+    assert!(app.commit_pushes());
+    labels.alternate = Some(50.0);
+    app.set_commit_labels(labels);
+    assert!(app.commit_pushes());
+
+    // 刚好能并排时，仍在过渡的旧宽度不能挤掉推送按钮，也不能和它重叠。
+    app.layout.sidebar.w += 30.0;
+    app.git.commit.button_motion = Some((150.0, animation::Clock::new(animation::TREE_ANIMATION)));
+    let parts = app.commit_parts();
+    let push = parts.push.unwrap();
+    assert!(parts.commit.right() <= push.x && push.right() <= parts.generate.unwrap().x);
+    assert!(!app.commit_pushes());
+    app.layout.sidebar.w -= 30.0;
+    app.pointer.modifiers = Default::default();
+    assert!(!app.commit_pushes());
+}

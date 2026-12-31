@@ -59,6 +59,7 @@ mod parked;
 pub(crate) use parked::Parked;
 pub(crate) mod large;
 mod preview;
+mod spacing;
 pub use preview::{PictureState, PreviewKind, PreviewMode, TableRows, TableState, TableView};
 pub(crate) mod progress;
 mod provisional;
@@ -415,13 +416,15 @@ pub struct Document {
     pub(crate) plugin_watch: Option<Box<crate::plugin_events::Watch>>,
     /// 语言服务器的内联提示与颜色色块，随修改移动。
     pub(crate) inlays: lsp::Inlays,
+    /// 当前文档正在后台计算的 Markdown 源码间距。每次最多保留一个任务。
+    pub(crate) spacing_pending: Option<std::sync::mpsc::Receiver<spacing::Spacing>>,
     /// 插件给出的幽灵文本建议。没有时为 `None`。
     ghost: Option<GhostText>,
     /// 颜色色块已扫描的行及当时的版本号。
     pub(crate) swatch_scan: swatches::SwatchScan,
     /// 运行命令得到的诊断，与语言服务器的状态分开保存。没有时为 `None`。
     pub(crate) run: Option<Box<diagnostics::RunDiagnostics>>,
-    /// 内联提示每变化一次加 1：提示改变行宽而不改变文本，按版本号缓存的行宽据此一并失效。
+    /// 行内虚拟宽度变化时加 1：行宽可能在文本未变时改变，按版本号缓存的行宽据此一并失效。
     inlay_epoch: u64,
     /// 滚动位置的首行（行，从 0 起，可以是小数，用于平滑滚动）。
     pub scroll_line: f64,
@@ -638,6 +641,7 @@ impl Document {
             lsp: None,
             plugin_watch: None,
             inlays: Default::default(),
+            spacing_pending: None,
             ghost: None,
             swatch_scan: Default::default(),
             run: None,

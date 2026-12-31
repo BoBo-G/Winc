@@ -125,7 +125,10 @@ fn global_regex_replace_all_uses_the_same_groups_as_the_preview() {
     let expected = if cfg!(unix) { 3 } else { 2 };
     assert_eq!(app.panels.global.engine.total(), expected);
     let preview = app.panels.global.preview().unwrap();
-    assert_eq!(preview.apply("Hello World", 0..11), "World Hello");
+    assert_eq!(
+        preview.apply("Hello World", 0..11).as_deref(),
+        Some("World Hello")
+    );
 
     app.ask_replace_all();
     finish_search(&mut app);

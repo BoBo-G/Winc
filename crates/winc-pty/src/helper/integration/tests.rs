@@ -51,8 +51,15 @@ mod boot {
 
 #[test]
 fn wsl_and_container_shells_get_a_nonce_without_rewriting_other_commands() {
-    let start =
-        winc_pty::scripts::remote_command(true, "1", None, true, "/home/me/.winc-server/shell");
+    let start = winc_pty::scripts::remote_command(
+        true,
+        "1",
+        None,
+        true,
+        true,
+        true,
+        "/home/me/.winc-server/shell",
+    );
     let start = format!("cd '/work' && {start}");
     for (program, launch) in [
         (
@@ -65,8 +72,12 @@ fn wsl_and_container_shells_get_a_nonce_without_rewriting_other_commands() {
         let mut shell = launch(&start);
         let nonces = inject_remote(program, &mut shell).unwrap();
         let browser = nonces.browser.as_deref().unwrap();
+        let editor = nonces.editor.as_deref().unwrap();
         assert_eq!(browser.len(), 32);
+        assert_eq!(editor.len(), 32);
         assert_ne!(browser, nonces.nonce);
+        assert_ne!(editor, nonces.nonce);
+        assert_ne!(editor, browser);
         assert!(shell.last().unwrap().ends_with(nonces.nonce.as_bytes()));
         assert!(
             shell
@@ -74,6 +85,13 @@ fn wsl_and_container_shells_get_a_nonce_without_rewriting_other_commands() {
                 .unwrap()
                 .windows(browser.len())
                 .any(|part| part == browser.as_bytes())
+        );
+        assert!(
+            shell
+                .last()
+                .unwrap()
+                .windows(editor.len())
+                .any(|part| part == editor.as_bytes())
         );
 
         let mut other = launch("echo @WINC_NONCE@");

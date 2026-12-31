@@ -140,13 +140,18 @@ fn answer_read(frame: &Frame, output: &Output) -> io::Result<()> {
 pub(super) struct Replies {
     writer: Mutex<Box<dyn Write + Send>>,
     turns: schedule::Turns,
+    compression: bool,
 }
 
 impl Replies {
     fn write(&self, kind: u8, id: u32, payload: &[u8], bulk: bool) -> io::Result<()> {
-        let _turn = self
-            .turns
-            .acquire(bulk || schedule::bulk_frame(kind, payload.len()));
+        let bulk = bulk || schedule::bulk_frame(kind, payload.len());
+        let (kind, payload) = wire::encode(self.compression, kind, payload);
+        self.write_raw(kind, id, &payload, bulk)
+    }
+
+    fn write_raw(&self, kind: u8, id: u32, payload: &[u8], bulk: bool) -> io::Result<()> {
+        let _turn = self.turns.acquire(bulk);
         let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         wire::write_frame(&mut *writer, kind, id, payload)?;
         writer.flush()
@@ -246,7 +251,20 @@ impl Job {
 /// # Errors
 ///
 /// 读取、写入失败，或收到不合协议的帧时返回对应的 `io::Error`。
-pub fn serve(mut input: impl Read, output: impl Write + Send + 'static) -> io::Result<()> {
+pub fn serve(input: impl Read, output: impl Write + Send + 'static) -> io::Result<()> {
+    serve_with_compression(input, output, false)
+}
+
+/// 在客户端通过启动参数请求逐帧压缩时，以握手应答确认。其余行为同 [`serve`]。
+///
+/// # Errors
+///
+/// 与 [`serve`] 相同。
+pub fn serve_with_compression(
+    mut input: impl Read,
+    output: impl Write + Send + 'static,
+    compression: bool,
+) -> io::Result<()> {
     let Some(hello) = wire::read_frame(&mut input)? else {
         return Ok(());
     };
@@ -256,12 +274,17 @@ pub fn serve(mut input: impl Read, output: impl Write + Send + 'static) -> io::R
     let output: Output = Arc::new(Replies {
         writer: Mutex::new(Box::new(output)),
         turns: Default::default(),
+        compression,
     });
     // 版本不符时只答复握手，不启动工作线程，也不处理已排队的请求。
     if hello.payload != wire::VERSION.to_le_bytes() {
         return reply(&output, hello.id, Err(wire::version_mismatch()));
     }
-    reply(&output, hello.id, Ok(hello.payload))?;
+    let mut version = hello.payload;
+    if compression {
+        version.push(kind::ZLIB);
+    }
+    reply(&output, hello.id, Ok(version))?;
     let running = Running::default();
     let started = Instant::now();
     let readers = Readers::start(&output);
@@ -271,7 +294,10 @@ pub fn serve(mut input: impl Read, output: impl Write + Send + 'static) -> io::R
     let mut parts: HashMap<u32, Option<Vec<u8>>> = HashMap::new();
     let result = loop {
         let mut frame = match wire::read_frame(&mut input) {
-            Ok(Some(frame)) => frame,
+            Ok(Some(frame)) => match frame.decode(compression) {
+                Ok(frame) => frame,
+                Err(error) => break Err(error),
+            },
             Ok(None) => break Ok(()),
             Err(error) => break Err(error),
         };
@@ -1160,9 +1186,9 @@ fn program_path(
     Err(io::ErrorKind::NotFound.into())
 }
 
-/// 向对端写出一帧并刷新。
+/// 端口转发和控制消息直接传输，不压缩隧道内的流量。
 pub(super) fn write_frame(output: &Output, kind: u8, id: u32, payload: &[u8]) -> io::Result<()> {
-    output.write(kind, id, payload, false)
+    output.write_raw(kind, id, payload, schedule::bulk_frame(kind, payload.len()))
 }
 
 /// 只给遗留的管道读设置宽限期。已有分块还在传输时，不能让最终应答越过它。
@@ -1315,6 +1341,7 @@ mod tests {
             let output = Arc::new(Replies {
                 writer: Mutex::new(Box::new(writer)),
                 turns: Default::default(),
+                compression: false,
             });
             let held = output.turns.acquire(false);
             let job = Arc::new(Job::default());

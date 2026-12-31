@@ -144,6 +144,24 @@ impl App {
                 MenuCommand::LogCompareCommits => self.compare_log_commits(&oids),
                 _ => {}
             },
+            MenuTarget::CommitText { link, copy } => match command {
+                MenuCommand::OpenLink => {
+                    if let Some(url) = link {
+                        self.open_link(&url);
+                    }
+                }
+                MenuCommand::CopyLinkUrl => {
+                    if let Some(url) = link {
+                        self.set_clipboard(url, false);
+                    }
+                }
+                MenuCommand::Copy => {
+                    if let Some(text) = copy {
+                        self.set_clipboard(text, false);
+                    }
+                }
+                _ => {}
+            },
             MenuTarget::HistoryCommit(oid) => self.run_log_commit_command(command, &oid, false),
             MenuTarget::LogFile(i, path) => {
                 if self.log_file(i).is_some_and(|f| f.path == path) {
@@ -289,6 +307,7 @@ impl App {
                 };
                 match command {
                     MenuCommand::RenameTerminal => self.open_terminal_rename(index),
+                    MenuCommand::KeepTerminal(on) => self.keep_terminal(id, on),
                     MenuCommand::SplitTerminal(axis) => {
                         self.activate_terminal_tab(index);
                         self.split_terminal(axis);

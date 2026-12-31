@@ -16,6 +16,15 @@ impl App {
                     self.open_editor_terminal_rename(id);
                     return;
                 }
+                MenuCommand::KeepTerminal(on) => {
+                    self.focus_editor_terminal_document(id);
+                    if self.activate_editor_terminal()
+                        && let Some(tab) = self.terminal.tab()
+                    {
+                        self.keep_terminal(tab.id, on);
+                    }
+                    return;
+                }
                 _ => {}
             }
         }

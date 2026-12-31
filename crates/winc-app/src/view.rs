@@ -54,6 +54,10 @@ mod tooltip;
 mod workspace;
 
 use card::{blend_card, draw_card_ghost, draw_moving_card, draw_pop_in};
+use controls::{
+    ButtonRole, action_colours, draw_action_button, draw_busy_pill, draw_button, draw_check_option,
+    draw_progress_button, draw_search_options, draw_toggle, fitted_button_w,
+};
 use drag::{draw_commit_drag, draw_file_drop, draw_move_card, draw_tab_drag, draw_tree_drag};
 pub(crate) use editor::{MinimapCache, RulerCache, WordCache};
 use fields::*;
@@ -887,159 +891,6 @@ fn center(rect: Rect) -> (f32, f32) {
     (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
 }
 
-/// 对话框、提示框底部按钮的种类。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ButtonRole {
-    /// 主按钮：强调色实底、白色文字，按回车等同于点击该按钮。
-    Primary,
-    /// 默认的危险主按钮（如「移到废纸篓」「删除分支」）：实心错误色配亮字。
-    PrimaryDestructive,
-    /// 其他按钮：浅灰底。
-    Normal,
-    /// 非默认的危险操作（如「不保存」）：浅灰底，文字用错误色。
-    Destructive,
-}
-
-/// 按文字定宽的对话框、提示框按钮的宽度（逻辑像素）：文字（字号 `size`）加两边的留白，不窄于
-/// [`DIALOG_BUTTON_W`]。
-fn fitted_button_w(frame: &mut Frame<'_>, size: f32, text: &str) -> f32 {
-    (frame.measure(Font::ui(size), text) + 2.0 * DIALOG_BUTTON_PAD).max(DIALOG_BUTTON_W)
-}
-
-/// 绘制对话框、提示框底部的一个按钮，文字居中。
-///
-/// `enabled` 为假时按钮不响应悬停。主按钮不可用时改为灰底淡字，而不用减淡的强调色填充：
-/// 减淡后的强调色与可用状态不易区分。
-fn draw_action_button(
-    app: &App,
-    frame: &mut Frame<'_>,
-    rect: Rect,
-    text: &str,
-    role: ButtonRole,
-    enabled: bool,
-    hovered: bool,
-) {
-    let (fill, color) = action_colours(&app.palette, role, enabled, hovered);
-    frame.rounded(rect, RADIUS_ROW, fill);
-    let w = frame.measure(Font::ui(app.fonts.ui), text);
-    let at = (center(rect).0 - w / 2.0).round();
-    ui_text(frame, app, at, rect, text, color, rect);
-}
-
-fn action_colours(p: &Palette, role: ButtonRole, enabled: bool, hovered: bool) -> (Color, Color) {
-    let hovered = enabled && hovered;
-    match (role, enabled, hovered) {
-        (_, false, _) => (p.hover, p.text_dim),
-        (ButtonRole::Primary, true, false) => (p.accent_fill, p.text_on_accent),
-        (ButtonRole::Primary, true, true) => (p.accent_fill.alpha(0.85), p.text_on_accent),
-        (ButtonRole::PrimaryDestructive, true, _) => (p.danger_fill(hovered), p.text_on_accent),
-        (ButtonRole::Normal, true, false) => (p.hover, p.text),
-        (ButtonRole::Normal, true, true) => (p.selected_inactive, p.text),
-        (ButtonRole::Destructive, true, false) => (p.hover, p.error),
-        (ButtonRole::Destructive, true, true) => (p.selected_inactive, p.error),
-    }
-}
-
-/// 绘制显示进度的主按钮，文字居中：灰底上从左向右铺强调色，宽度占按钮的 `fraction`（0 到 1）。
-///
-/// 强调色上的文字用白色，其余部分用正文色，文字跨过进度的边界时两侧各自清晰。进行中的按钮不可按，
-/// 不响应悬停。
-fn draw_progress_button(app: &App, frame: &mut Frame<'_>, rect: Rect, text: &str, fraction: f32) {
-    let p = &*app.palette;
-    frame.rounded(rect, RADIUS_ROW, p.hover);
-    let split = (rect.x + rect.w * fraction.clamp(0.0, 1.0)).round();
-    let filled = Rect::new(rect.x, rect.y, split - rect.x, rect.h);
-    let rest = Rect::new(split, rect.y, rect.right() - split, rect.h);
-    frame.rect_clipped(rect, RADIUS_ROW, p.accent_fill, filled);
-    let w = frame.measure(Font::ui(app.fonts.ui), text);
-    let at = (center(rect).0 - w / 2.0).round();
-    ui_text(frame, app, at, rect, text, p.text_on_accent, filled);
-    ui_text(frame, app, at, rect, text, p.text, rest);
-}
-
-/// 在 `row` 中绘制一行勾选项，返回名称右端的 x 坐标。
-///
-/// 勾选框的左边与 `row` 的左边对齐，名称跟在勾选框之后。
-fn draw_check_option(app: &App, frame: &mut Frame<'_>, row: Rect, text: &str, on: bool) -> f32 {
-    let p = &*app.palette;
-    let at = (row.x + 6.0, row.y + row.h / 2.0);
-    let state = on.then_some(true);
-    icons::checkbox(
-        frame,
-        at,
-        state,
-        p.accent,
-        p.text_dim,
-        p.text_on_accent,
-        row,
-    );
-    ui_text(frame, app, row.x + 20.0, row, text, p.text, row)
-}
-
-/// 绘制按钮底色：按下（`on`）时用中性的选中色，悬停时再叠加一层浅色；超出 `clip` 的部分不绘制。
-fn draw_button(
-    frame: &mut Frame<'_>,
-    p: &Palette,
-    rect: Rect,
-    clip: Rect,
-    hovered: bool,
-    on: bool,
-) {
-    if on {
-        frame.rect_clipped(rect, RADIUS_ROW, p.selected_inactive, clip);
-    }
-    if hovered {
-        frame.rect_clipped(rect, RADIUS_ROW, p.hover, clip);
-    }
-}
-
-/// 绘制选项开关（`Aa`、`ab`、`.*`）的底色：打开时用淡强调色，悬停时再叠加一层浅色。
-fn draw_toggle(
-    frame: &mut Frame<'_>,
-    p: &Palette,
-    rect: Rect,
-    clip: Rect,
-    hovered: bool,
-    on: bool,
-) {
-    if on {
-        frame.rect_clipped(rect, RADIUS_ROW, p.selected, clip);
-    }
-    draw_button(frame, p, rect, clip, hovered, false);
-}
-
-/// 绘制查找选项的三个开关：区分大小写 `Aa`、全字匹配 `ab`、正则 `.*`。
-///
-/// 查找条和搜索面板共用这一控件。`toggles` 的每一项依次为：位置、是否开启、鼠标是否悬停。
-fn draw_search_options(
-    app: &App,
-    frame: &mut Frame<'_>,
-    toggles: [(Rect, bool, bool); 3],
-    clip: Rect,
-) {
-    let p = &*app.palette;
-
-    for (i, (rect, on, hovered)) in toggles.into_iter().enumerate() {
-        draw_toggle(frame, p, rect, clip, hovered, on);
-        let color = if on { p.accent } else { p.text_muted };
-        let (cx, cy) = center(rect);
-
-        match i {
-            0 => {
-                let w = frame.measure(Font::ui(app.fonts.ui_small), "Aa");
-                ui_text_small(frame, app, cx - w / 2.0, rect, "Aa", color, clip);
-            }
-            1 => {
-                let w = frame.measure(Font::ui(app.fonts.ui_small), "ab");
-                let raised = Rect::new(rect.x, rect.y - 2.0, rect.w, rect.h);
-                ui_text_small(frame, app, cx - w / 2.0, raised, "ab", color, clip);
-                icons::word_bracket(frame, (cx, cy + 6.0), 13.0, color, clip);
-            }
-            _ => icons::regex(frame, (cx, cy), color, clip),
-        }
-    }
-}
-
 /// 绘制浮动卡片：柔和阴影、细边框和圆角底色。
 ///
 /// `background` 必须不透明：卡片覆盖的区域不绘制阴影和边框，二者只显示在卡片外侧。
@@ -1051,23 +902,6 @@ fn draw_card(frame: &mut Frame<'_>, p: &Palette, rect: Rect, radius: f32, backgr
     debug_assert!(background.a >= 1.0, "卡片的底色要不透明");
     draw_card_frame(frame, p, rect, radius);
     frame.rounded(rect, radius, background);
-}
-
-/// 绘制带旋转图标的进行中按钮（如「正在下载…」「正在克隆…」）。
-fn draw_busy_pill(app: &App, frame: &mut Frame<'_>, rect: Rect, label: &str) {
-    let p = &*app.palette;
-    let text = ellipsize(frame, label, app.fonts.ui, (rect.w - 28.0).max(0.0));
-    frame.rounded(rect, RADIUS_ROW, p.accent.alpha(0.12));
-    let tw = frame.measure(Font::ui(app.fonts.ui), &text);
-    let start = (center(rect).0 - (18.0 + tw) / 2.0).max(rect.x + 8.0);
-    icons::refresh_turned(
-        frame,
-        (start + 6.0, center(rect).1),
-        icons::spin_turn(),
-        p.accent,
-        rect,
-    );
-    ui_text(frame, app, start + 18.0, rect, &text, p.accent, rect);
 }
 
 /// 用 1 逻辑像素描边绘制预合成好的卡片细边框（不铺底、不与圆角底色叠加）。
@@ -1089,6 +923,78 @@ fn draw_card_frame(frame: &mut Frame<'_>, p: &Palette, rect: Rect, radius: f32) 
         radius + 0.5,
         rect.inset(-2.0, -2.0),
     );
+}
+
+/// 绘制段落 `paragraph` 的折行片段 `slice`，将其中与 `urls` 相交的部分用强调色绘制为链接，
+/// 并将链接命中矩形记录到 `links`。返回绘制结束时的 x 坐标。
+#[allow(clippy::too_many_arguments)]
+pub(in crate::view) fn draw_text_with_links(
+    frame: &mut Frame<'_>,
+    app: &App,
+    size: f32,
+    mut x: f32,
+    row: Rect,
+    clip: Rect,
+    paragraph: &str,
+    slice: std::ops::Range<usize>,
+    urls: &[std::ops::Range<usize>],
+    color: Color,
+    links: &mut Vec<(Rect, String)>,
+) -> f32 {
+    let draw_seg = |frame: &mut Frame<'_>, x: f32, text: &str, color: Color| {
+        if size == app.fonts.ui {
+            ui_text(frame, app, x, row, text, color, clip)
+        } else {
+            ui_text_small(frame, app, x, row, text, color, clip)
+        }
+    };
+    let mut pos = slice.start;
+    for url in urls {
+        if url.end <= pos {
+            continue;
+        }
+        if url.start >= slice.end {
+            break;
+        }
+        let seg_start = url.start.max(slice.start);
+        let seg_end = url.end.min(slice.end);
+        if pos < seg_start {
+            x = draw_seg(frame, x, &paragraph[pos..seg_start], color);
+        }
+        let text = &paragraph[seg_start..seg_end];
+        let full = &paragraph[url.clone()];
+        let next_x = draw_seg(frame, x, text, app.palette.accent);
+        let hit = Rect::new(x, row.y, (next_x - x).max(0.0), row.h).intersect(clip);
+        if hit.w > 0.0 && hit.h > 0.0 {
+            links.push((hit, full.to_owned()));
+        }
+        x = next_x;
+        pos = seg_end;
+    }
+    if pos < slice.end {
+        x = draw_seg(frame, x, &paragraph[pos..slice.end], color);
+    }
+    x
+}
+
+/// 为 `links` 中鼠标悬停的网址（含折行后的全部片段）画下划线。
+pub(in crate::view) fn underline_hovered_link(
+    frame: &mut Frame<'_>,
+    app: &App,
+    size: f32,
+    clip: Rect,
+    links: &[(Rect, String)],
+) {
+    let (mx, my) = app.mouse();
+    let Some((_, hovered)) = links.iter().find(|(r, _)| r.contains(mx, my)) else {
+        return;
+    };
+    for (r, url) in links {
+        if url == hovered {
+            let y = r.y + (r.h + size) * 0.5 - 1.0;
+            frame.rect_clipped(Rect::new(r.x, y, r.w, 1.0), 0.0, app.palette.accent, clip);
+        }
+    }
 }
 
 /// 绘制浮在预览内容上的工具栏或卡片 `rect`（含细边框）：阴影、底色和细边框，裁剪到 `clip`；

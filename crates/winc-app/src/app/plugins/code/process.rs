@@ -119,7 +119,7 @@ impl Process {
         &mut self,
         pages: &super::super::pages::PluginPages,
         grants: &[Permission],
-        roots: (Option<&Path>, Option<&Path>),
+        roots: scope::WorkspaceRoots<'_>,
         now: Instant,
     ) -> Option<Instant> {
         for _ in 0..BATCH {
@@ -1075,7 +1075,7 @@ impl App {
         if !self.code_allowed(plugin, "winc/openFile", received) {
             return;
         }
-        match self.code_file_root(plugin) {
+        match self.code_file_root_for(plugin, &path) {
             Err((_, reason)) => return self.code_log(plugin, &reason),
             Ok(Some(root)) => {
                 return self.code_open_scoped(plugin, root, path, (line, column), how, bound);

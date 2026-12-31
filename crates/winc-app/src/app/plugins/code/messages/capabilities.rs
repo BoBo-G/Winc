@@ -374,7 +374,7 @@ pub(in crate::app::plugins::code) fn capabilities() -> Json {
                 ),
                 (
                     "box",
-                    "id direction gap children style selected maxHeight anchor grow align activate backdrop click drop reveal open float",
+                    "id direction gap children style selected maxHeight anchor grow align activate backdrop click drop reveal open float scroll",
                 ),
                 (
                     "tabs",
@@ -493,7 +493,7 @@ pub(in crate::app::plugins::code) fn capabilities() -> Json {
                 ),
                 (
                     "winc/appearanceChanged",
-                    "dark colors font.family font.weight font.size font.lineHeight",
+                    "dark colors font.family font.weight font.size font.lineHeight page.lineHeight page.codeSize page.codeLine",
                 ),
                 ("winc/pageResized", "page tab width height"),
                 (

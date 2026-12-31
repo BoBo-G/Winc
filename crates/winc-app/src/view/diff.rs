@@ -561,11 +561,7 @@ fn draw_body(
     let mut lsp_hits = Vec::new();
     // 播放移动动画的光标在行都画完之后绘制，这里只记录目标。
     let mut sliding = None;
-    let diag_doc = view.new.path.as_deref().and_then(|path| {
-        app.editor.documents.iter().position(|d| {
-            d.diff.is_none() && d.path.as_deref() == Some(path) && d.has_diagnostics()
-        })
-    });
+    let source_docs = [LEFT, RIGHT].map(|side| app.diff_shown_index(view, side));
     let brace = code_fold::matching_brace(view, edit);
     let hover_link = app.editor.active().and_then(|doc| {
         app.pointer
@@ -626,6 +622,8 @@ fn draw_body(
     });
     let mut chars: Vec<char> = Vec::with_capacity(256);
     let mut tokens = Vec::with_capacity(32);
+    let mut merged_tokens = Vec::with_capacity(32);
+    let mut faded = Vec::new();
     let mut number = String::new();
     let view_wrap = [LEFT, RIGHT].map(|side| view.wrap(side));
 
@@ -801,6 +799,26 @@ fn draw_body(
             text_side
                 .highlighter
                 .tokens(&text_side.text, line, &mut tokens);
+            faded.clear();
+            if let Some(doc) = source_docs[side].map(|i| &app.editor.documents[i]) {
+                app.overlay_highlight_line(
+                    doc,
+                    line,
+                    0,
+                    chars.len(),
+                    &mut tokens,
+                    &mut merged_tokens,
+                );
+                if doc.lsp_attached() || doc.has_diagnostics() {
+                    super::editor::collect_faded_columns(
+                        doc,
+                        line,
+                        line_start,
+                        chars.len(),
+                        &mut faded,
+                    );
+                }
+            }
         }
         // 段内的制表位从缩进处起算，文字与所有标记共用同一张位置表。
         let part = part.min(breaks.rows() - 1);
@@ -1027,7 +1045,7 @@ fn draw_body(
 
         let style = super::editor::LineStyle {
             tokens: &tokens,
-            faded: &[],
+            faded: &faded,
             brackets: &[],
         };
         super::editor::draw_glyph_run(
@@ -1040,11 +1058,11 @@ fn draw_body(
             clip,
         );
 
-        // 未暂存差异的工作树一侧复用当前文件的诊断标记与悬停命中范围（并排右侧，单栏新增及上下文行）。
-        if side == RIGHT
-            && let Some(doc_idx) = diag_doc
+        // 可编辑且版本一致的一侧复用源文档的诊断标记、删除线与悬停命中范围。
+        if let Some(source) = source_docs[side]
+            .map(|i| &app.editor.documents[i])
+            .filter(|doc| doc.has_diagnostics())
         {
-            let source = &app.editor.documents[doc_idx];
             let line_end = line_start + chars.len();
             for (nth, (diag_range, diagnostic)) in source.diagnostics(line..line + 1).enumerate() {
                 let start = diag_range.start.max(line_start);
@@ -1059,12 +1077,31 @@ fn draw_body(
                 if !visible {
                     continue;
                 }
-                let a = at(c0.max(range.start));
-                let b = at(c1.min(range.end)).max(a + CURLY_STEP);
+                let strike_from = c0.max(range.start);
+                let strike_to = c1.min(range.end);
+                let a = at(strike_from);
+                let b = at(strike_to).max(a + CURLY_STEP);
                 let left = a.max(pane.text.x);
                 let right = b.min(pane.text.right());
                 if left >= right || y >= pane.text.bottom() || y + lh <= pane.text.y {
                     continue;
+                }
+                if diagnostic.tags.deprecated && strike_from < strike_to {
+                    super::editor::draw_token_strike(
+                        p,
+                        &tokens,
+                        strike_from..strike_to,
+                        |col_a, col_b, color| {
+                            let rect = super::editor::strike_rect(
+                                at(col_a),
+                                at(col_b),
+                                baseline,
+                                app.metrics.mono.x_height,
+                                frame.scale(),
+                            );
+                            frame.rect_clipped(rect, 0.0, color, clip);
+                        },
+                    );
                 }
                 let severe = !matches!(
                     diagnostic.severity,

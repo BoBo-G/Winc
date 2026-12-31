@@ -71,9 +71,9 @@ impl App {
         let removed = match (self.trash)(&resolved.path) {
             Err(error) if !winc_backend::fs::is_absent(&error) => {
                 resolved.check_version(key)?;
-                let root = self.editor.root().ok_or_else(host::lost)?;
+                let root = self.workspace_root_for(key).ok_or_else(host::denied)?;
                 let access = winc_backend::fs::FileAccess {
-                    root: Some(root),
+                    root: Some(&root),
                     limit: usize::MAX,
                     session: None,
                     deadline: Instant::now() + host::FILE_TIMEOUT,

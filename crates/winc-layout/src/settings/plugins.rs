@@ -19,8 +19,6 @@ pub use split::{
 };
 pub use split::{InstalledDetailTab, MarketDetailTab, PluginSplit, PluginTab};
 
-/// 搜索结果中插件设置项的缩进。
-pub const PLUGIN_SETTING_INDENT: f32 = 12.0;
 /// 插件多选设置中一列勾选框的宽度。
 const PLUGIN_CHECKS_W: f32 = 200.0;
 /// 插件多选设置中每个勾选框所占的高度。
@@ -667,13 +665,15 @@ impl Listed {
             ..row
         };
         let control = control_rect(setting, base, editing);
+        let mut text_height = |text: &str| {
+            let (_, room) = setting_text_column(setting, row, control, searching);
+            let mut measure = |line: &str| measure(line, SettingsText::Description);
+            described_height(setting, text, room, &mut measure)
+        };
         match setting {
             Setting::FormatOnSave => {
                 let text = self.format_on_save_note.as_deref().filter(|_| described)?;
-                let room = description_room(row, control);
-                let mut measure = |line: &str| measure(line, SettingsText::Description);
-                let lines = description_lines(setting, text, room, &mut measure).len();
-                Some(SETTINGS_ROW_TALL + lines.saturating_sub(1) as f32 * SETTINGS_DESC_LINE)
+                Some(text_height(text))
             }
             Setting::Plugin(index) => {
                 let text = self.plugin_details.get(index).map_or("", String::as_str);
@@ -731,26 +731,17 @@ impl Listed {
                 )
             }
             Setting::PluginRequired(..) => self.plugin_required_height(setting, row, measure),
-            Setting::PluginValue(.., page) => {
+            Setting::PluginValue(..) => {
                 let value = self.plugin_value(setting)?;
                 let checks = match value.checks {
                     0 => 0.0,
                     count => count as f32 * PLUGIN_CHECK_H + PLUGIN_CHECKS_TOP * 2.0,
                 };
-                let text = &value.description;
-                if text.is_empty() {
-                    return Some(SETTINGS_ROW.max(checks));
-                }
-                let indent = if searching && page == SettingsPage::Plugins {
-                    PLUGIN_SETTING_INDENT
+                let text_h = if value.description.is_empty() {
+                    SETTINGS_ROW
                 } else {
-                    0.0
+                    text_height(&value.description)
                 };
-                let room = (description_room(row, control) - indent).max(0.0);
-                let lines =
-                    crate::wrap_text(text, room, |line| measure(line, SettingsText::Description));
-                let text_h =
-                    SETTINGS_ROW_TALL + lines.len().saturating_sub(1) as f32 * SETTINGS_DESC_LINE;
                 Some(text_h.max(checks))
             }
             Setting::PluginRememberedEmpty(_) | Setting::PluginRememberedValue(..) => {

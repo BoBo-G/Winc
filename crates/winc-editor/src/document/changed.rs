@@ -1,4 +1,19 @@
-//! 文本整体替换前后的差异：只比较两端相同的字节，找出改动涉及的行。
+//! 文本和行内标记的差异：去掉相同的首尾，找出改动涉及的行。
+
+/// 依次返回两份有序标记去掉相同首尾后的部分，包括消失的旧标记和新增的标记。
+pub(super) fn changed_items<'a, T: PartialEq>(
+    old: &'a [T],
+    new: &'a [T],
+) -> impl Iterator<Item = &'a T> {
+    let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let (old, new) = (&old[head..], &new[head..]);
+    let tail = (old.iter().rev().zip(new.iter().rev()))
+        .take_while(|(a, b)| a == b)
+        .count();
+    old[..old.len() - tail]
+        .iter()
+        .chain(&new[..new.len() - tail])
+}
 
 /// 返回 `old` 改为 `new` 时涉及的行 `(head, old_end, new_end)`。
 ///

@@ -53,8 +53,10 @@ pub(crate) enum ScrollTarget {
     Results,
     /// 文件树。
     Tree,
-    /// 日志的详情一栏。
+    /// 日志的详情一栏（拆分后为改动的文件列表区）。
     LogDetails,
+    /// 日志详情栏底部的「提交信息」抽屉正文。
+    LogCommitInfo,
     /// 日志左侧的分支面板。
     LogBranches,
     /// 日志最左侧竖向工具栏。
@@ -177,7 +179,7 @@ impl App {
             return if parts.rail.contains(x, y) {
                 ScrollTarget::LogRail
             } else if parts.details.contains(x, y) {
-                ScrollTarget::LogDetails
+                self.log_details_scroll_target(parts.details, x, y)
             } else if parts.branches.contains(x, y) {
                 ScrollTarget::LogBranches
             } else if parts.list.contains(x, y) {
@@ -247,7 +249,7 @@ impl App {
         } else if self.log_active() && self.log_parts().rail.contains(x, y) {
             ScrollTarget::LogRail
         } else if self.log_active() && self.log_parts().details.contains(x, y) {
-            ScrollTarget::LogDetails
+            self.log_details_scroll_target(self.log_parts().details, x, y)
         } else if self.log_active() && self.log_parts().branches.contains(x, y) {
             ScrollTarget::LogBranches
         } else if self
@@ -424,6 +426,7 @@ impl App {
             | ScrollTarget::Problems
             | ScrollTarget::Results
             | ScrollTarget::LogDetails
+            | ScrollTarget::LogCommitInfo
             | ScrollTarget::LogBranches
             | ScrollTarget::LogRail
             | ScrollTarget::LogFiles => self.scroll_pane_by(target, dy),
@@ -473,6 +476,7 @@ impl App {
                 let view = self.log_view();
                 view.map(|view| view.details_scroll)
             }
+            ScrollTarget::LogCommitInfo => Some(self.git.log.commit_info_scroll),
             ScrollTarget::LogBranches => Some(self.git.log.branches_scroll),
             ScrollTarget::LogRail => Some(self.git.log.rail_scroll),
             ScrollTarget::LogFiles => Some(self.git.log.files.scroll),
@@ -508,6 +512,7 @@ impl App {
                 tree_max_scroll(self.layout.tree, rows)
             }
             ScrollTarget::LogDetails => self.git.log.details_max,
+            ScrollTarget::LogCommitInfo => self.git.log.commit_info_max,
             ScrollTarget::LogBranches => self.git.log.branches_max,
             ScrollTarget::LogRail => self.git.log.rail_max,
             ScrollTarget::LogFiles => self.git.log.files.max,
@@ -553,12 +558,30 @@ impl App {
                     view.details_scroll = scroll;
                 }
             }
+            ScrollTarget::LogCommitInfo => self.git.log.commit_info_scroll = scroll,
             ScrollTarget::LogBranches => self.git.log.branches_scroll = scroll,
             ScrollTarget::LogRail => self.git.log.rail_scroll = scroll,
             ScrollTarget::LogFiles => self.git.log.files.scroll = scroll,
             ScrollTarget::Markdown => self.preview.markdown.set_scroll(scroll),
             ScrollTarget::Pdf => self.preview.pdf.scroll = scroll,
             _ => {}
+        }
+    }
+
+    /// 返回日志详情区 (`x`, `y`) 处应响应滚轮的目标：单提交模式下落在提交信息正文区时滚动抽屉，
+    /// 否则滚动文件列表或比较详情。
+    fn log_details_scroll_target(
+        &self,
+        details: cpui_render::Rect,
+        x: f32,
+        y: f32,
+    ) -> ScrollTarget {
+        if self.log_view().is_some_and(|v| v.compare.is_none())
+            && self.log_details_split(details).2.contains(x, y)
+        {
+            ScrollTarget::LogCommitInfo
+        } else {
+            ScrollTarget::LogDetails
         }
     }
 }

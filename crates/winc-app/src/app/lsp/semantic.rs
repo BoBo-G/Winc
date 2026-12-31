@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use ropey::Rope;
 use winc_core::text::MAX_LINE_CHARS;
 use winc_editor::ByteEdit;
+use winc_editor::diff_view::{DiffView, RIGHT, SideRow};
 use winc_lsp::{
     InteractiveRequest, Position, PositionEncoding, Request, SemanticOptions, SemanticTokens,
 };
@@ -57,7 +58,27 @@ struct Cache {
 }
 
 /// 一次换算的结果，键为标记的版本和文档的版本。
-type ShiftMemo = ((u64, u64), Option<Shift>);
+type ShiftMemo = ((u64, u64), Option<LineShift>);
+
+/// 单行未换行修改的字符级信息，供当前行在等待新语义标记期间就地调整范围。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InlineShift {
+    /// 编辑在行内的起始字符列。
+    start: usize,
+    /// 编辑前在行内的结束字符列。
+    old_end: usize,
+    /// 编辑后在行内的结束字符列。
+    new_end: usize,
+    /// 新插入的字符是否全部为标识符字符（字母、数字或下划线）。
+    word_insert: bool,
+}
+
+/// 语义缓存换算结果：在通用行级 [`Shift`] 之外保留单行行内编辑信息。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LineShift {
+    shift: Shift,
+    inline: Option<InlineShift>,
+}
 
 /// 文档上独立保存的全文和可见范围结果。
 #[derive(Default)]
@@ -97,16 +118,22 @@ impl DocumentTokens {
 
     /// 返回 `cache` 的版本之后文档经过的修改，多处修改取覆盖各处的范围；改动日志不足以换算时
     /// 返回 `None`。
-    fn shift(&self, cache: &Cache, doc: &Document) -> Option<Shift> {
+    fn shift(&self, cache: &Cache, doc: &Document) -> Option<LineShift> {
         let key = (cache.revision, doc.revision);
         if let Some((seen, shift)) = self.shift.get()
             && seen == key
         {
             return shift;
         }
-        let shift = doc
-            .byte_span_since(cache.revision)
-            .and_then(|edit| Shift::new(doc.text().rope()?, &edit, cache.lines));
+        let shift = (|| {
+            let rope = doc.text().rope()?;
+            let edit = doc.byte_span_since(cache.revision)?;
+            let shift = Shift::new(rope, &edit, cache.lines)?;
+            let inline = (shift.first == shift.last && shift.delta == 0)
+                .then(|| inline_shift(rope, shift.first, doc.char_span_since(cache.revision)?))
+                .flatten();
+            Some(LineShift { shift, inline })
+        })();
         self.shift.set(Some((key, shift)));
         shift
     }
@@ -215,20 +242,152 @@ pub(crate) struct SemanticResult {
     delta: bool,
 }
 
+/// 当前应调度语义标记的目标服务器、能力、文档版本和可见行范围。
+struct SemanticTarget {
+    key: ServerKey,
+    full: bool,
+    range: bool,
+    delta: bool,
+    source: (DocumentId, u64),
+    visible: Range<usize>,
+}
+
 impl App {
-    /// 编辑时更新全文请求的计时，滚动时仅请求新的可见范围。
-    pub(super) fn lsp_semantic_tick(&mut self, now: Instant) -> Option<Instant> {
-        // 语义标记只取第一个支持的服务器：各服务器的标记类型表不同，增量依赖同一服务器的结果。
-        let (key, (full, supports_range, delta)) = self.lsp_find(|key, caps| {
+    /// 从差异候选 `(view, side, pos, area)` 中选出首个需要全文请求的语义标记目标；都已有最新
+    /// 全文时回退到首个可用候选。
+    fn pick_diff_semantic_target<'a>(
+        &self,
+        candidates: impl IntoIterator<Item = (&'a DiffView, usize, f64, cpui_render::Rect)>,
+    ) -> Option<SemanticTarget> {
+        let needs_full = |id: DocumentId, rev: u64| {
+            self.lsp
+                .semantic
+                .entries
+                .get(&id)
+                .is_none_or(|e| !e.has_full(rev) || e.stale)
+        };
+        let mut fallback = None;
+        let mut chosen = None;
+        for (view, side, pos, area) in candidates {
+            let Some(doc) = self.diff_shown_document(view, side) else {
+                continue;
+            };
+            let Some((key, caps)) = self.semantic_server_for(doc.id) else {
+                continue;
+            };
+            let pick = (view, side, pos, area, doc.id, doc.revision, key, caps);
+            if needs_full(doc.id, doc.revision) {
+                chosen = Some(pick);
+                break;
+            }
+            if fallback.is_none() {
+                fallback = Some(pick);
+            }
+        }
+        let (view, side, pos, area, id, revision, key, (full, range, delta)) =
+            chosen.or(fallback)?;
+        let visible_rows =
+            f64::from(crate::app::diff::diff_body_height(area, view) / self.fonts.line_height)
+                .max(1.0);
+        let visible = diff_visible_lines(view, side, pos.max(0.0), visible_rows);
+        Some(SemanticTarget {
+            key,
+            full,
+            range,
+            delta,
+            source: (id, revision),
+            visible,
+        })
+    }
+
+    /// 语义标记只取第一个支持的服务器：各服务器的标记类型表不同，增量依赖同一服务器的结果。
+    fn semantic_server_for(&self, id: DocumentId) -> Option<(ServerKey, (bool, bool, bool))> {
+        self.lsp_find_in(id, |key, caps| {
             let options = caps.interactive.semantic.as_ref()?;
             Some((key.clone(), (options.full, options.range, options.delta)))
-        })?;
-        let doc = self.editor.active()?;
-        let source = (doc.id, doc.revision);
-        let first = doc.scroll_line.max(0.0).floor() as usize;
-        let top = doc.line_of_row(first);
-        let bottom = doc.line_of_row(first + self.visible_lines()).max(top);
-        let visible = top..bottom + 1;
+        })
+    }
+
+    /// 解析当前应调度语义标记的目标服务器、能力、文档版本和可见行范围。
+    fn semantic_target(&self) -> Option<SemanticTarget> {
+        let active = self.editor.active()?;
+        if let Some(view) = active.diff.as_deref() {
+            let sides = if view.file_pair.is_some() {
+                let primary = view
+                    .editing
+                    .or_else(|| view.read_caret().map(|(s, _)| s))
+                    .unwrap_or(RIGHT);
+                [Some(primary), Some(1 - primary)]
+            } else {
+                [Some(RIGHT), None]
+            };
+            return self.pick_diff_semantic_target(
+                sides
+                    .into_iter()
+                    .flatten()
+                    .map(|side| (view, side, active.scroll_line, self.layout.editor)),
+            );
+        }
+        if self.combined_active() {
+            let tab = self.combined_tab()?;
+            let starts = self.combined_starts();
+            let len = tab.sections.len();
+            let order = tab
+                .current
+                .into_iter()
+                .filter(|&i| i < len)
+                .chain((0..len).filter(|&i| Some(i) != tab.current));
+            let candidates = order.filter_map(|i| {
+                let crate::app::git::combined::Body::Ready(view) = &tab.sections[i].body else {
+                    return None;
+                };
+                let (area, pos, true) = self.section_frame_in(&starts, i)? else {
+                    return None;
+                };
+                Some((view.as_ref(), RIGHT, pos, area))
+            });
+            return self.pick_diff_semantic_target(candidates);
+        }
+        let (key, (full, range, delta)) = self.semantic_server_for(active.id)?;
+        let first = active.scroll_line.max(0.0).floor() as usize;
+        let top = active.line_of_row(first);
+        let bottom = active.line_of_row(first + self.visible_lines()).max(top);
+        Some(SemanticTarget {
+            key,
+            full,
+            range,
+            delta,
+            source: (active.id, active.revision),
+            visible: top..bottom + 1,
+        })
+    }
+
+    /// `id` 对应的文档当前是否显示在任一窗格的活动标签中（含普通差异和「未提交的更改」）。
+    pub(in crate::app) fn document_displayed(&self, id: DocumentId) -> bool {
+        self.editor
+            .active()
+            .map(|doc| doc.id)
+            .into_iter()
+            .chain(
+                self.editor
+                    .panes
+                    .others
+                    .iter()
+                    .filter_map(|pane| pane.active),
+            )
+            .any(|tab_id| self.tab_displayed_document(tab_id, id).is_some())
+    }
+
+    /// 编辑时更新全文请求的计时，滚动时仅请求新的可见范围。
+    pub(super) fn lsp_semantic_tick(&mut self, now: Instant) -> Option<Instant> {
+        let SemanticTarget {
+            key,
+            full,
+            range: supports_range,
+            delta,
+            source,
+            visible,
+        } = self.semantic_target()?;
         let state = &mut self.lsp.semantic;
         let changed = state.source != Some(source);
         if changed || state.visible != visible {
@@ -409,14 +568,7 @@ impl App {
             self.cancel_lsp(Lane::SemanticRange);
         }
 
-        if self.editor.active().is_some_and(|doc| doc.id == result.doc)
-            || self
-                .editor
-                .panes
-                .others
-                .iter()
-                .any(|pane| pane.active == Some(result.doc))
-        {
+        if self.document_displayed(result.doc) {
             self.request_redraw();
         }
     }
@@ -449,6 +601,22 @@ impl App {
         }
     }
 
+    /// 在词法着色 `tokens` 上按顺序叠加语言服务器的语义标记和插件颜色。
+    pub(crate) fn overlay_highlight_line(
+        &self,
+        doc: &Document,
+        line: usize,
+        from: usize,
+        len: usize,
+        tokens: &mut Vec<Token>,
+        merged: &mut Vec<Token>,
+    ) {
+        if doc.lsp_attached() {
+            self.lsp_highlight_line(doc, line, from, len, tokens, merged);
+        }
+        self.plugin_highlight_line(doc, line, (from, len), tokens, merged);
+    }
+
     /// 只查询一条可见行，并覆盖该行词法结果中对应的范围。
     pub(crate) fn lsp_highlight_line(
         &self,
@@ -465,20 +633,39 @@ impl App {
         let Some(cache) = entry.latest(doc.revision) else {
             return;
         };
-        // 新结果到达之前，旧标记按其后的修改平移，修改所在的行使用词法颜色。
-        let (line, limit) = if cache.revision == doc.revision {
-            (line, usize::MAX)
+        // 新结果到达之前，旧标记按其后的修改平移；单行修改按字符调整当前行标记。
+        let (mapped_line, limit, inline) = if cache.revision == doc.revision {
+            (line, usize::MAX, None)
         } else {
-            match entry.shift(cache, doc).and_then(|shift| shift.map(line)) {
-                Some(mapped) => mapped,
-                None => return,
+            let Some(shifted) = entry.shift(cache, doc) else {
+                return;
+            };
+            if line == shifted.shift.first
+                && let Some(inline) = shifted.inline
+            {
+                (line, usize::MAX, Some(inline))
+            } else {
+                let Some((mapped_line, limit)) = shifted.shift.map(line) else {
+                    return;
+                };
+                (mapped_line, limit, None)
             }
         };
-        let start = cache.tokens.partition_point(|token| token.line < line);
-        let end = cache.tokens.partition_point(|token| token.line <= line);
+        let start = cache
+            .tokens
+            .partition_point(|token| token.line < mapped_line);
+        let end = cache
+            .tokens
+            .partition_point(|token| token.line <= mapped_line);
         let row = &cache.tokens[start..end];
-        let row = &row[..row.partition_point(|token| token.token.end <= limit)];
-        overlay(tokens, merged, row, from, len);
+        if let Some(inline) = inline {
+            let mut adjusted = Vec::with_capacity(row.len());
+            adjust_inline_tokens(row, inline, &mut adjusted);
+            overlay(tokens, merged, &adjusted, from, len);
+        } else {
+            let row = &row[..row.partition_point(|token| token.token.end <= limit)];
+            overlay(tokens, merged, row, from, len);
+        }
     }
 
     /// 文档分离时丢弃该文档的标记和增量标识。
@@ -491,6 +678,105 @@ impl App {
             .is_some_and(|source| source.0 == doc)
         {
             self.lsp.semantic.source = None;
+        }
+    }
+}
+
+/// 返回差异 `view` 第 `side` 侧当前视口覆盖的文本行范围（半开区间）。
+fn diff_visible_lines(view: &DiffView, side: usize, pos: f64, visible_rows: f64) -> Range<usize> {
+    let rows = &view.rows[side];
+    if rows.is_empty() {
+        return 0..1;
+    }
+    let last_idx = rows.len() - 1;
+    let start = view.row_under(side, pos, visible_rows, 0.0).min(last_idx);
+    let end = view
+        .row_under(side, pos, visible_rows, visible_rows)
+        .min(last_idx)
+        .max(start);
+    let slice = &rows[start..=end];
+    let line_of = |row: &SideRow| match *row {
+        SideRow::Line { line, .. } => Some(line),
+        SideRow::Fold { .. } => None,
+    };
+    if let (Some(first), Some(last)) = (
+        slice.iter().find_map(line_of),
+        slice.iter().rev().find_map(line_of),
+    ) {
+        return first..last + 1;
+    }
+    match &rows[start] {
+        SideRow::Fold { lines, .. } => lines.start..lines.start + 1,
+        SideRow::Line { line, .. } => *line..*line + 1,
+    }
+}
+
+/// 由单行字符级修改范围构造 [`InlineShift`]。
+fn inline_shift(rope: &Rope, line: usize, chars: ByteEdit) -> Option<InlineShift> {
+    let base = rope.try_line_to_char(line).ok()?;
+    let start = chars.old.start.checked_sub(base)?;
+    let old_end = chars.old.end.checked_sub(base)?;
+    let new_end = chars.new.end.checked_sub(base)?;
+    let word_insert = chars.new.start < chars.new.end
+        && chars.new.end <= rope.len_chars()
+        && rope
+            .slice(chars.new.start..chars.new.end)
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_');
+    Some(InlineShift {
+        start,
+        old_end,
+        new_end,
+        word_insert,
+    })
+}
+
+/// 按单行行内编辑 `inline` 调整该行已有的语义标记：受影响标识符就地伸缩，后续未改动标记
+/// 按字符差值平移，非标识符字符插入时不向其染出语义颜色。
+fn adjust_inline_tokens(row: &[LineToken], inline: InlineShift, out: &mut Vec<LineToken>) {
+    out.clear();
+    let col_delta = inline.new_end as isize - inline.old_end as isize;
+    let pure_insert = inline.old_end == inline.start && inline.new_end > inline.start;
+    let pure_delete = inline.new_end == inline.start;
+    for &item in row {
+        let mut t = item.token;
+        if t.end <= inline.start {
+            if t.end == inline.start && pure_insert && inline.word_insert {
+                t.end = inline.new_end;
+            }
+            out.push(LineToken { token: t, ..item });
+        } else if t.start >= inline.old_end {
+            let (Some(start), Some(end)) = (
+                t.start.checked_add_signed(col_delta),
+                t.end.checked_add_signed(col_delta),
+            ) else {
+                continue;
+            };
+            t.start = start;
+            t.end = end;
+            out.push(LineToken { token: t, ..item });
+        } else if pure_delete || inline.word_insert {
+            let new_start = if inline.start <= t.start {
+                inline.new_end
+            } else {
+                t.start
+            };
+            let new_end = if inline.old_end <= t.end {
+                let Some(end) = t.end.checked_add_signed(col_delta) else {
+                    continue;
+                };
+                end
+            } else {
+                inline.start
+            };
+            if new_start < new_end {
+                t.start = new_start;
+                t.end = new_end;
+                out.push(LineToken { token: t, ..item });
+            }
+        } else if t.start < inline.start {
+            t.end = inline.start;
+            out.push(LineToken { token: t, ..item });
         }
     }
 }
@@ -912,4 +1198,90 @@ fn range_cache_drops_raw_data_while_full_delta_base_applies_edits() {
         )
         .is_none()
     );
+}
+
+#[cfg(test)]
+#[test]
+fn inline_semantic_shift_preserves_and_translates_same_line_tokens() {
+    let tok = |start, end, kind| LineToken {
+        line: 0,
+        token: Token { start, end, kind },
+    };
+    // `<AppEmptyState v-if="loadError" />`
+    let row = [
+        tok(1, 14, TokenKind::Type),      // AppEmptyState
+        tok(21, 30, TokenKind::Variable), // loadError
+    ];
+    let mut out = Vec::new();
+
+    // 在标识符末尾输入两个标识符字符 `11`：组件名延伸，后续 loadError 右移 2 列。
+    adjust_inline_tokens(
+        &row,
+        InlineShift {
+            start: 14,
+            old_end: 14,
+            new_end: 16,
+            word_insert: true,
+        },
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        [
+            tok(1, 16, TokenKind::Type),
+            tok(23, 32, TokenKind::Variable)
+        ]
+    );
+
+    // 删除标识符末尾 1 个字符：组件名缩短，后续 loadError 左移 1 列且保持语义色。
+    adjust_inline_tokens(
+        &row,
+        InlineShift {
+            start: 13,
+            old_end: 14,
+            new_end: 13,
+            word_insert: false,
+        },
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        [
+            tok(1, 13, TokenKind::Type),
+            tok(20, 29, TokenKind::Variable)
+        ]
+    );
+
+    // 在标识符末尾插入非标识符字符（空格）：不向空格染出组件名颜色，后续标记右移 1 列。
+    adjust_inline_tokens(
+        &row,
+        InlineShift {
+            start: 14,
+            old_end: 14,
+            new_end: 15,
+            word_insert: false,
+        },
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        [
+            tok(1, 14, TokenKind::Type),
+            tok(22, 31, TokenKind::Variable)
+        ]
+    );
+
+    // 删除前置中文字符（1 字符）后，按字符列左移后续语义标记。
+    let cjk_row = [tok(3, 12, TokenKind::Variable)];
+    adjust_inline_tokens(
+        &cjk_row,
+        InlineShift {
+            start: 0,
+            old_end: 1,
+            new_end: 0,
+            word_insert: false,
+        },
+        &mut out,
+    );
+    assert_eq!(out, [tok(2, 11, TokenKind::Variable)]);
 }

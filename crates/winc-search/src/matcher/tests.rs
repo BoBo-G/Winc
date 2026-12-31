@@ -29,7 +29,9 @@ fn replacement_expands_backslash_and_dollar_groups() {
         ] {
             let template = Replacement::new(template, "\r\n", &regex);
             assert_eq!(
-                regex.expand_first("Test 2", &template).as_deref(),
+                regex
+                    .expand_at("Test 2", (0, 6), &template, MatchCursor::default())
+                    .as_deref(),
                 Some(expected)
             );
         }
@@ -38,7 +40,9 @@ fn replacement_expands_backslash_and_dollar_groups() {
     let regex = Pattern::new("(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)", false, false).unwrap();
     let template = Replacement::new(r"\10 \9 $10", "\n", &regex);
     assert_eq!(
-        regex.expand_first("abcdefghij", &template).as_deref(),
+        regex
+            .expand_at("abcdefghij", (0, 10), &template, MatchCursor::default())
+            .as_deref(),
         Some("a0 i j")
     );
 }
@@ -49,7 +53,9 @@ fn replacement_distinguishes_missing_and_unmatched_groups() {
         let regex = Pattern::new(pattern, false, false).unwrap();
         let template = Replacement::new(r"<\1><\2><$2>", "\n", &regex);
         assert_eq!(
-            regex.expand_first("b", &template).as_deref(),
+            regex
+                .expand_at("b", (0, 1), &template, MatchCursor::default())
+                .as_deref(),
             Some(r"<><\2><>")
         );
     }
@@ -99,7 +105,7 @@ fn joined_empty_matches_use_document_offsets_without_duplicates() {
         .unwrap()
         .with_empty_matches();
     let mut actual = Vec::new();
-    matcher.scan_joined(&text, &starts, |m| {
+    matcher.scan_joined(&text, &starts, |m, _| {
         actual.push((m.line, m.last, m.range));
         ControlFlow::Continue(())
     });

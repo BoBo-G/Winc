@@ -1239,7 +1239,11 @@ impl App {
     }
 
     /// 同 [`Self::combined_section_frame`]，各段的位置 `starts` 已经算好（逐段查找时只算一次）。
-    fn section_frame_in(&self, starts: &[f64], i: usize) -> Option<(Rect, f64, bool)> {
+    pub(in crate::app) fn section_frame_in(
+        &self,
+        starts: &[f64],
+        i: usize,
+    ) -> Option<(Rect, f64, bool)> {
         let section = self.combined_tab()?.sections.get(i)?;
         let (false, Body::Ready(_)) = (section.folded, &section.body) else {
             return None;

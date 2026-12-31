@@ -242,9 +242,15 @@ impl App {
             workspace.set_unavailable(Vec::new());
             return;
         }
+        let mut chosen = workspace.extra_folders().to_vec();
+        chosen.retain(|folder| workspace.is_chosen(folder));
+        if let Some(session) = self.state.session_for(&project.file) {
+            chosen.extend_from_slice(&session.chosen_folders);
+        }
         for extra in workspace.extra_folders().to_vec() {
             workspace.remove_folder(&extra);
         }
+        workspace.choose_folders(chosen);
         let mut skipped = Vec::new();
         let mut unavailable = Vec::new();
         for (index, folder) in project.extra.iter().enumerate() {

@@ -60,7 +60,7 @@ pub(crate) use git::commit::{
     ActionStrip, COMMIT_ROW, CardState, CommitDrawer, CommitGroup, CommitLabels, CommitName,
     CommitOverflow, CommitParts, CommitRow, CommitRows, CommitScope, CommitSort, CommitTarget,
     DRAWER_TOP, HistoryLine, HistoryTarget, MESSAGE_LINE, MESSAGE_PAD, OtherGroup, OtherRow,
-    OtherRows, PeekView, StashLine, SyncState, WorktreeLine,
+    OtherRows, PUSH_GAP, PeekView, StashLine, SyncState, WorktreeLine,
 };
 pub use hover::Hover;
 #[cfg(test)]
@@ -289,7 +289,7 @@ pub enum UserEvent {
     /// 大文件的主选区已读出。
     PluginLargeSelection(plugins::LargeSelection),
     /// 插件按钮的图标已栅格化。
-    PluginIcons(plugins::IconResult),
+    PluginIcons(Box<plugins::IconResult>),
     /// 后台已读取当前项目中的插件设置。
     ProjectPlugins(Box<plugins::ProjectPlugins>),
     /// 后台已读出用户或项目的片段文件。
@@ -555,7 +555,7 @@ pub enum UserEvent {
     /// 确认框中确认把文字粘贴到指定的终端标签（多行文字，且程序未开启括号粘贴）。
     TerminalPaste(u16, String),
     /// 要粘贴到远端终端标签的图片或文件已在后台传到那台主机：标签，那里的路径或失败的原因。
-    TerminalUploaded(u16, Result<Vec<String>, String>),
+    TerminalUploaded(Result<terminal::upload::Uploaded, String>),
     /// 要粘贴到本机终端标签的图片已在后台存为文件：标签，文件的路径或失败的原因。
     TerminalImageSaved(u16, Result<PathBuf, String>),
     /// 确认框中确认日志中对一个提交的操作（签出该提交、硬重置）。
@@ -622,6 +622,8 @@ pub enum UserEvent {
     FindReplaceConfirmed(Arc<winc_editor::ReplaceConfirmation>),
     /// 用户确认了当前文档的 JSON 排版输出量。
     JsonConfirmed(Arc<editor::editing::JsonConfirmation>),
+    /// Markdown 源码的字间距已在后台算好。
+    MarkdownSpaced,
     /// 大文件的后台断行已完成。
     Wrapped,
     /// 当前文档与剪贴板、已保存的版本的比较已在后台完成。
@@ -837,6 +839,11 @@ enum Drag {
     LogDivider {
         start_x: f32,
         start_width: f32,
+    },
+    /// 拖动日志详情栏中「提交信息」抽屉上沿的分隔线：按下时的纵坐标、抽屉当时的高度。
+    LogCommitInfoDivider {
+        start_y: f32,
+        start_height: f32,
     },
     /// 拖动日志标签中分支面板的右边缘：按下时的横坐标、面板当时的宽度。
     LogBranches {
@@ -1300,6 +1307,7 @@ impl App {
             UserEvent::Replaced => self.poll_replace_all(),
             UserEvent::FindReplaced => self.poll_find_replace(),
             UserEvent::SearchExported => self.poll_search_export(),
+            UserEvent::MarkdownSpaced => self.poll_markdown_spacing(),
             UserEvent::Wrapped => self.poll_wraps(),
             UserEvent::Compared => self.poll_compares(),
             UserEvent::FilesCompared => self.poll_file_compares(),

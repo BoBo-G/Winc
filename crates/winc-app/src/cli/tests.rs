@@ -102,7 +102,10 @@ fn wsl_folder_uses_the_distribution_even_with_a_saved_unc_session() {
             opened.problems.is_empty() && editor.root().is_none(),
             "{dir}"
         );
-        assert!(crate::launch_home(&state, &parsed).is_none(), "{dir}");
+        assert!(
+            crate::launch_home(&state, &parsed, &winc_config::Config::default()).is_none(),
+            "{dir}"
+        );
         let open = remote_open(&parsed.targets).unwrap();
         assert_eq!(open.target.distro(), Some("Ubuntu"), "{dir}");
         assert_eq!(

@@ -146,7 +146,10 @@ impl App {
         let dir = os_bytes(path.parent()?.as_os_str());
         let shell = self.config.terminal_shell.as_deref();
         let shell = shell.filter(|_| default_shell_applies(&dir, windows));
-        let kind = launch_kind(&launch(shell, dir, windows, Integration::Off), windows);
+        let kind = launch_kind(
+            &launch(shell, dir, windows, Integration::Off, false),
+            windows,
+        );
         Some((kind, root))
     }
 

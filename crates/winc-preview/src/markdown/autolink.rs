@@ -5,11 +5,18 @@
 //! `?!.,:*_~`、`'"` 和没配对的 `)` 不计入。遇到中日韩文字和全角标点也为止：中文里常常紧挨着
 //! 写「见 `https://x.dev`。」，句号不计入网址。
 
+use std::ops::Range;
+
 use super::{Inline, Run, Style, is_cjk};
+
+/// 原文中是否含有裸网址的前缀。
+pub(super) fn may_have_url(text: &str) -> bool {
+    text.contains("http") || text.contains("www.")
+}
 
 /// 把 `inline` 里不在链接和行内代码中的裸网址标成链接。
 pub(super) fn autolink(inline: &mut Inline) {
-    if !inline.text.contains("http") && !inline.text.contains("www.") {
+    if !may_have_url(&inline.text) {
         return;
     }
     let mut runs = Vec::with_capacity(inline.runs.len());
@@ -22,9 +29,7 @@ pub(super) fn autolink(inline: &mut Inline) {
             continue;
         }
         let mut at = start;
-        // 同一样式段内共用各前缀的下一个位置，找不到时记为段尾。
-        let mut next = [None; 3];
-        while let Some((from, to)) = find(&inline.text, at, run.end, &mut next) {
+        for (from, to) in urls(&inline.text, start..run.end) {
             let url = &inline.text[from..to];
             let url = if url.starts_with("www.") {
                 format!("http://{url}")
@@ -51,6 +56,16 @@ pub(super) fn autolink(inline: &mut Inline) {
         start = run.end;
     }
     inline.runs = runs;
+}
+
+/// 依次给出一段正文内的裸网址字节范围。同一段内共用各前缀的下一个位置。
+pub(super) fn urls(text: &str, mut range: Range<usize>) -> impl Iterator<Item = (usize, usize)> {
+    let mut next = [None; 3];
+    std::iter::from_fn(move || {
+        let found = find(text, range.start, range.end, &mut next)?;
+        range.start = found.1;
+        Some(found)
+    })
 }
 
 /// 网址末尾不计入的标点；`)` 另按是否配对处理。

@@ -27,6 +27,7 @@ fn frame(position: Option<(f64, f64)>, width: f64, height: f64, scale: f64) -> W
         height,
         scale,
         maximized: false,
+        fullscreen: false,
     }
 }
 

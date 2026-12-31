@@ -64,6 +64,58 @@ fn copy_and_paste_with_several_cursors() {
 }
 
 #[test]
+fn arabic_click_edits_the_displayed_character() {
+    let mut app = blank_app(false);
+    let sample = "Farmer      : علي حسين السيدان";
+    app.editor.open_untitled_with("bidi", sample);
+    app.focus = Focus::Editor;
+    app.window.focused = true;
+    paint(&mut app);
+
+    // 阿拉伯文字的第一个显示格是源文最后一个字母，点其左半边应在全文末尾插入。
+    let x = app.layout.text.x + app.text_pad() + (14.25 * app.metrics.cell);
+    let y = app.layout.text.y + app.fonts.line_height / 2.0;
+    assert_eq!(app.pos_under(x, y), Some(sample.chars().count() - 1));
+    click(&mut app, (x, y));
+    app.run(Command::Insert("!".into()));
+    assert_eq!(text(&app), format!("{sample}!"));
+}
+
+#[test]
+fn markdown_spacing_keeps_clicks_and_copies_on_source_characters() {
+    let mut app = blank_app(false);
+    app.metrics.advance = winc_core::text::Advance::measured(107., 64., 1.);
+    app.editor.set_advance(app.metrics.advance);
+    let tail = format!("\n{}\n{}", "文A".repeat(120), "短行\n".repeat(100));
+    app.editor
+        .open_untitled_with("notes.md", &format!("用AI看PDF文档{tail}"));
+    app.editor.active_mut().unwrap().set_language("notes.md");
+    app.focus = Focus::Editor;
+    app.window.focused = true;
+    app.config.word_wrap = Some(false);
+    app.relayout();
+
+    // 最宽行已滚出视口，开启间距后仍须能横向滚到它的末尾。
+    let width = app.text_max_scroll_x();
+    app.set_active_scroll(60.0);
+    app.settings_set_switch(Setting::MarkdownAutoSpacing, true);
+    assert!(app.text_max_scroll_x() > width);
+    app.set_active_scroll(0.0);
+    paint(&mut app);
+
+    // F 前有三处间距，合计超过半个西文格。漏算间距会在 F 之后插入。
+    let axis = app.metrics.text_x(app.layout.text.x + app.text_pad());
+    let x = axis.x(2 * 107 + 4 * 64 + 40);
+    let y = app.layout.text.y + app.fonts.line_height / 2.;
+    click(&mut app, (x, y));
+    app.run(Command::Insert("X".into()));
+    assert_eq!(text(&app), format!("用AI看PDXF文档{tail}"));
+    app.editor.active_mut().unwrap().selection = Selection::new(0, 8);
+    app.copy(false);
+    assert_eq!(app.clipboard.copied.as_deref(), Some("用AI看PDXF"));
+}
+
+#[test]
 fn wide_click_and_block_caret_use_the_same_boundaries() {
     use winc_core::text::{Advance, Gaps, RowX};
     let mut app = blank_app(false);

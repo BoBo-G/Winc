@@ -15,14 +15,17 @@ impl App {
         self.panels.global.open_only || self.editor.workspace.is_none()
     }
 
-    /// 搜索和计算打开文件的摘要时，排除终端、差异、日志、输出等非文件标签。
+    /// 搜索和计算打开文件的摘要时，排除终端、差异、日志、输出以及未另存为文件的搜索结果页。
     pub(in crate::app::workspace) fn searchable_documents(
         &self,
     ) -> impl Iterator<Item = &Document> {
-        self.editor
-            .documents
-            .iter()
-            .filter(|d| !d.terminal && d.title.is_none() && d.edits_text())
+        let result_editors = &self.panels.global.result_editors;
+        self.editor.documents.iter().filter(move |d| {
+            !d.terminal
+                && d.title.is_none()
+                && d.edits_text()
+                && !(d.path.is_none() && result_editors.contains_key(&d.id))
+        })
     }
 
     /// 有路径的文档只在内容有改动时附带文本；未命名文档始终按内存中的内容搜索。

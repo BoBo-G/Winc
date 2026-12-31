@@ -253,23 +253,9 @@ impl App {
         .ok()
     }
 
-    /// 返回诊断命中对应的文档：普通编辑区为当前文档，未暂存差异中为工作区一侧对应的源文档。
+    /// 返回诊断命中对应的文档：普通编辑区为当前文档，差异中为与显示版本一致的可编辑侧源文档。
     fn lsp_diagnostic_doc(&self, id: DocumentId) -> Option<&winc_editor::Document> {
-        let active = self.editor.active()?;
-        if active.id == id {
-            return Some(active);
-        }
-        let candidate = self.editor.document(id).filter(|doc| doc.diff.is_none())?;
-        let path = candidate.path.as_deref()?;
-        if active.diff.as_deref().and_then(|v| v.new.path.as_deref()) == Some(path) {
-            return Some(candidate);
-        }
-        self.combined_tab().and_then(|tab| {
-            tab.sections
-                .iter()
-                .any(|s| s.path.as_path() == path)
-                .then_some(candidate)
-        })
+        self.tab_displayed_document(self.editor.active()?.id, id)
     }
 
     /// 指针是否在上一帧绘制的指针卡片上，包括卡片与诊断之间的空隙。

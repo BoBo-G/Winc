@@ -47,12 +47,24 @@ if test "$remote_open" = 1; and test -n "$__winc_nonce"; and builtin -q path
     end
 
     set -g __winc_stdin_script (string replace -r '/fish/fish/vendor_conf.d/winc.fish$' '/winc-stdin.sh' -- (status filename))
+    set -g __winc_editor_script (string replace -r '/fish/fish/vendor_conf.d/winc.fish$' '/winc-editor.sh' -- (status filename))
 
     # 解析路径和行列号，通过终端发送打开请求。
     function winc
         if test (count $argv) -eq 0
-            printf '%s\n' 'Usage: winc <path[:line[:col]]|-> ...'
+            printf '%s\n' 'Usage: winc [-w|--wait] <path[:line[:col]]|-> ...'
             return 0
+        end
+        for arg in $argv
+            switch "$arg"
+                case --
+                    break
+                case -w --wait
+                    set -l token "$WINC_EDITOR_NONCE"
+                    test -n "$token"; or set token "$__winc_nonce"
+                    env WINC_EDITOR_NONCE="$token" command sh "$__winc_editor_script" $argv
+                    return $status
+            end
         end
         set -l code 0
         set -l control '[\x00-\x1f\x7f-\x9f]'

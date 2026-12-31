@@ -112,6 +112,19 @@ impl Blocks {
         self.dirty = true;
     }
 
+    /// 块 `id` 的命令行和当前目录。
+    pub fn info(&self, id: u32) -> Option<(&str, &[u8])> {
+        let info = self.infos.get(&id)?;
+        Some((&info.text, &info.cwd))
+    }
+
+    /// 清除各命令的开始时刻和运行时长。
+    pub fn forget_times(&mut self) {
+        for info in self.infos.values_mut() {
+            (info.started, info.duration) = (None, None);
+        }
+    }
+
     /// 当前命令块的命令是否还在运行。
     pub fn running(&self) -> bool {
         let info = self.current.and_then(|id| self.infos.get(&id));

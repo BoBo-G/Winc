@@ -10,8 +10,10 @@ mod notes;
 mod place;
 
 pub(in crate::view) use gutter::{blame_ages, draw_blame_cell};
-pub(in crate::view) use line::draw_inline_blame_tail;
 pub(super) use line::{collect_bracket_colors, supports_bracket_colorization};
+pub(in crate::view) use line::{
+    collect_faded_columns, draw_inline_blame_tail, draw_token_strike, strike_rect,
+};
 
 use cpui_render::Color;
 use winc_config::BracketGuides;
@@ -241,6 +243,11 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
             }
         }
         let renamed = (!show_matches).then(|| app.lsp_rename_marks(doc)).flatten();
+        let lsp_highlights = (!show_matches && renamed.is_none())
+            .then(|| app.lsp_document_highlights(doc))
+            .flatten()
+            .map(|cache| cache.marks.as_slice());
+        let suppress_textual = lsp_highlights.is_some() || app.lsp_highlights_suppress_textual(doc);
         let screen = Screen {
             app,
             doc,
@@ -270,7 +277,9 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
             // 光标所在的词在屏幕上其他位置的出现。查找条打开时只标注查找结果，重命名时只标注
             // 服务器给出的出现，避免两种底色混杂。文件中只有该词本身时不标注。
             renamed,
-            occurrences: occurrences.filter(|_| !show_matches && renamed.is_none()),
+            lsp_highlights,
+            occurrences: occurrences
+                .filter(|_| !show_matches && renamed.is_none() && !suppress_textual),
             brace,
             active_pairs: &active_pairs,
             foldable: &foldable,
@@ -369,6 +378,7 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
         app.hits.merge = merge_hits;
         app.hits.lsp_diagnostics.extend(scratch.lsp_hits);
         app.hits.inlays.extend(scratch.inlay_hits);
+        app.hits.bidi.extend(scratch.bidi_hits);
         if scratch.lsp_actions.is_some() {
             app.hits.lsp_actions = scratch.lsp_actions;
         }
@@ -458,6 +468,8 @@ struct Screen<'a> {
     show_matches: bool,
     /// 就地重命名时该符号在文档中的各处出现；未在重命名时为 `None`。
     renamed: Option<&'a crate::app::lsp::RenameMarks>,
+    /// 语言服务器返回的当前光标处符号的语义引用高亮。
+    lsp_highlights: Option<&'a [crate::app::lsp::HighlightMark]>,
     occurrences: Option<Occurrences>,
     /// 光标旁的括号和与之配对的括号（字符偏移）。
     brace: Option<(usize, usize)>,
@@ -561,6 +573,7 @@ struct Scratch {
     lsp_hits: Vec<crate::app::hits::DiagnosticHit>,
     /// 本帧绘制的内联提示各部分的命中范围。
     inlay_hits: Vec<crate::app::hits::InlayHit>,
+    bidi_hits: Vec<crate::app::hits::BidiHit>,
     /// 逐行复用：本行需淡化的列（相对 `Row::chars`），升序且互不重叠。
     faded: Vec<Range<usize>>,
     /// 逐行复用：本行彩虹括号的列（相对 `Row::chars`）与颜色，按列升序。
@@ -605,6 +618,7 @@ impl Scratch {
             note_hits: Vec::new(),
             lsp_hits: Vec::new(),
             inlay_hits: Vec::new(),
+            bidi_hits: Vec::new(),
             faded: Vec::new(),
             bracket_colors: Vec::new(),
             lsp_actions: None,
@@ -985,7 +999,15 @@ impl Screen<'_> {
             if self.doc.is_wrapping() {
                 draw_wrapped_selection(app, frame, marked, segments, origin_x, &line_y, held);
             } else {
-                draw_selection(app, frame, marked, segments, columns, origin_x, &row_y);
+                draw_selection(
+                    app,
+                    frame,
+                    marked,
+                    segments,
+                    (columns, origin_x),
+                    &row_y,
+                    held,
+                );
             }
         };
         if let Some(selection) = primary {
@@ -1022,6 +1044,10 @@ impl Screen<'_> {
                 .map_or(0..usize::MAX, WrappedLine::shown);
         }
         let axis = self.app.metrics.text_x(self.origin_x);
+        // 双向文字两端的逻辑列并不包围中间的所有可见字符。
+        if self.doc.visual_row(line, self.tab_width).is_some() {
+            return 0..usize::MAX;
+        }
         let col_at = |x: f32| self.doc.col_under(line, axis.units(x), self.tab_width);
         let start = self.doc.text().line_start(line);
         let first = col_at(self.text_rect.x).saturating_sub(1);

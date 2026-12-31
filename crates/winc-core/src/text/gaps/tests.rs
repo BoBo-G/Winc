@@ -12,7 +12,7 @@ fn gapped_cells_place_carets_before_the_gap() {
     let line = text.slice(..);
     let chars: Vec<char> = line.chars().collect();
     // 第 1 列（制表符）之前 2 列，第 3 列（`b`）之前 3 列，行尾 4 列。
-    let gaps = Gaps(&[(1, 2), (3, 3), (4, 4)]);
+    let gaps = Gaps::new(&[(1, 2), (3, 3), (4, 4)]);
     let cells = prefix_cells_gapped(&chars, 4, gaps);
     // `a` 占 0；提示占 1..3，制表符从 3 排到制表位 4；`中` 占 4..6；提示占 6..9，`b` 占 9。
     assert_eq!(cells, [0, 1, 4, 6, 10]);

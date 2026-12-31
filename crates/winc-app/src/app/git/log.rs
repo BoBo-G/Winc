@@ -39,11 +39,12 @@ pub(crate) use branches::{BRANCH_ROW, BranchRow, LogBranchRow, PanelFold, name_m
 pub(crate) use columns::{
     AUTHOR_PAD, AVATAR_W, LogColumn, SUBJECT_MIN, author_fit, log_author_width,
 };
-pub(crate) use details::{FileFolds, LogFileRow, RowName, dirs_open, path_tree_rows};
-pub(crate) use filter::{LogPill, since_label};
-pub(crate) use parts::{
-    DETAILS_FOOTER, LOG_FILE_ROW, LOG_FILTER_GAP, LOG_LIST_PAD, LogParts, details_top, log_parts,
+pub(crate) use details::{
+    FileFolds, INFO_DRAWER_CLOSED, INFO_DRAWER_HEADER, INFO_DRAWER_TOP, LogFileRow, RowName,
+    dirs_open, path_tree_rows,
 };
+pub(crate) use filter::{LogPill, since_label};
+pub(crate) use parts::{LOG_FILE_ROW, LOG_FILTER_GAP, LOG_LIST_PAD, LogParts, log_parts};
 pub(crate) use time::*;
 pub(crate) use tree::LogDiffTree;
 
@@ -126,6 +127,8 @@ pub enum LogTarget {
     CompareTarget,
     /// 分支比较中的「交换两方」。
     CompareSwap,
+    /// 详情标题栏右端的关闭按钮：退出多选或版本比较。
+    CloseCompare,
     /// 详情中折叠着的提交说明下面的「展开」。
     ToggleMessage,
     /// 详情中「所在分支」超出 3 行时的「等另外 N 个」/「收起」。
@@ -161,6 +164,10 @@ pub enum LogTarget {
     BranchesToggle,
     /// 显示、隐藏提交详情栏的按钮：详情并排显示时在右侧标题栏，否则在列表标题栏最右边。
     DetailsToggle,
+    /// 折叠或展开详情栏中的提交信息区，收起时直接显示改动的文件列表。
+    ToggleCommitInfo,
+    /// 拖动详情栏中「提交信息」抽屉上沿的分隔线，双击恢复默认高度。
+    CommitInfoDivider,
     /// 标题栏右边的「⋯」：选择显示哪几列。
     Columns,
     /// 作者一列的左边缘：左右拖动改宽度，双击恢复默认宽度。
@@ -613,6 +620,12 @@ pub(crate) struct LogState {
     pub(in crate::app) branches_motion: Option<(f32, crate::app::Clock)>,
     /// 提交详情栏打开、关闭的过渡：开始时露出的比例与时钟。
     pub(in crate::app) details_motion: Option<(f32, crate::app::Clock)>,
+    /// 详情栏中「提交信息」抽屉展开、收起的过渡：开始时露出的比例与时钟。
+    pub(crate) commit_info_motion: Option<(f32, crate::app::Clock)>,
+    /// 「提交信息」抽屉内的竖直滚动偏移（逻辑像素）。
+    pub commit_info_scroll: f32,
+    /// 「提交信息」抽屉的最大滚动距离（逻辑像素），绘制时按内容高度计算。
+    pub commit_info_max: f32,
     /// 显示「正在读取…」的时刻；选中提交的详情（或比较的文件）正在后台读取时设置。
     ///
     /// 详情通常在数十毫秒内返回，立即显示提示再替换为文件列表会产生一次闪烁。
@@ -763,6 +776,9 @@ impl Default for LogState {
             branch_fold: None,
             branches_motion: None,
             details_motion: None,
+            commit_info_motion: None,
+            commit_info_scroll: 0.0,
+            commit_info_max: 0.0,
             ref_trees: Default::default(),
             branch_rows: Default::default(),
             pills: Default::default(),
@@ -864,6 +880,7 @@ impl App {
             LogTarget::Child(i) => self.press_log_child(i),
             LogTarget::CompareTarget => self.open_compare_target_picker(),
             LogTarget::CompareSwap => self.swap_compared_branches(),
+            LogTarget::CloseCompare => self.clear_log_compare(),
             LogTarget::ToggleMessage => {
                 let oid = (self.log_view())
                     .and_then(|view| view.selected_oid())
@@ -973,6 +990,8 @@ impl App {
             }
             LogTarget::BranchesToggle => self.toggle_log_branches(),
             LogTarget::DetailsToggle => self.toggle_log_details(),
+            LogTarget::ToggleCommitInfo => self.toggle_log_commit_info(),
+            LogTarget::CommitInfoDivider => {}
             // 拖动由 `mouse.rs` 开始处理。
             LogTarget::AuthorEdge | LogTarget::RefsEdge => {}
             LogTarget::Columns => {
@@ -1203,6 +1222,14 @@ impl App {
     /// 是否正在拖动列表与详情之间的分隔线。
     pub(crate) fn log_dividing(&self) -> bool {
         matches!(self.pointer.drag, crate::app::Drag::LogDivider { .. })
+    }
+
+    /// 是否正在拖动详情栏中「提交信息」抽屉上沿的分隔线。
+    pub(crate) fn log_commit_info_dividing(&self) -> bool {
+        matches!(
+            self.pointer.drag,
+            crate::app::Drag::LogCommitInfoDivider { .. }
+        )
     }
 
     /// 是否正在拖动分支面板的右边缘。

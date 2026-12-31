@@ -159,6 +159,8 @@ impl std::fmt::Debug for Program {
 /// 部署所需的全部内容。
 #[derive(Clone, Debug, Default)]
 pub struct Deploy {
+    /// 仅对明确开启压缩的 SSH 目标询问对端是否支持逐帧压缩。
+    pub compression: bool,
     /// 远端的上传目录；空表示 `~/.winc-server`，以 `~/` 开头的相对于远端的主目录。
     pub dir: String,
     /// 各个系统上的服务进程。
@@ -275,7 +277,13 @@ impl Deploy {
                 format!("{system}=@({digest},{})", program.size)
             })
             .collect();
+        let args = if self.compression {
+            "$s.Arguments='--zlib';"
+        } else {
+            ""
+        };
         WINDOWS_SCRIPT
+            .replace("@ARGS@", args)
             .replace("@DIR@", &dir)
             .replace("@PROGRAMS@", &programs.join(";"))
     }
@@ -323,7 +331,7 @@ if($_.Name -ne $p[0]){$i=@(Get-ChildItem -LiteralPath $_.FullName -Force -ErrorA
 }
 Say 'ready'
 $s=New-Object Diagnostics.ProcessStartInfo $bin
-$s.UseShellExecute=$false
+@ARGS@$s.UseShellExecute=$false
 $r=[Diagnostics.Process]::Start($s)
 $r.WaitForExit()
 exit $r.ExitCode
@@ -631,7 +639,7 @@ impl Connection {
             }
             state.link = Some(Arc::clone(&connection.link));
         }
-        match connection.hello(Some(Instant::now() + INSTALL_STALL)) {
+        match connection.hello(Some(Instant::now() + INSTALL_STALL), deploy.compression) {
             Ok(()) => Ok(connection),
             Err(_) if abort.is_aborted() => Err(ConnectError::Aborted),
             // 看守恰在报告启动的同时结束了子进程。
@@ -686,9 +694,14 @@ fn bootstrap(
     report: &dyn Fn(Stage),
 ) -> io::Result<Step> {
     // 远端没有读取（例如登录失败）时写入失败，原因由错误输出说明。
+    let end: &[u8] = if deploy.compression {
+        b" --zlib\n"
+    } else {
+        b"\n"
+    };
     let _ = output
         .write_all(SCRIPT.as_bytes())
-        .and_then(|()| output.write_all(b"\n"))
+        .and_then(|()| output.write_all(end))
         .and_then(|()| output.flush());
     let mut line = read_line(input)?;
     if let Some(probe) = line.as_deref().and_then(|line| line.strip_prefix("os=")) {
@@ -1005,6 +1018,7 @@ mod tests {
 
     fn deploy(dir: &str, digest: &str) -> Deploy {
         Deploy {
+            compression: false,
             dir: dir.to_owned(),
             programs: vec![Program::with_content(
                 "Linux-x86_64".to_owned(),

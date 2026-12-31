@@ -283,6 +283,43 @@ fn replace_in_files_keeps_encoding_and_line_endings() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn kept_prefix_captures_match_preview_and_saved_file() {
+    let dir = scratch("replace-kept-prefix");
+    let path = dir.join("input.txt");
+    let prefix = "a".repeat(25);
+    let long = "b".repeat(180);
+    let original = format!("…{prefix}12 {prefix}34…\r\n名\t56\r\n{long}78");
+    fs::write(&path, &original).unwrap();
+    let mut query = query(r"(?:a{25}|名\t|b{180})\K(\d+)|(\d+)");
+    query.regex = true;
+    let results = search(&dir, &query);
+    let hits = &results.results[0].matches;
+    let preview = results.replace_preview("[$1]").unwrap();
+    // 正文里的省略号和制表符不影响捕获。最后一行缺少前缀时，不把错误分支的 [] 当成结果。
+    let expected = [Some("[12]"), Some("[34]"), Some("[56]"), None];
+    assert_eq!(hits.len(), expected.len());
+    for (hit, expected) in hits.iter().zip(expected) {
+        assert_eq!(
+            preview
+                .apply(&hit.preview, hit.highlight.clone())
+                .as_deref(),
+            expected
+        );
+    }
+    assert_eq!(
+        results
+            .sessions()
+            .replace_in_file(&path, &query, "[$1]", hits),
+        Ok(4)
+    );
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!("…{prefix}[12] {prefix}[34]…\r\n名\t[56]\r\n{long}[78]")
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// 构造一处匹配（测试用）：只有位置，没有预览。
 fn at(line: usize, cols: Range<usize>) -> LineMatch {
     LineMatch {

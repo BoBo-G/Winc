@@ -25,6 +25,37 @@ fn history_tracks_identity_and_unborn_branches() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// 模板的注释不填进信息框，用户手写的同一行必须能随仓库切换恢复并原样提交。
+#[test]
+fn commit_template_comments_never_erase_a_typed_draft() {
+    let Some((mut app, a, b)) = others::two_repositories("git-template-draft", false) else {
+        return;
+    };
+    for (repo, text) in [
+        (&a, "#42\r\n标题\r\n\r\n  # 提示\r\n正文"),
+        (&b, "\u{feff}#42\n"),
+    ] {
+        std::fs::write(repo.join(".git/template"), text).unwrap();
+        git_in(repo, &["config", "commit.template", ".git/template"]);
+    }
+    app.git.commit.set_staging(true);
+    app.run_action(Action::ShowCommit);
+    app.git_refresh();
+    app.poll_git();
+    assert_eq!(app.git.commit.message.text(), "标题\n\n正文");
+    assert!(app.git.commit.message_unwritten());
+
+    app.git.commit.message.set_text("#42");
+    app.git_switch_repository(1);
+    assert_eq!(app.git.commit.message.text(), "");
+    app.git_switch_repository(0);
+    assert_eq!(app.git.commit.message.text(), "#42");
+    app.stage_paths(&[a.join("src/main.rs")], true);
+    app.git_commit();
+    assert_eq!(last_message(&a), "#42");
+    let _ = std::fs::remove_dir_all(a.parent().unwrap());
+}
+
 /// 勾上全部更改并写好提交信息 `message`。
 fn ready_to_commit(app: &mut App, message: &str) {
     let entries = app.git.status.iter().flat_map(|s| &s.entries);

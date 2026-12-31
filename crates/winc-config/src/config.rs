@@ -291,6 +291,8 @@ pub struct Config {
     /// Markdown 预览中比正文宽的表格是否限制在正文宽度以内，默认为否：占用两侧留白。为是时
     /// 单元格在正文宽度内折行，仍放不下的列在表格内横向滚动。
     pub markdown_fit_tables: Option<bool>,
+    /// Markdown 源码中是否在汉字与相邻的英文字母或数字之间显示间距，默认为否。原文不变。
+    pub markdown_auto_spacing: Option<bool>,
     /// 分栏时预览的位置。配置中写作 `markdown.splitPreviewPosition`，取值为 `right`、
     /// `left`、`bottom` 或 `top`，默认为右侧。
     pub split_preview_position: Option<SplitPosition>,

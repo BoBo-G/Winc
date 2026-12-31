@@ -654,6 +654,7 @@ impl App {
         let same = view.details.as_ref().is_some_and(|d| d.matches(commit));
         if !same {
             view.details_scroll = 0.0;
+            self.git.log.commit_info_scroll = 0.0;
         }
         if !same || view.details.as_ref().is_none_or(|d| d.files.is_none()) {
             match view.cached(&key) {

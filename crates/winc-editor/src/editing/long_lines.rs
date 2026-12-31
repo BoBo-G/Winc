@@ -41,7 +41,7 @@ pub(crate) struct WholeLines {
     cols: Mutex<Vec<(ColsKey, LongCols)>>,
     /// 最近读取的文字段（见 [`Document::long_line_span`]），最近使用的排在最后。
     spans: Mutex<Vec<(SpanKey, Arc<LineSpan>)>>,
-    /// 列索引每次延伸或丢弃后加一，见 [`Document::long_lines_epoch`]。
+    /// 展开状态改变、列索引延伸或丢弃后加一，见 [`Document::long_lines_epoch`]。
     epoch: AtomicU64,
 }
 
@@ -118,9 +118,14 @@ pub(crate) struct Limits<'a> {
 
 impl Limits<'_> {
     /// 第 `line` 行的虚拟宽度。
-    pub fn gaps(&self, line: usize) -> winc_core::text::Gaps<'_> {
-        self.inlays
-            .map_or(winc_core::text::Gaps::NONE, |inlays| inlays.gaps(line))
+    pub fn gaps(
+        &self,
+        line: usize,
+        advance: winc_core::text::Advance,
+    ) -> winc_core::text::Gaps<'_> {
+        self.inlays.map_or(winc_core::text::Gaps::NONE, |inlays| {
+            inlays.gaps(line, advance)
+        })
     }
 
     /// 第 `line` 行的上限（字符）。
@@ -280,6 +285,7 @@ impl Document {
             return;
         }
         self.whole.lines.toggle(line);
+        *self.whole.epoch.get_mut() += 1;
         let inlays = Some(&self.inlays);
         self.folds.rewrap(&self.text, line, &self.whole, inlays);
         self.parked
@@ -293,6 +299,7 @@ impl Document {
             return false;
         }
         self.whole.all = all;
+        *self.whole.epoch.get_mut() += 1;
         // 大文件换行时原本就按整行断开。
         if self.is_large() {
             return true;
@@ -303,7 +310,7 @@ impl Document {
         true
     }
 
-    /// 列索引每次延伸或丢弃后变化的计数。
+    /// 超长行的展开状态改变、列索引延伸或丢弃时更新的计数。
     ///
     /// 超长行的宽度在扫描到行尾之前是估计值（见 [`Document::whole_line_cells`]），依赖宽度的
     /// 缓存以该计数为键。

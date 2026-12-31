@@ -11,6 +11,8 @@
 
 #[path = "conpty/api.rs"]
 mod api;
+#[path = "conpty/link.rs"]
+mod link;
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -38,6 +40,8 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use winc_pty::protocol::{RAW_CMD_TAIL, Size};
+
+pub use link::{Listener, Stream, connect, detach};
 
 /// 进程号（Windows 上即进程 ID）。
 ///
@@ -104,6 +108,12 @@ impl Buffer {
     fn lock(&self) -> std::sync::MutexGuard<'_, Pending> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// 不再取走读到的字节，读线程继续读到管道关闭并丢弃它们。
+    fn abandon(&self) {
+        self.lock().abandoned = true;
+        self.room.notify_all();
+    }
 }
 
 /// 等写线程写进伪终端的一段输入。
@@ -113,6 +123,38 @@ struct Outgoing {
     chunk: Mutex<(Option<Vec<u8>>, bool)>,
     /// 放进了一段，或不再写入（元组的第二项）时通知。
     ready: Condvar,
+}
+
+impl Outgoing {
+    fn lock(&self) -> std::sync::MutexGuard<'_, (Option<Vec<u8>>, bool)> {
+        self.chunk.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 把 `buf` 开头最多 [`WRITE_CHUNK`] 个字节交给写线程，返回交出的个数，写完时唤醒事件循环。
+    ///
+    /// # Errors
+    ///
+    /// 上一段还没写完时返回 `io::ErrorKind::WouldBlock`，不再写入时返回
+    /// `io::ErrorKind::BrokenPipe`。
+    fn write(&self, buf: &[u8]) -> io::Result<usize> {
+        let mut chunk = self.lock();
+        match &*chunk {
+            (_, true) => Err(io::ErrorKind::BrokenPipe.into()),
+            (Some(_), false) => Err(io::ErrorKind::WouldBlock.into()),
+            (None, false) => {
+                let n = buf.len().min(WRITE_CHUNK);
+                chunk.0 = Some(buf[..n].to_vec());
+                self.ready.notify_one();
+                Ok(n)
+            }
+        }
+    }
+
+    /// 不再写入，写线程关闭管道后退出。
+    fn close(&self) {
+        self.lock().1 = true;
+        self.ready.notify_one();
+    }
 }
 
 /// 一个伪终端和在其中运行的进程。
@@ -198,8 +240,7 @@ impl Pty {
 
     /// 标签移除后唤醒等候缓冲区腾出空间的读线程，让它继续读到管道关闭。
     pub fn abandon_output(&self) {
-        self.output.lock().abandoned = true;
-        self.output.room.notify_all();
+        self.output.abandon();
     }
 
     /// 把 `buf` 开头最多 [`WRITE_CHUNK`] 个字节交给写线程，返回交出的个数；不等它写完，
@@ -210,17 +251,7 @@ impl Pty {
     /// 上一段还没写完时返回 `io::ErrorKind::WouldBlock`；伪终端已经关了时返回
     /// `io::ErrorKind::BrokenPipe`。
     pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
-        let mut chunk = (self.input.chunk.lock()).unwrap_or_else(PoisonError::into_inner);
-        match &*chunk {
-            (_, true) => Err(io::ErrorKind::BrokenPipe.into()),
-            (Some(_), false) => Err(io::ErrorKind::WouldBlock.into()),
-            (None, false) => {
-                let n = buf.len().min(WRITE_CHUNK);
-                chunk.0 = Some(buf[..n].to_vec());
-                self.input.ready.notify_one();
-                Ok(n)
-            }
-        }
+        self.input.write(buf)
     }
 
     /// 改伪终端的尺寸。
@@ -332,10 +363,7 @@ impl Drop for Pty {
         // 作业的句柄随后关闭：挂断时撤销了限制的，其中剩下的进程继续运行，否则由系统结束。
         self.hang_up();
         // 写线程不再等下一段，随后关闭管道的写入端；读线程读到的不再有人取，直接丢弃。
-        (self.input.chunk.lock())
-            .unwrap_or_else(PoisonError::into_inner)
-            .1 = true;
-        self.input.ready.notify_one();
+        self.input.close();
         self.abandon_output();
     }
 }

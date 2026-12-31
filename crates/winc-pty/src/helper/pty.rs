@@ -1,8 +1,8 @@
 //! 伪终端和子进程：打开伪终端、fork 出 shell、读写、改尺寸、挂断、回收，以及 `poll` 和 SIGCHLD。
 //!
-//! 整个 crate 中 Unix 上只有本模块用到 `unsafe`。辅助进程是单线程的，fork 之后子进程里只调用异步
-//! 信号安全的函数（`setsid`、`ioctl`、`dup2`、`chdir`、`execve`、`write`、`_exit`），要用的字符串
-//! 都在 fork 之前准备好。
+//! 整个 crate 中 Unix 上只有本模块和它的子模块用到 `unsafe`。辅助进程是单线程的，fork 之后
+//! 子进程里只调用异步信号安全的函数（`setsid`、`ioctl`、`dup2`、`chdir`、`execve`、`write`、
+//! `_exit`），要用的字符串都在 fork 之前准备好。
 
 // 伪终端、fork 和信号处理只能调用 libc。
 #![allow(unsafe_code)]
@@ -15,6 +15,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use winc_pty::protocol::Size;
+
+mod link;
+pub use link::{Listener, Stream, connect, detach};
 
 /// 进程号；shell 是会话首进程，进程组号与 shell 的进程号相同。
 pub type Pid = libc::pid_t;

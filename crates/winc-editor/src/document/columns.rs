@@ -341,6 +341,25 @@ impl Document {
         self.refresh_wrap();
     }
 
+    /// 纯 ASCII 文档和大文件直接沿用原有的坐标换算。
+    pub(crate) fn has_non_ascii_text(&self) -> bool {
+        self.text
+            .rope()
+            .is_some_and(|rope| rope.len_chars() != rope.len_bytes())
+    }
+
+    /// 正文未折行时的双向布局。差异视图、列对齐和超长行仍用逻辑坐标。
+    pub fn visual_row(&self, line: usize, tab_width: usize) -> Option<winc_core::text::RowX> {
+        if !self.has_non_ascii_text() || self.column_separator().is_some() {
+            return None;
+        }
+        winc_core::text::RowX::visual_line(
+            self.text.line_content(line).slice(),
+            self.cell_rule(tab_width),
+            self.inlay_gaps(line),
+        )
+    }
+
     /// 返回行内指定列之前的定点位置。
     pub fn col_to_x(&self, line: usize, col: usize, tab_width: usize) -> usize {
         self.col_to_x_with(

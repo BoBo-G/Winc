@@ -5,12 +5,14 @@
 //! [`kind::CHUNK`]；不同请求的帧可以交错。载荷由定长整数和带 `u32` 长度
 //! 前缀的字节串顺序排列而成，没有自描述的结构，双方按类型约定的顺序读写。
 
+mod compression;
 #[cfg(test)]
 mod tests;
 
 use std::io::{self, Read, Write};
 
 use crate::fs::{Kind, Metadata, Stamp, Unix};
+pub(super) use compression::{MIN_BYTES, encode, file_write};
 
 /// 协议的版本号。连接建立时双方交换，不一致时不继续：服务进程随安装包发布，版本总是相同，
 /// 不一致说明远端的程序不是这一版安装包上传的。
@@ -46,7 +48,7 @@ const HEADER: usize = 5;
 
 /// 帧的类型。
 pub(crate) mod kind {
-    /// 交换协议版本：载荷是 `u32` 版本号，应答相同。
+    /// 交换 `u32` 版本号。仅以 `--zlib` 启动的服务在应答版本号后追加 [`ZLIB`]。
     pub(crate) const HELLO: u8 = 1;
     /// 取文件信息，跟随符号链接：载荷是路径，应答是文件信息。
     pub(crate) const METADATA: u8 = 2;
@@ -87,6 +89,8 @@ pub(crate) mod kind {
     pub(crate) const OPEN: u8 = 34;
     /// 文件写入的末段附带服务端单调时钟上的截止时刻。
     pub(crate) const FILE_UNTIL: u8 = 35;
+    /// 协商后的独立 zlib 帧：原类型（`u8`）、原载荷长度（`u32`）及一个完整的 zlib 流。
+    pub(crate) const ZLIB: u8 = 36;
     /// 读取符号链接的目标：载荷是路径，应答是目标的原始字节。
     pub(crate) const READ_LINK: u8 = 8;
     /// 创建目录：载荷是路径和是否连同各级上级目录一起创建（`u8`），应答为空。

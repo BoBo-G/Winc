@@ -59,28 +59,72 @@ pub(super) fn sidebar_buttons_width(app: &App) -> f32 {
         .sum()
 }
 
-/// 在文件树标题行 `header` 中 `left` 与 `right` 之间从右向左绘制插件按钮，放不下的不显示，返回
-/// 各按钮的区域。
-pub(super) fn draw_sidebar_buttons(
+/// 在 `row` 内 `left` 与 `right` 之间从右向左绘制栏 `location` 的插件按钮，放不下的不显示。
+fn draw_row_buttons(
     app: &App,
     frame: &mut Frame<'_>,
-    header: Rect,
+    location: ButtonLocation,
+    row: Rect,
     (left, mut right): (f32, f32),
+    gap: f32,
+    clip: Rect,
 ) -> Vec<(Rect, usize)> {
-    let location = ButtonLocation::Sidebar;
     let mut hits = Vec::new();
     for button in app.visible_plugin_buttons(location) {
         let width = button.width.max(BUTTON_SMALL);
         if right - width < left {
             break;
         }
-        let y = header.y + (header.h - BUTTON_SMALL) / 2.0;
+        let y = row.y + (row.h - BUTTON_SMALL) / 2.0;
         let rect = Rect::new(right - width, y, width, BUTTON_SMALL);
-        draw(app, frame, location, button, rect, header);
-        right = rect.x - BUTTON_GAP;
-        hits.push((rect, button.index));
+        draw(app, frame, location, button, rect, clip);
+        right = rect.x - gap;
+        let hit = rect.intersect(clip);
+        if hit.w > 0.0 && hit.h > 0.0 {
+            hits.push((hit, button.index));
+        }
     }
     hits
+}
+
+/// 在文件树标题行 `header` 中 `left` 与 `right` 之间从右向左绘制插件按钮，放不下的不显示，返回
+/// 各按钮的区域。
+pub(super) fn draw_sidebar_buttons(
+    app: &App,
+    frame: &mut Frame<'_>,
+    header: Rect,
+    span: (f32, f32),
+) -> Vec<(Rect, usize)> {
+    draw_row_buttons(
+        app,
+        frame,
+        ButtonLocation::Sidebar,
+        header,
+        span,
+        BUTTON_GAP,
+        header,
+    )
+}
+
+/// 在提交卡片底行的 `area` 内从右向左绘制 `where: "gitCommit"` 插件按钮，返回裁剪后的命中区域。
+pub(in crate::view) fn draw_git_commit_buttons(
+    app: &App,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    clip: Rect,
+) -> Vec<(Rect, usize)> {
+    if area.w <= 0.0 || area.h <= 0.0 {
+        return Vec::new();
+    }
+    draw_row_buttons(
+        app,
+        frame,
+        ButtonLocation::GitCommit,
+        area,
+        (area.x, area.right()),
+        crate::app::PUSH_GAP,
+        clip,
+    )
 }
 
 /// 绘制内置按钮 `button`：出现、消失时图标和底色随比例淡入淡出，图标随之缩放。

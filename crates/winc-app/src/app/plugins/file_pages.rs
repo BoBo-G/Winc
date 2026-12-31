@@ -38,21 +38,14 @@ pub(super) fn names_ignore_case(path: &Path) -> bool {
     }
 }
 
-/// 返回编辑器当前工作区的逻辑根目录及已缓存的真实根目录（无阻塞系统调用）。
+/// 返回编辑器当前工作区的所有显式根目录及已缓存的真实路径（无阻塞系统调用）。
 pub(in crate::app::plugins) fn editor_roots(
     editor: &winc_editor::Editor,
-) -> (Option<&Path>, Option<&Path>) {
-    let root = editor.root();
-    let real = root.and_then(|r| {
-        editor
-            .workspace
-            .as_ref()
-            .and_then(|ws| ws.links().real_of(r))
-    });
-    (root, real)
+) -> code::scope::WorkspaceRoots<'_> {
+    code::scope::WorkspaceRoots::from_editor(editor)
 }
 
-/// 若 `file` 位于编辑器工作区逻辑根或真实根之内，返回命中的根目录。
+/// 若 `file` 位于编辑器工作区任一逻辑根或真实根之内，返回命中的根目录。
 pub(in crate::app::plugins) fn editor_workspace_root_for(
     editor: &winc_editor::Editor,
     file: &Path,
@@ -141,8 +134,8 @@ impl App {
         Some((open.doc, (open.plugin.clone(), open.page.clone())))
     }
 
-    /// 返回当前打开的工作区逻辑根目录及已缓存的真实根目录（无阻塞系统调用）。
-    pub(in crate::app::plugins) fn workspace_roots(&self) -> (Option<&Path>, Option<&Path>) {
+    /// 返回当前打开的工作区的所有显式根目录及已缓存的真实路径（无阻塞系统调用）。
+    pub(in crate::app::plugins) fn workspace_roots(&self) -> code::scope::WorkspaceRoots<'_> {
         editor_roots(&self.editor)
     }
 

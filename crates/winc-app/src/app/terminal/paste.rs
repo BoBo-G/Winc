@@ -15,44 +15,31 @@ use winc_backend::Target;
 use super::editor::path_text;
 use super::*;
 
-/// 标签中的程序所在的位置，决定剪贴板里的文件和图片怎样交给它。
-enum Destination {
-    /// 本机：程序能打开本机的文件。
-    Local,
-    /// 远端主机：文件需要先传到该主机。
-    Remote(Target),
-    /// 无法访问本机的文件：标签在 WSL 中，或在标签里又 `ssh` 到了其他主机（Windows 上当前目录
-    /// 是 Unix 路径）。
-    Unreachable,
-}
-
-impl Destination {
-    /// 返回当前目录为 `cwd` 的标签中的程序所在的位置。
-    fn of(cwd: &[u8]) -> Destination {
-        let path = bytes_path(cwd);
-        if let Some(at) = winc_backend::locate(&path) {
-            return Destination::Remote(at.target);
-        }
-        let nested = cfg!(windows) && cwd.starts_with(b"/");
-        if nested || winc_editor::wsl::locate(&path).is_some() {
-            return Destination::Unreachable;
-        }
-        Destination::Local
+impl TermTab {
+    /// 上传只认标签启动时的主机。未记录主机的旧标签沿用虚拟工作目录。
+    pub(super) fn upload_target(&self) -> Option<Target> {
+        self.remote_target.clone().or_else(|| {
+            winc_backend::locate(&bytes_path(&self.cwd)).map(|location| location.target)
+        })
     }
 }
 
 impl App {
-    /// 粘贴到标签 `id`（当前目录为 `cwd`）时，剪贴板里有复制的文件、或没有文字（`text_empty` 为
-    /// 真）而有图片时，换成程序所在位置的路径粘贴（见模块文档）。返回是否这样处理了；否则按文字
-    /// 粘贴。
-    ///
-    /// 文件先于文字：从文件管理器复制文件时，剪贴板里同时有文件名的文字。
-    pub(super) fn paste_files_or_image(&mut self, id: u16, cwd: &[u8], text_empty: bool) -> bool {
-        match Destination::of(cwd) {
-            Destination::Remote(target) => self.upload_paste(id, target, text_empty),
-            Destination::Local => self.paste_local(id, text_empty),
-            Destination::Unreachable => false,
+    /// 文件优先于文字（访达复制文件时两者都有）。只有图片时，粘贴保存后的路径。
+    pub(super) fn paste_files_or_image(&mut self, text_empty: bool) -> bool {
+        let Some(tab) = self.terminal.tab() else {
+            return false;
+        };
+        if let Some(target) = tab.upload_target() {
+            return self.upload_paste(target, text_empty);
         }
+        // 本机 WSL 或嵌套登录的 Unix shell 无法直接访问本机路径，沿用文字粘贴。
+        if cfg!(windows) && tab.cwd.starts_with(b"/")
+            || winc_editor::wsl::locate(&bytes_path(&tab.cwd)).is_some()
+        {
+            return false;
+        }
+        self.paste_local(tab.id, text_empty)
     }
 
     /// 在本机的标签 `id` 中粘贴复制的文件的路径（包括目录），没有文件而有图片时存为文件后粘贴

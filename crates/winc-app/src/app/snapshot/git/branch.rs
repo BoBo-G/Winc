@@ -385,3 +385,69 @@ fn push_dialog_branch_suggestions_respect_visibility_and_selection() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&remote);
 }
+
+/// 推送对话框的主按钮只在按下并于同一按钮上松开时才触发推送；移出按钮再松开保留对话框且不推送。
+#[test]
+fn push_dialog_confirms_on_release_and_cancels_outside() {
+    use crate::app::git::branch::BranchOp;
+    use crate::app::input::context_menu::MenuCommand;
+    use winit::event::MouseButton;
+
+    let Some((mut app, root)) = git_app("git-push-release-confirm", false) else {
+        return;
+    };
+    let remote = root.with_extension("remote.git");
+    let _ = std::fs::remove_dir_all(&remote);
+    git_in(
+        root.parent().unwrap(),
+        &["init", "-q", "--bare", remote.to_str().unwrap()],
+    );
+    git_in(&root, &["add", "."]);
+    git_in(&root, &["commit", "-q", "-m", "initial"]);
+    git_in(
+        &root,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    git_in(&root, &["push", "-q", "-u", "origin", "main"]);
+    std::fs::write(root.join("README.md"), "ahead\n").unwrap();
+    git_in(&root, &["add", "."]);
+    git_in(&root, &["commit", "-q", "-m", "ahead"]);
+    app.git_refresh();
+
+    let main = app
+        .git
+        .branches
+        .iter()
+        .position(|b| b.name == "main" && !b.remote)
+        .unwrap();
+    choose_in_branch_menu(&mut app, MenuCommand::GitBranch(BranchOp::Push, main));
+    paint(&mut app);
+
+    let layout = app.dialog_layout();
+    let confirm = (layout.confirm.x + 6.0, layout.confirm.y + 6.0);
+    let outside = (layout.card.x - 20.0, layout.card.y - 20.0);
+
+    // 按下时不立即推送。
+    app.pointer.mouse = confirm;
+    app.on_mouse_down(MouseButton::Left);
+    assert!(app.overlays.form_dialog.is_some());
+    assert!(app.overlays.form_dialog.as_ref().unwrap().running.is_none());
+
+    // 移出按钮与卡片再松开：对话框保留，不触发推送也不关闭。
+    app.pointer.mouse = outside;
+    app.on_mouse_up(MouseButton::Left);
+    assert!(app.overlays.form_dialog.is_some());
+    assert!(app.overlays.form_dialog.as_ref().unwrap().running.is_none());
+
+    // 同一按钮上按下并松开：开始推送。
+    app.pointer.mouse = confirm;
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_up(MouseButton::Left);
+    assert!(
+        app.overlays.form_dialog.is_none()
+            || app.overlays.form_dialog.as_ref().unwrap().running.is_some()
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&remote);
+}

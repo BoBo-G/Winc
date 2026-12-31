@@ -396,6 +396,7 @@ impl App {
     }
 
     pub(in crate::app) fn toggle_log_choice(&mut self) {
+        let solo = self.command_held();
         let picker = &mut self.overlays.picker;
         let Some(list) = &mut picker.log_choices else {
             return;
@@ -411,6 +412,14 @@ impl App {
             LogChoice::AllRepositories | LogChoice::Scope(_) | LogChoice::Favorites(_)
         ) && list.checked(item) == Some(true);
         list.scope = BranchScope::All;
+        if solo && matches!(list.items[i], LogChoice::Repository { .. }) {
+            list.check_repositories(false);
+            if let LogChoice::Repository { checked, .. } = &mut list.items[i] {
+                *checked = true;
+            }
+            self.request_redraw();
+            return;
+        }
         match &mut list.items[i] {
             LogChoice::AllRepositories => list.check_repositories(!checked),
             LogChoice::Repository { checked, .. } => *checked = !*checked,

@@ -244,3 +244,71 @@ fn embedded_images_share_one_memory_budget() {
         drawing.missing
     );
 }
+
+#[test]
+fn embedded_svg_data_url_renders_badge_logo_and_caps_nesting() {
+    fn encode_b64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = chunk.get(1).copied().unwrap_or(0);
+            let b2 = chunk.get(2).copied().unwrap_or(0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(b2 & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    let inner = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="white"/></svg>"#;
+    let encoded = encode_b64(inner.as_bytes());
+    let badge = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="28"><rect width="60" height="28" fill="#3f444a"/><image x="14" y="7" width="14" height="14" href="data:image/svg+xml;base64,{encoded}"/></svg>"##
+    );
+    let drawing = Drawing::parse(&badge, None, None).unwrap();
+    assert!(drawing.missing.is_empty(), "{:?}", drawing.missing);
+    let pic = drawing.render(60, 28);
+    let (w, h) = (pic.width, pic.height);
+    let mut has_white = false;
+    for y in 7..21.min(h) {
+        for x in 14..28.min(w) {
+            let idx = ((y * w + x) * 4) as usize;
+            if pic.rgba[idx] > 240 && pic.rgba[idx + 1] > 240 && pic.rgba[idx + 2] > 240 {
+                has_white = true;
+            }
+        }
+    }
+    assert!(
+        has_white,
+        "expected white logo pixels inside badge image rect"
+    );
+
+    // 超过最大嵌套层数的内嵌 SVG 应停止递归并记录缺失项。
+    let wrap = |s: &str| {
+        let enc: String = s.bytes().map(|b| format!("%{b:02X}")).collect();
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image width="10" height="10" href="data:image/svg+xml,{enc}"/></svg>"#
+        )
+    };
+    let deep = wrap(&wrap(&wrap(inner)));
+    let deep_drawing = Drawing::parse(&deep, None, None).unwrap();
+    assert!(
+        deep_drawing
+            .missing
+            .iter()
+            .any(|m| *m == winc_i18n::t!("preview-svg-missing-nested-svg")),
+        "{:?}",
+        deep_drawing.missing
+    );
+}

@@ -407,7 +407,10 @@ fn tunnel(
                         };
                         if up_stopped.load(Ordering::Acquire)
                             || is_closed
-                            || up_conn.link.write(kind::INPUT, id, &buf[..n]).is_err()
+                            || up_conn
+                                .link
+                                .write_frame(kind::INPUT, id, &buf[..n], false)
+                                .is_err()
                         {
                             let _ = up_conn.link.write(kind::CANCEL, id, &[]);
                             break;

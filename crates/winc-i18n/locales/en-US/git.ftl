@@ -208,6 +208,7 @@ git-question-server = Server
 git-question-origin = Asked by
 git-question-account = Account
 git-question-username = Username
+git-question-invalid-account = Invalid username
 git-question-password = Password
 git-question-remember = Remember password
 git-question-remember-passphrase = Remember passphrase
@@ -332,6 +333,9 @@ git-log-show-branches = Show Branches
 git-log-hide-branches = Hide Branches
 git-log-show-details = Show Commit Details
 git-log-hide-details = Hide Commit Details
+git-log-show-commit-info = Show Commit Info
+git-log-hide-commit-info = Hide Commit Info
+git-log-commit-info = Commit Info
 git-log-view-options = View Options
 git-log-first-parent = First-Parent Only
 git-log-expand-branches = Expand All Branches
@@ -366,18 +370,8 @@ git-compare-forked = Since the fork at { $commit }
 git-compare-branches-unchanged = No changes since the fork
 git-compare-swap = Swap Sides
 git-compare-no-fork = No fork point between the two branches was found
-git-log-hint-select-file = Select File
-git-log-hint-open-diff = Open Diff
-git-log-hint-return = Back
-git-log-hint-file-list = File List
 git-log-hint-exit-compare = Exit Compare
 git-log-hint-exit-multi = Exit Multi-Select
-git-log-hint-click = Click
-git-log-hint-view-commit = View Single Commit
-git-log-hint-double-click = Double-Click
-git-log-hint-cmd-click = { $key }-Click
-git-log-hint-multi-select = Select Multiple
-git-log-hint-go-back = Back
 
 ## Commit times
 

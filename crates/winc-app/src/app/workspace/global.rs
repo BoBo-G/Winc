@@ -453,7 +453,7 @@ impl GlobalSearch {
         !self.rows.is_empty() && self.rows.iter().all(|&row| self.row_depth(row) == 0)
     }
 
-    /// 返回替换预览；搜索条件或替换文字变化时才重新编译正则。
+    /// 返回替换预览；搜索条件或替换文字变化时才重新解析替换模板。
     ///
     /// 还没有搜索过（没有查询条件）时返回 `None`。
     pub fn preview(&mut self) -> Option<&ReplacePreview> {
@@ -465,7 +465,7 @@ impl GlobalSearch {
             .is_none_or(|(q, r, _)| q != query || r != replacement);
 
         if stale {
-            let preview = ReplacePreview::new(query, replacement);
+            let preview = self.engine.replace_preview(replacement)?;
             self.preview = Some((query.clone(), replacement.to_owned(), preview));
         }
 

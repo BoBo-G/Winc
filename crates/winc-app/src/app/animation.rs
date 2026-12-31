@@ -427,6 +427,7 @@ impl App {
         settle(&mut self.git.commit.motion, |m| m.clock);
         settle(&mut self.git.log.branches_motion, |m| m.1);
         settle(&mut self.git.log.details_motion, |m| m.1);
+        settle(&mut self.git.log.commit_info_motion, |m| m.1);
         settle(&mut self.git.log.branch_fold, |m| m.clock);
         settle(&mut self.git.log.details_fold, |m| m.clock);
         settle(&mut self.git.log.panel_fold, |m| m.clock);
@@ -538,8 +539,7 @@ impl App {
     /// 一帧绘制完成后，如果仍有动画在进行，则安排下一帧。只有加载图标在转动时按计时器每隔
     /// [`SPIN_INTERVAL`] 绘制一帧。
     ///
-    /// 存在显示链接时，由显示链接在下一次屏幕刷新时唤醒界面；否则按计时器，
-    /// 在本帧开始时刻 `started` 之后经过一个 `frame_interval` 唤醒。
+    /// 优先跟随显示链接或 Wayland 合成器的帧回调，其余窗口按计时器唤醒。
     pub(super) fn schedule_frame(&mut self, started: Instant) {
         let animating = self.animating();
         let interval = self.frame.frame_interval;
@@ -551,7 +551,12 @@ impl App {
             return;
         }
         if animating {
-            self.frame.next_frame = Some(started + interval);
+            if self.waits_for_callback() {
+                // 呈现前已请求帧回调，winit 会等到回调后才派发下一次重绘。
+                self.request_redraw();
+            } else {
+                self.frame.next_frame = Some(started + interval);
+            }
         }
     }
 
@@ -608,6 +613,7 @@ impl App {
             || self.git.commit.motion.is_some()
             || self.git.log.branches_motion.is_some()
             || self.git.log.details_motion.is_some()
+            || self.git.log.commit_info_motion.is_some()
             || self.git.log.branch_fold.is_some()
             || self.git.log.details_fold.is_some()
             || self.git.log.panel_fold.is_some()

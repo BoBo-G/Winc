@@ -85,13 +85,59 @@ fn a_relative_folder_restores_its_session_only_when_opened_alone() {
         folder: folder.clone(),
         ..Default::default()
     });
-    assert_eq!(crate::launch_home(&state, &args), Some(folder.clone()));
+    assert_eq!(
+        crate::launch_home(&state, &args, &Config::default()),
+        Some(folder.clone())
+    );
     args.targets[0].path = folder;
     args.diffs.push(Diff {
         left: "a".into(),
         right: "b".into(),
     });
-    assert!(crate::launch_home(&state, &args).is_none());
+    assert!(crate::launch_home(&state, &args, &Config::default()).is_none());
+}
+
+#[test]
+fn launching_an_outside_file_restores_the_local_folder_and_keeps_the_file_active() {
+    let root = sample_folder("launch-outside");
+    let folder = root.join("src");
+    let file = root.join("a.txt");
+    let args = crate::cli::Args {
+        targets: vec![crate::cli::Target::path(file.clone())],
+        ..Default::default()
+    };
+    let mut state = winc_config::State::default();
+    state.set_session(winc_config::Session {
+        folder: folder.clone(),
+        tabs: vec![winc_config::Tab::File(folder.join("main.rs"))],
+        ..Default::default()
+    });
+    state.last = Some(folder.clone());
+    let mut config = Config::default();
+    let mut editor = Editor::default();
+    let opened = crate::open_targets(&mut editor, &args);
+    assert!(opened.problems.is_empty());
+    let home = crate::launch_home(&state, &args, &config).unwrap();
+    let session = state.session_for(&home).unwrap();
+    assert!(crate::open_session_folder(&mut editor, session));
+    crate::app::restore_at_launch(&mut editor, Some(session), None);
+    assert_eq!(editor.root(), Some(folder.as_path()));
+    assert_eq!(editor.active().unwrap().path.as_ref(), Some(&file));
+    assert_eq!(editor.documents.len(), 2);
+    config.open_files_in_new_window = Some(true);
+    assert!(crate::launch_home(&state, &args, &config).is_none());
+    config.open_files_in_new_window = None;
+    config.restore_folder = Some(false);
+    assert!(crate::launch_home(&state, &args, &config).is_none());
+    state.standalone = Some(winc_config::Session::default());
+    assert!(crate::launch_home(&state, &args, &Config::default()).is_none());
+    // 上次的项目文件保存在本机，实际工作区在 SSH 主机上，不能用它接收本机文件。
+    state.standalone = None;
+    let project = root.join("remote.winc-project");
+    std::fs::write(&project, r#"{"folders":[{"host":"build","path":"/work"}]}"#).unwrap();
+    state.last = Some(project);
+    assert!(crate::launch_home(&state, &args, &Config::default()).is_none());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -105,19 +151,22 @@ fn launch_files_choose_the_deepest_previous_window_only_for_file_targets() {
         ..Default::default()
     };
     let mut state = winc_config::State::default();
-    assert!(crate::launch_home(&state, &args).is_none());
+    assert!(crate::launch_home(&state, &args, &Config::default()).is_none());
     state.set_session(winc_config::Session {
         folder: inner.clone(),
         ..Default::default()
     });
     // 仅有历史现场时，打开文件不会恢复已关闭的窗口。
-    assert!(crate::launch_home(&state, &args).is_none());
+    assert!(crate::launch_home(&state, &args, &Config::default()).is_none());
     state.last = Some(root.clone());
     state.others.push(inner.clone());
     args.targets.push(Target::path(root.join("a.txt")));
-    assert_eq!(crate::launch_home(&state, &args), Some(inner));
+    assert_eq!(
+        crate::launch_home(&state, &args, &Config::default()),
+        Some(inner)
+    );
     args.targets.push(Target::path(root.clone()));
-    assert!(crate::launch_home(&state, &args).is_none());
+    assert!(crate::launch_home(&state, &args, &Config::default()).is_none());
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -136,6 +185,9 @@ fn launch_home_resolves_a_new_file_under_a_symlink() {
         targets: vec![Target::path(link.join("new.txt"))],
         ..Default::default()
     };
-    assert_eq!(crate::launch_home(&state, &args), Some(folder));
+    assert_eq!(
+        crate::launch_home(&state, &args, &Config::default()),
+        Some(folder)
+    );
     std::fs::remove_dir_all(root).unwrap();
 }

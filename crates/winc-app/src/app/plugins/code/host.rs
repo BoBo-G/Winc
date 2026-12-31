@@ -237,6 +237,8 @@ pub(super) struct Job {
     request: Option<Json>,
     /// 是否为 `winc/run`。
     run: bool,
+    /// 受工作区目录约束时命中的根目录，移除该目录时用于取消在途请求。
+    pub(super) scope_root: Option<PathBuf>,
     stage: Option<Box<Content>>,
     /// 进程停止或工作区切换时取消任务。
     pub(super) cancel: Cancel,
@@ -706,6 +708,16 @@ impl Sequence {
 }
 
 impl Transfers {
+    /// 取消属于已移除工作区根目录的分块传输，避免在途状态越权续传。
+    pub(super) fn cancel_roots(&self, contains: impl Fn(&Path) -> bool) {
+        for slot in [&self.read, &self.write] {
+            let mut pending = slot.lock().unwrap_or_else(PoisonError::into_inner);
+            let stale = pending.take_if(|s| s.root.as_deref().is_some_and(|r| !contains(r)));
+            drop(pending);
+            drop(stale);
+        }
+    }
+
     fn execute(
         &self,
         path: PathBuf,
@@ -1077,9 +1089,11 @@ impl App {
                 };
                 let shell = self.format.formatter.shell().clone();
                 let deadline = received + run.timeout;
+                let scope_root = cwd_root.clone();
                 self.code_spawn(
                     plugin,
                     (id, method, None),
+                    scope_root,
                     false,
                     bound,
                     move |cancel, bound| {
@@ -1136,7 +1150,7 @@ impl App {
         {
             None
         } else {
-            match self.code_file_root(plugin) {
+            match self.code_file_root_for(plugin, &path) {
                 Ok(root) => root,
                 Err(error) => return self.code_answer(plugin, id, method, Err(error)),
             }
@@ -1153,9 +1167,11 @@ impl App {
             return;
         };
         let transfers = process.transfers.clone();
+        let scope_root = root.clone();
         self.code_spawn(
             plugin,
             (id, method, None),
+            scope_root,
             page.save.is_some(),
             bound,
             move |cancel, bound| {
@@ -1202,6 +1218,7 @@ impl App {
         &mut self,
         plugin: &str,
         (id, method, stage): (Json, &'static str, Option<Box<Content>>),
+        scope_root: Option<PathBuf>,
         page_save: bool,
         receipt: Receipt,
         work: impl FnOnce(&Cancel, &Receipt) -> Result<Payload, Failure> + Send + 'static,
@@ -1233,6 +1250,7 @@ impl App {
             request: (run || method == "winc/readFile").then(|| id.clone()),
             token,
             run,
+            scope_root,
             stage,
             cancel: cancel.clone(),
         });

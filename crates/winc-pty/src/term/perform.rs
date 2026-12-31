@@ -9,7 +9,7 @@ use vte::{Params, Perform};
 use super::{Dcs, Emulator, MAX_LINK_BYTES, Pos, Redraw, status};
 use crate::protocol::{
     Attrs, Color, CommandMark, CursorShape, Event, MAX_OPEN, Marks, Modes, Style, Underline,
-    is_remote_open_path, is_remote_open_url, is_remote_stdin_path,
+    is_remote_fifo_path, is_remote_open_path, is_remote_open_url, is_remote_stdin_path,
 };
 
 /// Kitty 键盘协议支持的标志位，只包含第 1 级「消除歧义」。
@@ -439,6 +439,7 @@ impl Perform for Emulator {
             }
             b"777" if params.get(1) == Some(&&b"winc-open"[..]) => self.shell_open(params),
             b"777" if params.get(1) == Some(&&b"winc-open-url"[..]) => self.shell_open_url(params),
+            b"777" if params.get(1) == Some(&&b"winc-edit"[..]) => self.shell_edit(params),
             b"10" | b"11" | b"12" if params.get(1) == Some(&&b"?"[..]) => {
                 let Some(theme) = self.theme else {
                     return;
@@ -537,7 +538,7 @@ impl Emulator {
     }
 
     /// 返回光标位置（行、列，均从 1 起）；原点模式下行号从滚动区域顶边算起。
-    fn report_position(&self) -> (usize, usize) {
+    pub(super) fn report_position(&self) -> (usize, usize) {
         let cursor = self.cursor();
         let row = if self.origin {
             cursor.row.saturating_sub(self.top)
@@ -601,7 +602,7 @@ impl Emulator {
     }
 
     /// DECRQM 的回答：1 开着，2 关着，0 不认识。
-    fn private_mode_state(&self, mode: u16) -> u8 {
+    pub(super) fn private_mode_state(&self, mode: u16) -> u8 {
         let modes = self.modes;
         match mode {
             1 => on_off(modes.has(Modes::APP_CURSOR)),
@@ -783,9 +784,7 @@ impl Emulator {
             return;
         };
         if params.iter().map(|part| part.len()).sum::<usize>() + params.len() - 1 > MAX_OPEN
-            || !self.nonce.as_ref().is_some_and(|expected| {
-                !expected.is_empty() && nonce.strip_prefix(b"nonce=") == Some(expected.as_bytes())
-            })
+            || !nonce_matches(nonce, &self.nonce)
         {
             return;
         }
@@ -806,14 +805,7 @@ impl Emulator {
             }
             _ => return,
         };
-        // `parse` 接受前导的 `+`：先限定为十进制数字。
-        let number = |part: &[u8]| {
-            if !part.iter().all(u8::is_ascii_digit) {
-                return None;
-            }
-            std::str::from_utf8(part).ok()?.parse::<u64>().ok()
-        };
-        let (Some(line), Some(col)) = (number(line), number(col)) else {
+        let (Some(line), Some(col)) = (osc_u64(line), osc_u64(col)) else {
             return;
         };
         // 目录不带位置；只有列号而没有行号的位置不成立。
@@ -840,9 +832,7 @@ impl Emulator {
             return;
         };
         if params.iter().map(|part| part.len()).sum::<usize>() + params.len() - 1 > MAX_OPEN_URL
-            || !self.browser_nonce.as_ref().is_some_and(|expected| {
-                !expected.is_empty() && nonce.strip_prefix(b"nonce=") == Some(expected.as_bytes())
-            })
+            || !nonce_matches(nonce, &self.browser_nonce)
         {
             return;
         }
@@ -851,6 +841,56 @@ impl Emulator {
         };
         if is_remote_open_url(&url) {
             self.events.push(Event::OpenUrl(url));
+        }
+    }
+
+    /// 记录远端 `GIT_EDITOR` / `winc --wait` 的等待打开请求
+    /// （`OSC 777;winc-edit;nonce=…;管道;行:列:路径,…`）。
+    ///
+    /// 接受独立的编辑器随机数或主随机数（`winc --wait` 在未启用 `gitEditor` 时使用主随机数），
+    /// 绝不接受 `$BROWSER` 随机数。
+    fn shell_edit(&mut self, params: &[&[u8]]) {
+        let [_, _, nonce, encoded_fifo, targets] = params else {
+            return;
+        };
+        let total = params.iter().map(|part| part.len()).sum::<usize>() + params.len() - 1;
+        if total > MAX_OPEN
+            || (!nonce_matches(nonce, &self.editor_nonce) && !nonce_matches(nonce, &self.nonce))
+        {
+            return;
+        }
+        if !valid_escapes(encoded_fifo) {
+            return;
+        }
+        let fifo = percent_decode(encoded_fifo);
+        if !is_remote_fifo_path(&fifo, b"wait") {
+            return;
+        }
+        let mut files = Vec::new();
+        for item in targets.split(|&b| b == b',') {
+            if files.len() >= 64 {
+                return;
+            }
+            let mut fields = item.splitn(3, |&b| b == b':');
+            let (Some(line_b), Some(col_b), Some(encoded_path)) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                return;
+            };
+            let (Some(line), Some(col)) = (osc_u64(line_b), osc_u64(col_b)) else {
+                return;
+            };
+            if (line == 0 && col != 0) || !valid_escapes(encoded_path) {
+                return;
+            }
+            let path = percent_decode(encoded_path);
+            if !is_remote_open_path(&path) {
+                return;
+            }
+            files.push((path, line, col));
+        }
+        if !files.is_empty() {
+            self.events.push(Event::OpenWait { fifo, files });
         }
     }
 
@@ -1092,6 +1132,21 @@ pub(super) fn base64(data: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// 核对 OSC `nonce=<秘密>` 字段是否与期望的非空随机数完全匹配。
+fn nonce_matches(param: &[u8], expected: &Option<String>) -> bool {
+    expected.as_ref().is_some_and(|secret| {
+        !secret.is_empty() && param.strip_prefix(b"nonce=") == Some(secret.as_bytes())
+    })
+}
+
+/// 解析仅含 ASCII 十进制数字的 `u64`（拒绝 `parse` 默认接受的前导 `+`）。
+fn osc_u64(part: &[u8]) -> Option<u64> {
+    part.iter()
+        .all(u8::is_ascii_digit)
+        .then(|| std::str::from_utf8(part).ok()?.parse::<u64>().ok())
+        .flatten()
 }
 
 /// 颜色查询的回答格式：`rgb:rrrr/gggg/bbbb`，每个分量把 8 位值重复成 16 位（`0x37` → `3737`）。

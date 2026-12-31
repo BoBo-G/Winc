@@ -133,3 +133,40 @@ fn a_late_search_export_preserves_a_newer_clipboard_write() {
     app.poll_search_export();
     assert_eq!(app.clipboard_text().as_deref(), Some("new text"));
 }
+
+#[test]
+fn global_search_excludes_unsaved_search_results_editor_tabs() {
+    use winc_editor::{FileResult, LineMatch};
+
+    let mut app = App::for_test(
+        winc_editor::Editor::default(),
+        winc_config::Config::default(),
+    );
+    app.panels.global.open_only = true;
+    app.panels.global.query.set_text("NEEDLE");
+    app.panels.global.engine.results = vec![FileResult {
+        path: PathBuf::from("/missing/needle.txt"),
+        relative: "needle.txt".into(),
+        matches: vec![LineMatch {
+            line: 0,
+            cols: 0..6,
+            preview: "NEEDLE match".into(),
+            highlight: 0..6,
+        }],
+        lossy: false,
+    }];
+    app.open_search_results_in_editor();
+    let result_id = app.editor.active().unwrap().id;
+    assert!(
+        !app.searchable_documents().any(|d| d.id == result_id),
+        "unsaved search results tab should be excluded from global search"
+    );
+    assert_eq!(
+        app.active_searchable_document().map(|d| d.id),
+        Some(result_id),
+        "search results tab should still allow local find when active"
+    );
+    app.run_global_search();
+    app.panels.global.engine.wait();
+    assert_eq!(app.panels.global.engine.total(), 0);
+}

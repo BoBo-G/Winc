@@ -620,7 +620,7 @@ fn run_launch_mode(
     let dir = os_bytes(dir.as_os_str());
     // 默认 shell 是本机的命令：目录在 WSL 发行版中时命令在发行版内运行。
     let shell = shell.filter(|_| default_shell_applies(&dir, windows));
-    let mut launch = launch(shell, dir, windows, Integration::Off);
+    let mut launch = launch(shell, dir, windows, Integration::Off, false);
     let kind = launch_kind(&launch, windows);
     let line = command_line(config, kind);
     let args: Vec<String> = match kind {

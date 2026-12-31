@@ -387,7 +387,11 @@ impl App {
         {
             window.set_maximized(true);
         }
+        let changed = self.window.fullscreen != fullscreen;
         self.window.fullscreen = fullscreen;
+        if changed {
+            self.persist_window_frame();
+        }
     }
 
     /// 让窗口进入全屏；macOS 上窗口独占一个桌面空间。

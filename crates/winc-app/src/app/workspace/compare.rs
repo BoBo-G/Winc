@@ -107,23 +107,23 @@ pub(in crate::app) fn compare_view_cancellable(
     paths: [PathBuf; 2],
     titles: [String; 2],
     opened: [Option<OpenedText>; 2],
-    access: Option<&winc_backend::fs::FileAccess<'_>>,
+    access: [Option<&winc_backend::fs::FileAccess<'_>>; 2],
     indent_heuristic: bool,
 ) -> Result<DiffView, String> {
-    let cancelled = || access.is_some_and(|access| (access.cancelled)());
+    let cancelled = || access.iter().flatten().any(|access| (access.cancelled)());
     let versions = opened
         .each_ref()
         .map(|o| o.as_ref().map(|(version, _)| *version));
-    let read = |opened: Option<OpenedText>, path: &Path| match opened {
+    let read = |opened: Option<OpenedText>, path: &Path, side_access| match opened {
         Some((_, text)) => Ok(text),
-        None => read_for_compare(path, access).map(Rope::from),
+        None => read_for_compare(path, side_access).map(Rope::from),
     };
     let [old, new] = opened;
-    let old = read(old, &paths[0])?;
+    let old = read(old, &paths[0], access[0])?;
     if cancelled() {
         return Err(String::new());
     }
-    let new = read(new, &paths[1])?;
+    let new = read(new, &paths[1], access[1])?;
     if cancelled() {
         return Err(String::new());
     }
@@ -351,7 +351,8 @@ impl App {
         let indent_heuristic = self.editor.diff_indent_heuristic;
         self.spawn_then(UserEvent::FilesCompared, move || {
             for (left, right, titles, paths, opened) in titled {
-                let view = compare_view_cancellable(paths, titles, opened, None, indent_heuristic);
+                let view =
+                    compare_view_cancellable(paths, titles, opened, [None, None], indent_heuristic);
                 let names = [&left, &right].map(|path| display_name(path).into_owned());
                 let compared = Compared {
                     origin,

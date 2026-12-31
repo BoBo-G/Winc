@@ -1,6 +1,6 @@
 //! 侧栏的提交视图：标题行与工具按钮、Git 上下文（位置、分支和同步）、说明条（合并、变基暂停时）、
 //! 分组并按目录排成树的改动列表，以及底部的提交卡片（多行提交信息、「修改上次提交」、写明提交
-//! 范围的「提交 ⌄」拆分按钮）；没有更改时空状态下面是下一步，底部是还没推送的上一次提交。
+//! 范围的提交按钮和菜单）；没有更改时空状态下面是下一步，底部是还没推送的上一次提交。
 //!
 //! 每个文件占一行：勾选框、文件图标、文件名（平铺时其后以淡色显示所在目录）、右端着色的
 //! 状态字母及其左侧的文本增删行数（`+N −M`）；悬停时增删行数替换为操作按钮。分组标题行常态
@@ -90,9 +90,15 @@ pub(in crate::view) fn draw_commit(app: &mut App, frame: &mut Frame<'_>) -> Opti
     // 底行的勾选框、按钮和「撤销」按文字宽度排：先量好，排版时就用上了。
     let size = app.fonts.ui_small;
     let text = commit_button_text(app);
+    let button = (text.as_str(), frame.measure(Font::ui(size), &text));
+    let alternate = app.commit_push_requested().then(|| {
+        let text = t!("menu-commit-and-push");
+        (text, frame.measure(Font::ui(size), text))
+    });
     app.set_commit_labels(CommitLabels {
         amend: AMEND_TEXT + frame.measure(Font::ui(size), &amend_text(app)) + AMEND_END,
-        button: frame.measure(Font::ui(size), &text),
+        button: button.1,
+        alternate: alternate.map(|(_, width)| width),
         undo: frame.measure(Font::ui(size), t!("git-commit-undo")),
         push: frame.measure(Font::ui(size), t!("git-commit-push-button")),
     });
@@ -106,6 +112,7 @@ pub(in crate::view) fn draw_commit(app: &mut App, frame: &mut Frame<'_>) -> Opti
     }
     // 摘要可在绘制期间被后台替换，记下绘制前的版本。
     let summaries = app.git.summaries_version();
+    app.hits.plugin_git_commit.clear();
     let mut hits = Vec::new();
     draw_header(app, frame, &parts, &mut hits);
     let animate = app.animate_commit_names();
@@ -175,8 +182,23 @@ pub(in crate::view) fn draw_commit(app: &mut App, frame: &mut Frame<'_>) -> Opti
     draw_worktrees(app, frame, &parts, &mut hits);
     draw_stashes(app, frame, &parts, &mut hits);
     draw_undo(app, frame, &parts, &mut hits);
-    let caret = draw_compose(app, frame, &parts, wrap, &mut hits);
+    let button = if parts.push.is_none() {
+        alternate.unwrap_or(button)
+    } else {
+        button
+    };
+    let mut plugin_hits = Vec::new();
+    let caret = draw_compose(
+        app,
+        frame,
+        &parts,
+        wrap,
+        button,
+        &mut hits,
+        &mut plugin_hits,
+    );
     app.hits.commit = hits;
+    app.hits.plugin_git_commit = plugin_hits;
     app.git.commit.hits_generation = app.git.generation;
     app.git.commit.hits_summaries = summaries;
     app.git.commit.history.hits_drawn();
@@ -891,8 +913,7 @@ fn message_area(app: &App, rect: Rect) -> Rect {
     rect.inset(side, MESSAGE_PAD)
 }
 
-/// 绘制底部的提交卡片：提交信息（折好的行是 `wrap`），底行左边是「修改上次提交」，右边是「提交 ⌄」
-/// 拆分按钮。不显示卡片时什么也不画。
+/// 绘制底部的提交卡片：提交信息（折好的行是 `wrap`）、「修改上次提交」和底行的各个按钮。
 ///
 /// 整张卡片就是提交信息的输入框：平时没有边框，铺一层比侧栏深一点的中性底色；有焦点时换成编辑区的底
 /// 色，外圈画强调色，和搜索框一样。
@@ -903,16 +924,21 @@ fn draw_compose(
     frame: &mut Frame<'_>,
     parts: &CommitParts,
     wrap: AreaWrap,
+    button: (&str, f32),
     hits: &mut Vec<(Rect, CommitTarget)>,
+    plugin_hits: &mut Vec<(Rect, usize)>,
 ) -> Option<Rect> {
     let panel = app.layout.sidebar;
     let mut leaving = Vec::new();
-    let hits = if app.commit_compose_shown() {
-        hits
+    let mut leaving_plugins = Vec::new();
+    let (hits, plugin_hits) = if app.commit_compose_shown() {
+        (hits, plugin_hits)
     } else {
-        &mut leaving
+        (&mut leaving, &mut leaving_plugins)
     };
-    frame.within(panel, |frame| draw_card(app, frame, parts, wrap, hits))
+    frame.within(panel, |frame| {
+        draw_card(app, frame, parts, wrap, button, hits, plugin_hits)
+    })
 }
 
 /// 绘制提交卡片本身，见 [`draw_compose`]。
@@ -921,7 +947,9 @@ fn draw_card(
     frame: &mut Frame<'_>,
     parts: &CommitParts,
     wrap: AreaWrap,
+    button: (&str, f32),
     hits: &mut Vec<(Rect, CommitTarget)>,
+    plugin_hits: &mut Vec<(Rect, usize)>,
 ) -> Option<Rect> {
     let card = parts.card?;
     let p = &*app.palette;
@@ -972,16 +1000,8 @@ fn draw_card(
         hits.push((amend, CommitTarget::Amend));
     }
 
-    // 「提交 ⌄」：强调色的拆分按钮，左边「✓ 提交」，右边一道细竖线隔开下拉箭头。无法提交（见
-    // `CommitState::blocker`）时按钮整体变淡且悬停不变色；变基暂停时无需勾选即可继续；正在提交时保
-    // 持强调色、不响应悬停。底行放得下时「提交并推送…」排在提交按钮旁边，放不下时推送在下拉菜单里。
+    // 无法提交时主按钮变淡且悬停不变色。底行放不下「提交并推送…」时推送在下拉菜单里。
     let (main, menu) = (parts.commit, parts.commit_menu);
-    // 下拉箭头紧贴提交按钮时两者连成一个拆分按钮，否则各自成块。
-    let joined = parts.push.is_none() && (menu.x - main.right()).abs() < 0.5;
-    let whole = match joined {
-        true => Rect::new(main.x, main.y, menu.right() - main.x, main.h),
-        false => main,
-    };
     let busy = app.git.commit.busy;
     let ready = !busy
         && app
@@ -1002,11 +1022,11 @@ fn draw_card(
     } else {
         (p.accent.alpha(0.12), p.accent.alpha(0.6), p.hover)
     };
-    frame.rounded(whole, RADIUS_ROW, fill);
+    frame.rounded(main, RADIUS_ROW, fill);
     let open = app.overlays.menu_button == Some(crate::app::MenuButton::CommitButton);
     let hover = |target: CommitTarget| !busy && app.pointer.hover == Hover::Commit(target);
     if hover(CommitTarget::Commit) && ready {
-        frame.rect_clipped(main, RADIUS_ROW, shade, whole);
+        frame.rounded(main, RADIUS_ROW, shade);
     }
     hits.push((main, CommitTarget::Commit));
     let menu_lit = hover(CommitTarget::CommitMenu) || open;
@@ -1018,25 +1038,20 @@ fn draw_card(
         draw_generate_button(app, frame, rect, panel.intersect(card));
         hits.push((rect, CommitTarget::Generate));
     }
-    if !joined {
-        draw_button(frame, p, menu, panel.intersect(card), menu_lit, open);
-        let arrow = if menu_lit { p.text } else { p.text_muted };
-        icons::chevron(frame, center(menu), 6.0, Direction::Down, arrow, menu);
-    } else {
-        if menu_lit {
-            frame.rect_clipped(menu, RADIUS_ROW, shade, whole);
-        }
-        let divider = Rect::new(menu.x, menu.y + 6.0, 1.0, menu.h - 12.0);
-        frame.rect_clipped(divider, 0.0, ink.alpha(ink.a * 0.3), whole);
-        icons::chevron(frame, center(menu), 6.0, Direction::Down, ink, whole);
-    }
+    *plugin_hits = crate::view::bar_buttons::draw_git_commit_buttons(
+        app,
+        frame,
+        parts.plugin_buttons,
+        panel.intersect(card),
+    );
+    draw_button(frame, p, menu, panel.intersect(card), menu_lit, open);
+    let arrow = if menu_lit { p.text } else { p.text_muted };
+    icons::chevron(frame, center(menu), 6.0, Direction::Down, arrow, menu);
     hits.push((menu, CommitTarget::CommitMenu));
-    let size = app.fonts.ui_small;
-    let text = commit_button_text(app);
-    let text_w = frame.measure(Font::ui(size), &text);
+    let (text, text_w) = button;
     let x = (main.x + (main.w - text_w) / 2.0).round();
     let clip = panel.intersect(main);
-    ui_text_small(frame, app, x, main, &text, ink, clip);
+    ui_text_small(frame, app, x, main, text, ink, clip);
 
     // 首行的格式提示（过长、没有空行）：不阻止提交，用提示色靠右写在「修改上次提交」一行；
     // 没有那一行时写在按钮和下拉箭头之间。放不下时不写。
@@ -1050,9 +1065,16 @@ fn draw_card(
         };
         let right = match parts.amend {
             Some(_) => menu.right() - 4.0,
-            None => parts.generate.unwrap_or(menu).x - 8.0,
+            None => {
+                plugin_hits
+                    .iter()
+                    .map(|(r, _)| r.x)
+                    .reduce(f32::min)
+                    .unwrap_or_else(|| parts.generate.unwrap_or(menu).x)
+                    - 8.0
+            }
         };
-        let hint_w = frame.measure(Font::ui(size), &hint);
+        let hint_w = frame.measure(Font::ui(app.fonts.ui_small), &hint);
         if right - left >= hint_w {
             let room = Rect::new(left, row.y, right - left, row.h);
             let clip = panel.intersect(card).intersect(room);
@@ -1108,7 +1130,6 @@ fn commit_button_text(app: &App) -> String {
     let clean = (app.git.status.as_ref()).is_some_and(|s| s.entries.is_empty());
     let text = match (busy, operation, app.git.commit.amend) {
         _ if let Some((oid, _)) = done => t!("git-commit-button-committed", oid = oid.as_str()),
-        _ if app.commit_pushes() => return t!("menu-commit-and-push").to_owned(),
         (false, None, _) if app.git.commit.into.is_some() => {
             return t!("git-commit-button-rebase").to_owned();
         }

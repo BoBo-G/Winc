@@ -43,11 +43,7 @@ type Asked = (Weak<Connection>, LoginEnv);
 /// 值，例如转发的 `SSH_AUTH_SOCK`。
 static LOGIN_ENVS: Mutex<Option<HashMap<Target, Asked>>> = Mutex::new(None);
 
-/// 各台主机上用户的主目录（远端路径）。答复中没有可用的值时记为 `None`，不反复再问。没有得到
-/// 答复时不记，下次再问。
-static HOMES: Mutex<Option<HashMap<Target, Option<Vec<u8>>>>> = Mutex::new(None);
-
-/// 各台 Windows 主机上服务进程的 `PATH`，记法同 [`HOMES`]。
+/// 各台 Windows 主机上服务进程的 `PATH`。没有可用的值时记为 `None`，没有得到答复时不记。
 static WINDOWS_PATHS: Mutex<Option<HashMap<Target, Option<String>>>> = Mutex::new(None);
 
 /// 在 `dir` 所在的主机上运行 `exec`，返回它的退出状态和标准输出；失败或超时时返回 `None`。
@@ -277,32 +273,20 @@ fn windows_path(target: &Target) -> Option<String> {
 }
 
 /// 返回 `dir` 所在的远端主机上用户的主目录（虚拟路径）；`dir` 不在远端、主机是 Windows 或问不
-/// 出来时返回 `None`。第一次调用要等远端应答，在后台线程上调用。
+/// 出来时返回 `None`。连接尚未取得主目录时要等远端应答，在后台线程上调用。
 pub fn home_dir(dir: &Path) -> Option<PathBuf> {
     let at = winc_backend::locate(dir)?;
-    if on_windows(&at.target) {
+    let connection = remote::connection_to(&at.target)?.upgrade()?;
+    if connection.host().is_windows() {
         return None;
     }
-    let known = |homes: &Option<HashMap<Target, Option<Vec<u8>>>>| {
-        homes.as_ref().and_then(|all| all.get(&at.target).cloned())
-    };
-    let cached = known(&HOMES.lock().unwrap_or_else(PoisonError::into_inner));
-    let home = match cached {
-        Some(home) => home,
-        None => {
-            let root = winc_backend::virtual_path(&at.target, b"/");
-            let exec = Exec::new("sh").arg("-c").arg(r#"printf '%s' "$HOME""#);
-            let home = Some(ask(&root, &exec)?)
-                .filter(|home| home.starts_with('/'))
-                .map(String::into_bytes);
-            let mut homes = HOMES.lock().unwrap_or_else(PoisonError::into_inner);
-            homes
-                .get_or_insert_default()
-                .insert(at.target.clone(), home.clone());
-            home
-        }
-    };
-    Some(winc_backend::virtual_path(&at.target, &home?))
+    if connection.home().is_none() {
+        let exec = Exec::new("sh").arg("-c").arg("cd && pwd -P");
+        let home = connection.query_at_root(exec, Instant::now() + TIMEOUT)?;
+        connection.remember_home(home.strip_suffix(b"\n").unwrap_or(&home));
+    }
+    let home = connection.home().filter(|home| !home.is_empty())?;
+    Some(winc_backend::virtual_path(&at.target, home.as_bytes()))
 }
 
 /// 返回虚拟路径 `path` 在其所在的远端主机上解析符号链接后的路径（虚拟路径）。`path` 不在远端、

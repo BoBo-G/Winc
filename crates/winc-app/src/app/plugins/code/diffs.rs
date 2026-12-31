@@ -155,7 +155,7 @@ struct Job {
     /// 刷新只作用于受理时的标签。
     original: Option<(DocumentId, u64)>,
     received: Instant,
-    root: Option<PathBuf>,
+    roots: [Option<PathBuf>; 2],
     deadline: Instant,
     sequence: u64,
     receipt: workspace::Receipt,
@@ -255,13 +255,13 @@ pub(super) fn show_diff(params: &Json) -> Result<Request, Reason> {
 fn build(
     sources: [Source; 2],
     titles: [String; 2],
-    access: &fs::FileAccess<'_>,
+    access: [&fs::FileAccess<'_>; 2],
     indent_heuristic: bool,
 ) -> Result<DiffView, String> {
-    let cancelled = access.cancelled;
-    for source in &sources {
+    let cancelled = access[0].cancelled;
+    for (source, side) in sources.iter().zip(access) {
         if let Source::File(path, Some((_, text))) = source
-            && text.len_bytes() > access.limit
+            && text.len_bytes() > side.limit
         {
             return Err(t!("workspace-compare-too-large", name = display_name(path)));
         }
@@ -273,7 +273,7 @@ fn build(
                 [old, new],
                 titles,
                 [a, b],
-                Some(access),
+                [Some(access[0]), Some(access[1])],
                 indent_heuristic,
             );
         }
@@ -295,17 +295,17 @@ fn build(
         Source::File(_, Some(((_, revision), _))) => Some(*revision),
         _ => None,
     };
-    let text = |source: Source| match source {
+    let text = |source: Source, side: &fs::FileAccess<'_>| match source {
         Source::Text(text) => Ok(text),
         Source::File(_, Some((_, rope))) => Ok(rope.to_string()),
-        Source::File(path, None) | Source::Snapshot(path) => read_for_compare(&path, Some(access)),
+        Source::File(path, None) | Source::Snapshot(path) => read_for_compare(&path, Some(side)),
     };
     let [left_title, right_title] = titles;
-    let old = DiffSide::new(left_title, &text(left)?, None, language);
+    let old = DiffSide::new(left_title, &text(left, access[0])?, None, language);
     if cancelled() {
         return Err(String::new());
     }
-    let new = DiffSide::new(right_title, &text(right)?, new_path, language);
+    let new = DiffSide::new(right_title, &text(right, access[1])?, new_path, language);
     if cancelled() {
         return Err(String::new());
     }
@@ -349,14 +349,14 @@ impl App {
                 .then_some((*doc, tab.revision))
             })
         });
-        let root = if matches!(
+        let restricted = if matches!(
             (&left.content, &right.content),
             (Content::Text(_), Content::Text(_))
         ) {
-            None
+            false
         } else {
             match self.code_file_root(plugin) {
-                Ok(root) => root,
+                Ok(root) => root.is_some(),
                 Err(error) => return self.code_answer(plugin, id, method, Err(error)),
             }
         };
@@ -377,6 +377,18 @@ impl App {
             }
         };
         let (mut sources, titles) = ([old, new], [old_title, new_title]);
+        let mut roots = [None, None];
+        if restricted {
+            for (source, slot) in sources.iter().zip(&mut roots) {
+                let (Source::File(path, _) | Source::Snapshot(path)) = source else {
+                    continue;
+                };
+                match self.workspace_root_for(path) {
+                    Some(dir) => *slot = Some(dir),
+                    None => return self.code_answer(plugin, id, method, Err(host::denied())),
+                }
+            }
+        }
         let remote = sources.iter().find_map(|source| match source {
             Source::File(path, _) | Source::Snapshot(path) if winc_backend::is_remote(path) => {
                 Some(path.as_path())
@@ -399,7 +411,7 @@ impl App {
             cancel: Cancel::default(),
             original,
             received,
-            root,
+            roots,
             deadline,
             sequence,
             generation: process.generation,
@@ -411,12 +423,12 @@ impl App {
         };
         self.code_diff_work(plugin, job, move |access| {
             let mut files = [None, None];
-            for (source, file) in sources.iter_mut().zip(&mut files) {
+            for ((source, file), side) in sources.iter_mut().zip(&mut files).zip(access) {
                 let editable = matches!(source, Source::File(..));
                 let (Source::File(path, _) | Source::Snapshot(path)) = source else {
                     continue;
                 };
-                let resolved = access.resolve_file(path).map_err(|e| {
+                let resolved = side.resolve_file(path).map_err(|e| {
                     if e.kind() == std::io::ErrorKind::PermissionDenied {
                         host::denied()
                     } else {
@@ -424,8 +436,8 @@ impl App {
                     }
                 })?;
                 let requested = std::mem::replace(path, resolved);
-                if editable && (access.root.is_some() || winc_backend::is_remote(path)) {
-                    let identity = access.inspect(path).map_err(|_| host::denied())?;
+                if editable && (side.root.is_some() || winc_backend::is_remote(path)) {
+                    let identity = side.inspect(path).map_err(|_| host::denied())?;
                     *file = Some(Box::new(Resolved {
                         requested,
                         file: scope::Identity::from_file(identity),
@@ -440,7 +452,7 @@ impl App {
         &mut self,
         plugin: &str,
         job: Job,
-        work: impl FnOnce(&fs::FileAccess<'_>) -> Result<Stage, (i32, String)> + Send + 'static,
+        work: impl FnOnce([&fs::FileAccess<'_>; 2]) -> Result<Stage, (i32, String)> + Send + 'static,
     ) {
         let Some(process) = self
             .plugins
@@ -463,16 +475,23 @@ impl App {
             if done.strong_count() == 0 {
                 return;
             }
-            let access = fs::FileAccess {
-                root: job.root.as_deref(),
+            let cancelled =
+                || job.cancel.is_cancelled() || done.strong_count() == 0 || !job.receipt.valid();
+            let left = fs::FileAccess {
+                root: job.roots[0].as_deref(),
                 limit: PLUGIN_TEXT_LIMIT,
                 session: job.receipt.session.as_ref(),
                 deadline: job.deadline,
-                cancelled: &|| {
-                    job.cancel.is_cancelled() || done.strong_count() == 0 || !job.receipt.valid()
-                },
+                cancelled: &cancelled,
             };
-            let view = work(&access);
+            let right = fs::FileAccess {
+                root: job.roots[1].as_deref(),
+                limit: PLUGIN_TEXT_LIMIT,
+                session: job.receipt.session.as_ref(),
+                deadline: job.deadline,
+                cancelled: &cancelled,
+            };
+            let view = work([&left, &right]);
             let shown = Shown { job, view };
             let Some(done) = done.upgrade() else { return };
             (done.lock().unwrap_or_else(PoisonError::into_inner)).push(shown);
@@ -660,7 +679,7 @@ impl App {
             original,
             sequence,
             receipt,
-            root,
+            roots,
             ..
         } = &job;
         let Some(process) = self
@@ -686,10 +705,12 @@ impl App {
             let reason = t!("plugin-log-code-session-lost").to_owned();
             return self.code_answer(plugin, job.request, method, Err((UNREACHABLE, reason)));
         }
+        let workspace_roots = super::super::file_pages::editor_roots(&self.editor);
         if !current
-            || root
-                .as_deref()
-                .is_some_and(|dir| self.editor.root() != Some(dir))
+            || roots
+                .iter()
+                .flatten()
+                .any(|dir| !workspace_roots.contains_root(dir))
             || original.is_some_and(|(doc, revision)| {
                 process
                     .diffs

@@ -246,6 +246,41 @@ fn other_encodings_can_be_reopened_and_saved_from_the_status_bar() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 纵向滚动不应把横向位置拉回行首；折叠或改短最宽行后则应收回多余的滚动范围。
+#[test]
+fn horizontal_scroll_tracks_the_widest_line_beyond_the_viewport() {
+    let mut app = blank_app(false);
+    app.new_file();
+    let long = "rgb(1,2,3) ".repeat(40);
+    app.run(Command::Insert(format!(
+        "top\n{long}\n{}",
+        "short\n".repeat(200)
+    )));
+    app.select(0, 0);
+    app.set_active_scroll(0.0);
+    let doc = app.editor.active_mut().unwrap();
+    let id = doc.id;
+    doc.update_swatches(std::slice::from_ref(&(0..40)), true);
+    let max = app.text_max_scroll_x();
+    assert!(max > 0.0);
+    app.scroll_editor_by_pixels(id, -max, 0.0);
+    app.scroll_editor_by_pixels(id, 0.0, -100.0 * app.fonts.line_height);
+    assert_eq!(app.editor.active().unwrap().scroll_x, max);
+
+    // 滚远后色块被淘汰，不能把横向位置往回拉。
+    let doc = app.editor.active_mut().unwrap();
+    assert!(doc.update_swatches(std::slice::from_ref(&(100..108)), true));
+    assert_eq!(app.text_max_scroll_x(), max);
+    app.editor.active_mut().unwrap().fold_lines(0, 1);
+    assert_eq!(app.text_max_scroll_x(), 0.0);
+    app.editor.active_mut().unwrap().unfold_at(0);
+    app.set_active_scroll(0.0);
+    assert!(app.text_max_scroll_x() > 0.0);
+    app.select(4, 4 + long.len());
+    app.run(Command::Insert("short".into()));
+    assert_eq!(app.text_max_scroll_x(), 0.0);
+}
+
 /// 屏外的词只用于预填，第一次替换先定位。滚出查找条的留白后，点选仍命中正确的字符。
 #[test]
 fn find_does_not_replace_offscreen_or_shift_text_hits() {

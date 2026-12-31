@@ -27,7 +27,7 @@ mod input;
 mod lsp;
 mod preview;
 #[cfg(unix)]
-mod remote;
+pub(in crate::app) mod remote;
 mod selected;
 mod settings;
 mod table;

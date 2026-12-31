@@ -100,7 +100,7 @@ pub(super) fn save(dir: &Path, image: ClipImage) -> io::Result<PathBuf> {
     let now = SystemTime::now();
     remove_old(dir, now.checked_sub(KEEP).unwrap_or(UNIX_EPOCH));
     let stamp = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    write_new(dir, stamp, "paste.png", &png)
+    write_new(dir, stamp, "paste.png", |path| fs::create_new(path, &png))
 }
 
 /// 删去 `dir` 中修改时间早于 `before` 的 PNG 文件；读不到的目录和删不掉的文件跳过。

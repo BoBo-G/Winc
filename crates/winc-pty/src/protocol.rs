@@ -19,7 +19,7 @@ pub const MAGIC: [u8; 8] = *b"winc-pty";
 /// 协议版本号。
 ///
 /// 消息的格式每变化一次加一。
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 19;
 /// 一条消息的长度上限（字节，64 MiB）。
 ///
 /// 超过上限的消息视为对方出错并断开连接，避免一个错误的长度使对端分配数 GB 内存。
@@ -413,6 +413,13 @@ pub enum Event {
     OpenUrl(String),
     /// 远端 `winc -` 的标准输入管道绝对路径。内容应放入未命名文档，不能作为普通文件打开。
     OpenStdin(Vec<u8>),
+    /// 远端 `GIT_EDITOR` 或 `winc --wait` 请求打开文件并等待标签关闭（OSC 777 `winc-edit`）。
+    OpenWait {
+        /// 已经解开百分号转义的远端等待 FIFO 绝对路径。
+        fifo: Vec<u8>,
+        /// 要打开的文件列表：`(远端绝对路径, 行号, 列号)`，行列从 1 起，0 表示未指定。
+        files: Vec<(Vec<u8>, u64, u64)>,
+    },
     /// Kitty 图形协议事件（传图、放置、删除）。
     Graphics(GraphicsEvent),
 }
@@ -583,13 +590,13 @@ pub fn is_remote_open_path(path: &[u8]) -> bool {
         && !std::str::from_utf8(path).is_ok_and(|s| s.chars().any(char::is_control))
 }
 
-/// 只接受集成脚本临时目录中的标准输入管道名。路径格式不证明文件类型，也不授权删除。
-pub fn is_remote_stdin_path(path: &[u8]) -> bool {
+/// 只接受集成脚本临时目录中名为 `leaf` 的独占 FIFO 路径。路径格式不证明文件类型，也不授权删除。
+pub fn is_remote_fifo_path(path: &[u8], leaf: &[u8]) -> bool {
     if path.len() > MAX_OPEN || !is_remote_open_path(path) {
         return false;
     }
     let mut parts = path[1..].rsplit(|&b| b == b'/');
-    if parts.next() != Some(b"stdin".as_slice()) {
+    if parts.next() != Some(leaf) {
         return false;
     }
     let Some(id) = parts.next().and_then(|dir| dir.strip_prefix(b"winc.")) else {
@@ -598,6 +605,11 @@ pub fn is_remote_stdin_path(path: &[u8]) -> bool {
     id.len() == 10
         && id.iter().all(u8::is_ascii_alphanumeric)
         && parts.all(|part| !part.is_empty() && part != b".")
+}
+
+/// 只接受集成脚本临时目录中的标准输入管道名。路径格式不证明文件类型，也不授权删除。
+pub fn is_remote_stdin_path(path: &[u8]) -> bool {
+    is_remote_fifo_path(path, b"stdin")
 }
 
 /// 是否为远端 `$BROWSER` 请求接受的网址：非空、不超过 2048 字节、不含控制字符、空白、`"` 或
@@ -756,6 +768,9 @@ pub enum ToHelper {
         replay: Vec<u8>,
         /// 保存最近输出的文件：收到 [`ToHelper::Record`] 或主程序退出时写入；为 `None` 时不保存。
         record: Option<Vec<u8>>,
+        /// 保留的终端的地址，见 [`ToHelper::Keep`]：该地址上有保留的终端时接回它，不启动程序，
+        /// 否则照常启动并以该地址保留。为 `None` 时照常启动，不保留。
+        keep: Option<Vec<u8>>,
     },
     /// 写进伪终端的字节（按键已经编码好）。
     Input {
@@ -851,6 +866,15 @@ pub enum ToHelper {
         /// 保存最近输出的文件。
         record: Option<Vec<u8>>,
     },
+    /// 主程序退出后是否保留终端：保留时其中的程序继续运行，下一个辅助进程以同一地址接回它
+    /// （[`ToHelper::Spawn`] 的 `keep`）。以 [`FromHelper::Kept`] 回答。
+    Keep {
+        /// 标签号。
+        tab: u16,
+        /// 地址，是一个还不存在的文件的路径。终端保留期间该文件存在，删掉它时没有接回的终端随之
+        /// 关闭。为 `None` 时不再保留。
+        endpoint: Option<Vec<u8>>,
+    },
     /// 远端的终端有了变化。终端已经关闭时忽略。
     Remote {
         /// 标签号。
@@ -861,6 +885,9 @@ pub enum ToHelper {
 }
 
 /// 主程序转告的远端终端的变化。
+///
+/// 接回保留的终端时，保留它的辅助进程也以这些消息告知变化，标签号没有意义。两个辅助进程的版本
+/// 可能不同：它和 [`RemoteRequest`] 已有的编码不随 [`VERSION`] 变化。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteEvent {
     /// 输出。处理完以后以 [`RemoteRequest::Read`] 回答。
@@ -869,6 +896,21 @@ pub enum RemoteEvent {
     Written(u32),
     /// 命令以这个退出码结束，或与远端的连接已断开（`None`）。此前的输出都已发出。
     End(Option<i32>),
+    /// 已接回保留的终端，是保留的一方发出的第一条消息。
+    Attached {
+        /// 终端现在的尺寸，`screen` 按它写成。
+        size: Size,
+        /// shell 集成、`$BROWSER` 助手和 `GIT_EDITOR` 助手的随机数。
+        nonces: [Option<String>; 3],
+        /// 伪终端改完尺寸后是否自己重画整个视口。
+        repaints: bool,
+        /// 启动的程序的路径。
+        program: Vec<u8>,
+        /// 还原屏幕、回滚缓冲和模式的字节，见 [`crate::Terminal::snapshot`]。
+        screen: Vec<u8>,
+    },
+    /// 保留的终端的前台进程变化。
+    Process(String),
 }
 
 /// 辅助进程请主程序对远端的终端做的事。
@@ -889,6 +931,8 @@ pub enum RemoteRequest {
     Read(u32),
     /// 结束命令，是每个终端的最后一个请求。命令已经结束时没有效果。
     Close,
+    /// 清空屏幕和回滚缓冲，只发给保留终端的辅助进程。
+    Clear,
 }
 
 /// 辅助进程发给主程序的消息。
@@ -989,6 +1033,13 @@ pub enum FromHelper {
         tab: u16,
         /// 请求。
         request: RemoteRequest,
+    },
+    /// 对 [`ToHelper::Keep`] 和 [`ToHelper::Spawn`] 的 `keep` 的回答。
+    Kept {
+        /// 标签号。
+        tab: u16,
+        /// 主程序退出后是否保留终端。无法使用给出的地址时为假。
+        on: bool,
     },
 }
 

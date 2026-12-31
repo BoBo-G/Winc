@@ -171,7 +171,7 @@ impl App {
     /// 标签关闭后检查 `--wait` 等待的标签。其他进程等的全部关闭时让它退出，焦点回到发起命令的
     /// 终端，由其他窗口移来的标签不改变焦点。本进程以 `--wait` 启动时，全部关闭且 `--diff` 均有结果
     /// 后记下，处理完当前事件后退出。
-    pub(super) fn check_waiting(&mut self) {
+    pub(in crate::app) fn check_waiting(&mut self) {
         let mut ended = false;
         let editor = &self.editor;
         self.one_off.callers.retain(|(ids, _, moved)| {

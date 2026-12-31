@@ -133,7 +133,7 @@ fn general() -> Vec<Section> {
 fn appearance(listed: &Listed) -> Vec<Section> {
     let mut interface = vec![S::Zoom, S::StatusBar, S::Animations];
     let mut scrolling = vec![S::WheelZoom, S::MouseWheelSpeed];
-    if cfg!(any(windows, target_os = "macos")) {
+    if cfg!(any(windows, target_os = "macos")) || listed.frame_callback {
         scrolling.push(S::SmoothScrolling);
     }
     if !cfg!(target_os = "macos") {
@@ -295,7 +295,12 @@ fn markdown() -> Vec<Section> {
         ),
         group(
             t!("settings-group-layout"),
-            vec![S::MarkdownDefaultView, S::TextWidth, S::MarkdownFitTables],
+            vec![
+                S::MarkdownDefaultView,
+                S::TextWidth,
+                S::MarkdownFitTables,
+                S::MarkdownAutoSpacing,
+            ],
         ),
         group(
             t!("settings-group-writing"),

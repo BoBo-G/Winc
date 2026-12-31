@@ -52,7 +52,10 @@ impl App {
             let windows = cfg!(windows);
             let dir = os_bytes(folder.join(&cwd).as_os_str());
             let shell = shell.filter(|_| default_shell_applies(&dir, windows));
-            launch_kind(&launch(shell, dir, windows, Integration::Off), windows)
+            launch_kind(
+                &launch(shell, dir, windows, Integration::Off, false),
+                windows,
+            )
         });
         let mut set = Vec::new();
         let mut unset = Vec::new();

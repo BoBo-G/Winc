@@ -44,20 +44,23 @@ pub(crate) fn shell(target: &Target) -> Option<String> {
     guard.as_ref()?.hosts.get(target)?.shell.clone()
 }
 
-/// 返回主机 `target` 生效的服务程序安装目录：单台主机优先，未设置时回退到全局 `remote.serverDir`。
-pub(crate) fn server_dir(target: &Target) -> Option<String> {
+/// 同一次连接从同一份配置中取得安装目录和压缩选项。仅安装目录沿用全局默认值。
+/// 远端容器按自己的目标名配置，不继承宿主机的压缩选项。
+pub(super) fn deployment(target: &Target, programs: Vec<remote::Program>) -> remote::Deploy {
     let guard = HOSTS.lock().unwrap_or_else(PoisonError::into_inner);
-    let reg = guard.as_ref()?;
-    reg.hosts
-        .get(target)
+    let registry = guard.as_ref();
+    let host = registry.and_then(|reg| reg.hosts.get(target));
+    let dir = host
         .and_then(|host| host.server_dir.as_deref())
         .filter(|dir| !dir.is_empty())
-        .or_else(|| {
-            reg.default_server_dir
-                .as_deref()
-                .filter(|dir| !dir.is_empty())
-        })
-        .map(str::to_owned)
+        .or_else(|| registry?.default_server_dir.as_deref())
+        .unwrap_or_default();
+    remote::Deploy {
+        dir: dir.to_owned(),
+        programs,
+        compression: host.is_some_and(|host| host.compression == Some(true))
+            && target.ssh_target().is_some(),
+    }
 }
 
 impl App {
@@ -105,6 +108,7 @@ mod tests {
 
         let mut custom = RemoteHost {
             server_dir: Some("/opt/winc-server".into()),
+            compression: Some(true),
             ..RemoteHost::default()
         };
         custom
@@ -112,17 +116,27 @@ mod tests {
             .insert("HTTP_PROXY".into(), "http://prod:8080".into());
         custom.env.insert("ROLE".into(), "prod".into());
         config.remote_hosts.insert("prod".into(), custom);
+        for name in ["wsl=Ubuntu", "docker=dev", "docker=dev@prod"] {
+            config
+                .remote_hosts
+                .entry(name.into())
+                .or_default()
+                .compression = Some(true);
+        }
 
         install(&config);
 
         let fresh = Target::new("new-box").unwrap();
         let prod = Target::new("prod").unwrap();
 
-        assert_eq!(
-            server_dir(&fresh).as_deref(),
-            Some("~/.local/share/winc-server")
-        );
-        assert_eq!(server_dir(&prod).as_deref(), Some("/opt/winc-server"));
+        let deploy = |target: &Target| deployment(target, Vec::new());
+        assert_eq!(deploy(&fresh).dir, "~/.local/share/winc-server");
+        assert_eq!(deploy(&prod).dir, "/opt/winc-server");
+        assert!(deploy(&prod).compression);
+        assert!(deploy(&Target::new("docker=dev@prod").unwrap()).compression);
+        for name in ["new-box", "wsl=Ubuntu", "docker=dev", "docker=other@prod"] {
+            assert!(!deploy(&Target::new(name).unwrap()).compression, "{name}");
+        }
 
         assert_eq!(
             remote::env(&fresh),

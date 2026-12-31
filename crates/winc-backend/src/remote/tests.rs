@@ -418,6 +418,32 @@ fn rejected_handshake_cannot_dispatch_a_queued_write() {
 }
 
 #[test]
+fn compression_requires_server_confirmation_before_writing() {
+    let (path, file) =
+        crate::local::create_temporary(&std::env::temp_dir(), "compression", true).unwrap();
+    drop(file);
+    let name = crate::host_path::wire(&path);
+    for supported in [false, true] {
+        let (requests, output) = io::pipe().unwrap();
+        let (input, replies) = io::pipe().unwrap();
+        let peer = thread::spawn(move || serve_with_compression(requests, replies, supported));
+        let connection = Connection::attach(input, output, None);
+        connection.hello(None, true).unwrap();
+        assert_eq!(
+            connection.link.compression.load(Ordering::Acquire),
+            supported
+        );
+
+        let bytes = vec![u8::from(supported); 8192];
+        connection.write(&name, &bytes).unwrap();
+        assert_eq!(connection.read(&name).unwrap(), bytes);
+        connection.close();
+        peer.join().unwrap().unwrap();
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn incompatible_or_silent_helpers_fail_the_handshake() {
     let (mut requests, output) = io::pipe().unwrap();
     let (input, mut replies) = io::pipe().unwrap();
@@ -444,7 +470,7 @@ fn incompatible_or_silent_helpers_fail_the_handshake() {
     // 对端保持管道打开但不答复。用已到期的截止时间模拟启动超时，不等待真实的安装时限。
     let (input, _open) = io::pipe().unwrap();
     let silent = Connection::attach(input, io::sink(), None);
-    let error = silent.hello(Some(Instant::now())).unwrap_err();
+    let error = silent.hello(Some(Instant::now()), false).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
 }
 

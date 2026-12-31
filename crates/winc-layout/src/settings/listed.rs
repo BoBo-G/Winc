@@ -5,6 +5,8 @@ use super::*;
 /// 设置页中随状态列出的行：格式化页的各语言，Vim 分组下与快捷键冲突的键。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Listed {
+    /// 窗口可由合成器的帧回调驱动平滑滚动。
+    pub frame_callback: bool,
     /// 决定各组是否展开的设置值，搜索时也列出收起的子项。
     pub details: SettingDetails,
     /// 「格式化工具」一组列出的语言 id。
@@ -240,9 +242,12 @@ impl Listed {
             .any(|(language, name)| *language == id && name.to_lowercase().contains(query)))
     }
 
-    /// 返回设置项 `setting` 的说明。「保存时格式化」有随插件变化的说明时用它；已信任仓库显示完整路径。
+    /// 返回设置项的说明，含插件提供的说明、保存时格式化的提示和已信任仓库的路径。
     pub fn description(&self, setting: Setting) -> Option<Cow<'_, str>> {
         match (setting, &self.format_on_save_note) {
+            (Setting::PluginValue(..), _) => self
+                .plugin_value(setting)
+                .map(|value| Cow::Borrowed(value.description.as_str())),
             (Setting::FormatOnSave, Some(note)) => Some(Cow::Borrowed(note)),
             (Setting::GitTrustedRepo(i), _) => self
                 .git_trusted_repos

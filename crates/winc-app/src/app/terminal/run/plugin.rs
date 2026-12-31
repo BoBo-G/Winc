@@ -957,7 +957,7 @@ fn plugin_shell(folder: &Path, shell: Option<&str>) -> ShellKind {
         .as_deref()
         .filter(|_| default_shell_applies(&dir, cfg!(windows)));
     launch_kind(
-        &launch(shell, dir, cfg!(windows), Integration::Off),
+        &launch(shell, dir, cfg!(windows), Integration::Off, false),
         cfg!(windows),
     )
 }

@@ -435,7 +435,10 @@ impl App {
         self.settings.error = self.broken_font(self.settings.selected.page());
         self.settings.keyboard = false;
         self.settings.hover = None;
-        self.settings.listed = Listed::default();
+        self.settings.listed = Listed {
+            frame_callback: self.waits_for_callback(),
+            ..Default::default()
+        };
         self.sync_settings_listed();
         if self.plugins.is_some() {
             self.refresh_plugin_details();

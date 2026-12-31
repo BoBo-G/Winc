@@ -174,7 +174,7 @@ impl Diff {
 
 /// 每次只保留一个待恢复文件的内容，应用后再读取下一个。
 struct Started {
-    root: PathBuf,
+    root: Option<PathBuf>,
     remaining: std::vec::IntoIter<(PathBuf, Mode)>,
     first: Option<Failure>,
     result: Receiver<Prepared>,
@@ -459,7 +459,10 @@ impl App {
                 Some(mut started) => match started.result.try_recv() {
                     Ok(_)
                         if !job.receipt.valid()
-                            || self.editor.root().unwrap_or(Path::new("")) != started.root =>
+                            || started
+                                .root
+                                .as_deref()
+                                .is_some_and(|dir| !self.workspace_roots().contains_root(dir)) =>
                     {
                         Err(host::lost())
                     }
@@ -491,9 +494,10 @@ impl App {
                         if let Err(error) = outcome {
                             started.first.get_or_insert(error);
                         }
-                        if let Some(next) =
-                            self.prepare_reject(plugin, &started.root, &mut started.remaining)
+                        if let Some((next_root, next)) =
+                            self.prepare_reject(plugin, &mut started.remaining)
                         {
+                            started.root = next_root;
                             started.result = next;
                             job.started = Some(started);
                             return self.queue_front(plugin, job);
@@ -533,9 +537,8 @@ impl App {
         if self.editor.all_locked() && !matches!(job.kind, Kind::Keep(_)) {
             return Err((READ_ONLY, t!("editor-readonly-all").to_owned()));
         }
-        let root = self.editor.root().map(Path::to_owned);
         let mut remaining = Vec::new().into_iter();
-        let result = match &mut job.kind {
+        let (root, result) = match &mut job.kind {
             Kind::Write { file, text } => {
                 let path = (self.code_reach(file).ok()).filter(|p| !winc_backend::is_remote(p));
                 let Some(path) = path else {
@@ -546,7 +549,7 @@ impl App {
                     let error = place::Unreachable::NotLocal(shown);
                     return Err((host::UNREACHABLE, error.text()));
                 };
-                let Some(workspace) = root.clone() else {
+                let Some(workspace) = self.workspace_root_for(&path) else {
                     return Err(outside(&path));
                 };
                 // 文件开头的 BOM 会在重读时被解释为编码标志，NUL 会改变文本识别结果。
@@ -571,12 +574,14 @@ impl App {
                     .and_then(|changes| changes.get(&key))
                     .map(|b| b.saved);
                 let text = std::mem::take(text);
-                self.prepare_write(plugin, move || {
+                let root = workspace.clone();
+                let rx = self.prepare_write(plugin, move || {
                     let result = prepare(&path, &workspace, Mode::Write, saved, snapshot.as_ref());
                     Prepared::Write(
                         result.map(|resolved| resolved.writing(text, snapshot, saved.is_none())),
                     )
-                })
+                });
+                (Some(root), rx)
             }
             Kind::Keep(paths) => {
                 let paths = self.change_paths(paths.as_deref());
@@ -584,18 +589,18 @@ impl App {
                 return Ok(None);
             }
             Kind::Reject(paths) => {
-                let Some(workspace) = root.as_deref() else {
+                if self.editor.root().is_none() {
                     return Ok(None);
-                };
+                }
                 remaining = self.reject_items(plugin, paths.as_deref()).into_iter();
-                let Some(next) = self.prepare_reject(plugin, workspace, &mut remaining) else {
+                let Some(next) = self.prepare_reject(plugin, &mut remaining) else {
                     return Ok(None);
                 };
                 next
             }
         };
         Ok(Some(Started {
-            root: root.unwrap_or_default(),
+            root,
             remaining,
             first: None,
             result,
@@ -605,19 +610,28 @@ impl App {
     fn prepare_reject(
         &self,
         plugin: &str,
-        root: &Path,
         remaining: &mut std::vec::IntoIter<(PathBuf, Mode)>,
-    ) -> Option<Receiver<Prepared>> {
+    ) -> Option<(Option<PathBuf>, Receiver<Prepared>)> {
         let changes = self.plugins.as_ref()?.code.changes.get(plugin)?;
         let (path, mode, baseline) = remaining.find_map(|(path, mode)| {
             let baseline = changes.get(&path)?;
             Some((path, mode, baseline))
         })?;
         if self.has_open_file_page(&path) {
-            return Some(
+            return Some((
+                None,
                 self.prepare_write(plugin, move || Prepared::Reject(path, Err(changed()))),
-            );
+            ));
         }
+        let Some(root) = self.workspace_root_for(&path) else {
+            return Some((
+                None,
+                self.prepare_write(plugin, move || {
+                    let error = outside(&path);
+                    Prepared::Reject(path, Err(error))
+                }),
+            ));
+        };
         let saved = baseline.saved;
         let doc = self
             .editor
@@ -628,37 +642,40 @@ impl App {
         let text = baseline.text.clone();
         let format = baseline.format.clone();
         let private = doc.is_none() && self.is_user_config(&path);
-        let root = root.to_owned();
-        Some(self.prepare_write(plugin, move || {
-            let result = prepare(&path, &root, mode, Some(saved), snapshot.as_ref()).and_then(
-                |mut resolved| {
-                    if resolved.digest == Some(saved.digest)
-                        && let Some(text) = text
-                    {
-                        if let Some(doc) = snapshot {
-                            resolved.diff =
-                                Some(Diff::new(&rope_string(&doc.text), &text, doc.selection));
-                        } else {
-                            let format = format.ok_or_else(host::lost)?;
-                            let version = resolved.version.ok_or_else(changed)?;
-                            let staged = format
-                                .stage_text_copy(
-                                    &resolved.path,
-                                    &root,
-                                    matches!(mode, Mode::Restore),
-                                    &text,
-                                    private,
-                                    version,
-                                )
-                                .map_err(|e| write_error(&path, &e))?;
-                            resolved.disk = Disk::Staged(staged, private);
+        let checked_root = root.clone();
+        Some((
+            Some(checked_root),
+            self.prepare_write(plugin, move || {
+                let result = prepare(&path, &root, mode, Some(saved), snapshot.as_ref()).and_then(
+                    |mut resolved| {
+                        if resolved.digest == Some(saved.digest)
+                            && let Some(text) = text
+                        {
+                            if let Some(doc) = snapshot {
+                                resolved.diff =
+                                    Some(Diff::new(&rope_string(&doc.text), &text, doc.selection));
+                            } else {
+                                let format = format.ok_or_else(host::lost)?;
+                                let version = resolved.version.ok_or_else(changed)?;
+                                let staged = format
+                                    .stage_text_copy(
+                                        &resolved.path,
+                                        &root,
+                                        matches!(mode, Mode::Restore),
+                                        &text,
+                                        private,
+                                        version,
+                                    )
+                                    .map_err(|e| write_error(&path, &e))?;
+                                resolved.disk = Disk::Staged(staged, private);
+                            }
                         }
-                    }
-                    Ok(Box::new(resolved))
-                },
-            );
-            Prepared::Reject(path, result)
-        }))
+                        Ok(Box::new(resolved))
+                    },
+                );
+                Prepared::Reject(path, result)
+            }),
+        ))
     }
 
     /// 把恢复用的光标映射交给工作线程，当用户在文件读取期间移动了选区时避免在界面线程差分全文。
@@ -890,7 +907,7 @@ impl App {
         if private && !self.check_user_config_encoding(format.encoding()) {
             return Err(not_text(&key));
         }
-        let root = self.editor.root().ok_or_else(host::lost)?.to_owned();
+        let root = self.workspace_root_for(&key).ok_or_else(host::denied)?;
         let allow_git = written.is_none();
         let doc = self.editor.document_mut(id).ok_or_else(host::lost)?;
         // UTF-8 直接复用后台的文字摘要。其他编码在写出时计算摘要，避免再次编码整份文档。

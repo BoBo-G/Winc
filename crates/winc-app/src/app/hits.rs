@@ -11,6 +11,20 @@ pub(crate) struct ResetLink {
     pub(crate) area: Rect,
 }
 
+/// 正文双向显示行的实际字形簇边界。只保留当前帧可见的行。
+pub(crate) struct BidiHit {
+    pub(crate) doc: DocumentId,
+    pub(crate) revision: u64,
+    /// 同一文档在并排窗格中可使用不同断行宽度。
+    pub(crate) wrap: Option<(usize, usize)>,
+    pub(crate) line: usize,
+    pub(crate) part: usize,
+    /// 当前段可放置光标的字符偏移，软换行处的行尾属于下一段。
+    pub(crate) start: usize,
+    pub(crate) last: usize,
+    pub(crate) layout: winc_core::text::RowX,
+}
+
 /// 内联提示中一部分文字的命中范围。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InlayHit {
@@ -31,6 +45,41 @@ pub(crate) struct InlaySpot {
     pub(crate) nth: usize,
     /// 这一部分在提示的各部分中的序号（从 0 起）。
     pub(crate) part: usize,
+}
+
+/// 本帧画出的侧栏「提交历史」详情卡片，供指针命中测试和右键菜单使用。
+#[derive(Debug, Clone)]
+pub(crate) struct HistoryCardHit {
+    /// 卡片所属的提交行序号。
+    pub(crate) index: usize,
+    /// 卡片矩形。
+    pub(crate) card: Rect,
+    /// 卡片与行之间的空隙；指针经过时卡片保持显示。
+    pub(crate) bridge: Rect,
+    /// 卡片中可点击的网址链接。
+    pub(crate) links: Vec<(Rect, String)>,
+    /// 卡片显示的提交说明文本。
+    pub(crate) message: String,
+}
+
+/// 返回 `links` 中包含 `(x, y)` 的网址。
+pub(crate) fn link_at(links: &[(Rect, String)], x: f32, y: f32) -> Option<&str> {
+    links
+        .iter()
+        .find(|(rect, _)| rect.contains(x, y))
+        .map(|(_, url)| url.as_str())
+}
+
+impl HistoryCardHit {
+    /// (`x`, `y`) 是否在卡片或它与行之间的空隙上。
+    pub(crate) fn holds(&self, x: f32, y: f32) -> bool {
+        self.card.contains(x, y) || self.bridge.contains(x, y)
+    }
+
+    /// 返回 (`x`, `y`) 处的链接地址。
+    pub(crate) fn link_at(&self, x: f32, y: f32) -> Option<&str> {
+        link_at(&self.links, x, y)
+    }
 }
 
 /// 诊断下划线或问题圆点的命中范围，以及读取该诊断所需的位置。
@@ -91,6 +140,7 @@ pub struct Hits {
     pub(crate) lsp_diagnostics: Vec<DiagnosticHit>,
     /// 可见内联提示各部分的命中范围。
     pub(crate) inlays: Vec<InlayHit>,
+    pub(crate) bidi: Vec<BidiHit>,
     /// 快速修复灯泡的点击区域。
     pub(crate) lsp_actions: Option<Rect>,
     /// 语言提示卡片（签名、悬停说明或诊断说明）的位置。
@@ -130,6 +180,10 @@ pub struct Hits {
     pub(crate) inline_blame: Option<(Rect, usize)>,
     /// 行尾追溯的悬停卡片，绘制时记录。
     pub(crate) blame_card: Option<crate::app::git::blame::BlameCardHit>,
+    /// 侧栏「提交历史」的悬停详情卡片，绘制时记录。
+    pub(crate) history_card: Option<HistoryCardHit>,
+    /// Git 日志详情栏提交说明中的链接命中矩形。
+    pub(crate) log_links: Vec<(Rect, String)>,
     /// 提交视图中的可点击区域，绘制时更新。
     pub(crate) commit: Vec<(Rect, CommitTarget)>,
     /// 侧栏搜索空状态中「打开目录」按钮的位置。
@@ -149,6 +203,8 @@ pub struct Hits {
     pub(crate) plugin_status: Vec<(Rect, usize)>,
     /// 文件树标题行上插件按钮的区域。
     pub(crate) plugin_sidebar: Vec<(Rect, usize)>,
+    /// 提交视图底部提交卡片上插件按钮的区域。
+    pub(crate) plugin_git_commit: Vec<(Rect, usize)>,
     /// 状态栏路径绘制时的文档、文件路径和段数摘要，核对点击是否还对应同一段。
     pub(crate) crumb_key: Option<u64>,
     /// 状态栏路径中各段的可点击区域，以及段序号。
@@ -283,6 +339,22 @@ pub struct Hits {
 }
 
 impl Hits {
+    /// 只使用当前文档版本和断行宽度下实际绘制过的布局。
+    pub(crate) fn bidi_hit(
+        &self,
+        doc: &winc_editor::Document,
+        line: usize,
+        part: usize,
+    ) -> Option<&BidiHit> {
+        self.bidi.iter().find(|hit| {
+            hit.line == line
+                && hit.part == part
+                && hit.doc == doc.id
+                && hit.revision == doc.revision
+                && hit.wrap == doc.wrap_width()
+        })
+    }
+
     /// 返回覆盖窗口坐标 (`x`, `y`) 的最顶层插件悬浮弹层及其命中区间。
     pub(crate) fn page_popover_at(&self, x: f32, y: f32) -> Option<(Rect, std::ops::Range<usize>)> {
         self.page_popovers
@@ -299,6 +371,7 @@ impl Hits {
         let Hits {
             lsp_diagnostics,
             inlays,
+            bidi,
             lsp_actions,
             lsp_card,
             lsp_diagnostic_card,
@@ -318,6 +391,8 @@ impl Hits {
             long_lines,
             inline_blame,
             blame_card,
+            history_card,
+            log_links,
             commit,
             search_open_folder,
             conflict_card,
@@ -328,6 +403,7 @@ impl Hits {
             status_buttons,
             plugin_status,
             plugin_sidebar,
+            plugin_git_commit,
             crumb_key,
             crumbs,
             tree_tools,
@@ -389,6 +465,7 @@ impl Hits {
         } = self;
         lsp_diagnostics.clear();
         inlays.clear();
+        bidi.clear();
         *lsp_actions = None;
         *lsp_card = None;
         *lsp_diagnostic_card = None;
@@ -418,6 +495,8 @@ impl Hits {
         long_lines.clear();
         *inline_blame = None;
         *blame_card = None;
+        *history_card = None;
+        log_links.clear();
         commit.clear();
         *search_open_folder = None;
         *conflict_card = None;
@@ -428,6 +507,7 @@ impl Hits {
         status_buttons.clear();
         plugin_status.clear();
         plugin_sidebar.clear();
+        plugin_git_commit.clear();
         *crumb_key = None;
         crumbs.clear();
         tree_tools.clear();

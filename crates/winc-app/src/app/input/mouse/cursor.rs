@@ -198,7 +198,9 @@ impl App {
             )
             || matches!(target, Target::Table) && self.preview.table_layout.over_text(x, y)
             || matches!(target, Target::MarkdownText(None))
-            || (matches!(target, Target::LogText) && self.log_text_at(x, y, false).is_some());
+            || (matches!(target, Target::LogText)
+                && self.log_text_at(x, y, false).is_some()
+                && self.log_link_at(x, y).is_none());
 
         let icon = if let Hover::ResizeEdge(direction) = self.pointer.hover {
             resize_cursor(direction)
@@ -281,6 +283,8 @@ impl App {
         } else if matches!(self.pointer.drag, Drag::GitPanelDivider { .. } | Drag::ApiSplit)
             || self.pointer.hover == Hover::GitPanel(crate::app::git::panel::PanelHit::Divider)
             || self.pointer.hover == Hover::Api(crate::app::api::ApiHit::SplitDivider)
+            || self.log_commit_info_dividing()
+            || self.pointer.hover == Hover::Log(crate::app::git::log::LogTarget::CommitInfoDivider)
         {
             CursorIcon::RowResize
         } else if let (Drag::TerminalDivider { dock, .. }, _) | (_, Hover::TerminalDivider(dock)) =
@@ -361,6 +365,19 @@ impl App {
                         | crate::app::api::ApiHit::RespParamRequired(_)
                 )
             )
+            || matches!(target, Target::BlameCard)
+                && self
+                    .hits
+                    .blame_card
+                    .as_ref()
+                    .is_some_and(|c| c.link_at(x, y).is_some())
+            || matches!(target, Target::HistoryCard)
+                && self
+                    .hits
+                    .history_card
+                    .as_ref()
+                    .is_some_and(|c| c.link_at(x, y).is_some())
+            || matches!(target, Target::LogText) && self.log_link_at(x, y).is_some()
             || matches!(target, Target::InlineBlame(_)) && self.command_held()
             || matches!(target, Target::PluginNote(key) if self.plugin_note_clickable(key))
             || self.terminal.link.is_some()

@@ -321,7 +321,7 @@ impl ConfigFile {
             ["remote", "hosts", _, field] if hosts::FIELDS.contains(field) => match *field {
                 "forwardPorts" => Hint::Array.choices(),
                 "shell" | "serverDir" => Hint::String.choices(),
-                "watch" => Hint::Bool.choices(),
+                "compression" | "watch" => Hint::Bool.choices(),
                 _ => Hint::Object.choices(),
             },
             ["remote", "hosts", _, "env", _] | ["terminal", "shells", _] => Hint::String.choices(),

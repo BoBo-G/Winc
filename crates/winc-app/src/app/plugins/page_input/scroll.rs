@@ -1,6 +1,7 @@
-//! 页面的纵向滚动先作用于指针下最内层的容器，剩余位移逐层传递。
+//! 页面的纵向滚动先作用于指针下最内层的容器，剩余位移逐层传递。标记了 `scroll: "contain"`
+//! 的容器在同一次滚动中不向外传递。
 
-use super::super::pages::PageView;
+use super::super::pages::{NodeKind, PageView};
 use super::*;
 use crate::app::scroll::wheel::WHEEL_GESTURE_GAP;
 use std::time::Instant;
@@ -26,9 +27,14 @@ impl App {
         let Some(page) = self.plugins.as_mut().and_then(|p| p.pages.get_mut(doc)) else {
             return;
         };
+        if (page.view.scrolled).is_none_or(|at| at.elapsed() >= WHEEL_GESTURE_GAP) {
+            page.view.held = None;
+        }
         if dy != 0.0 {
             page.view.scrolled = Some(Instant::now());
         }
+        // 拖选文字时自动滚动不受限制，选区可以延伸到容器在页面可见范围之外的部分。
+        let wheel = matches!(self.pointer.drag, Drag::None);
         for bar in self.preview.pages.bars(doc, revision, view) {
             let Some(id) = &bar.key else { continue };
             if bar.across || !bar.clip.contains(x, y) {
@@ -44,9 +50,21 @@ impl App {
             if next != offset {
                 dy -= offset - next;
                 page.view.set_offset(id, next, bar.max, bar.end);
+                if wheel
+                    && let PageState::Ready(tree) = &page.state
+                    && let Some(NodeKind::Box {
+                        scroll_contain: true,
+                        ..
+                    }) = tree.find(id).map(|node| &node.kind)
+                {
+                    page.view.held = Some(Arc::clone(id));
+                }
                 if dy.abs() < 0.0001 {
                     return;
                 }
+            }
+            if wheel && page.view.held.as_ref() == Some(id) {
+                return;
             }
         }
         if popover.is_some() {

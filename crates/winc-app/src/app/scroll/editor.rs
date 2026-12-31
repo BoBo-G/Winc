@@ -470,7 +470,18 @@ impl App {
         // 截断行只滚动到显示部分的末尾，避免视口移到空白处。
         let limit = doc.line_limit(line);
         let axis = self.metrics.text_x(0.0);
-        let x = |col: usize| axis.x(doc.col_to_x(line, col.min(limit), tab_width));
+        let measured = self.hits.bidi_hit(doc, line, 0);
+        let fallback = measured
+            .is_none()
+            .then(|| doc.visual_row(line, tab_width))
+            .flatten();
+        let visual = measured.map(|hit| &hit.layout).or(fallback.as_ref());
+        let x = |col: usize| {
+            axis.x(visual.map_or_else(
+                || doc.col_to_x(line, col.min(limit), tab_width),
+                |row| row.x_of(col),
+            ))
+        };
         let caret_x = x(col);
         let room = (width - pad - bar).max(0.0);
         let margin = (cell * 4.0).min(room / 2.0);

@@ -12,6 +12,7 @@ impl App {
                 request: None,
                 token: 1,
                 run: true,
+                scope_root: None,
                 stage: None,
                 cancel: Cancel::default(),
             });
@@ -246,6 +247,7 @@ fn reopened_folder_rejects_a_queued_file_reply() {
         request: None,
         token: 1,
         run: false,
+        scope_root: None,
         stage: None,
         cancel: cancel.clone(),
     });
@@ -464,6 +466,7 @@ fn allows_max_jobs_concurrent_reads_and_throttles_actual_reply_bytes() {
         app.code_spawn(
             plugin,
             (Json::Number(i as f64), "winc/readFile", None),
+            None,
             false,
             receipt.clone(),
             move |_, _| {
@@ -482,6 +485,7 @@ fn allows_max_jobs_concurrent_reads_and_throttles_actual_reply_bytes() {
     app.code_spawn(
         plugin,
         (Json::Number(MAX_JOBS as f64), "winc/readFile", None),
+        None,
         false,
         receipt.clone(),
         |_, _| Ok(Payload::File(Json::Null)),
@@ -506,6 +510,7 @@ fn allows_max_jobs_concurrent_reads_and_throttles_actual_reply_bytes() {
     app.code_spawn(
         plugin,
         (Json::Number(1.0), "winc/readFile", None),
+        None,
         false,
         receipt,
         |_, _| Ok(Payload::File(Json::Null)),
@@ -695,16 +700,17 @@ fn red_team_hardening_guards() {
 
     // scope: 无文件权限的插件不可见未命名缓冲区和外部路径。
     let root = Path::new("/work");
+    let roots = scope::WorkspaceRoots::single(Some(root), None);
     assert!(!scope::untitled_permitted(&[]));
     assert!(scope::untitled_permitted(&[Permission::WorkspaceFiles]));
     assert_eq!(
-        scope::path_visible(&[], (Some(root), None), Some(Path::new("/work/a.rs"))),
+        scope::path_visible(&[], roots, Some(Path::new("/work/a.rs"))),
         None
     );
     assert_eq!(
         scope::path_visible(
             &[Permission::WorkspaceFiles],
-            (Some(root), None),
+            roots,
             Some(Path::new("/work/a.rs"))
         ),
         Some(Path::new("/work/a.rs"))
@@ -712,7 +718,7 @@ fn red_team_hardening_guards() {
     assert_eq!(
         scope::path_visible(
             &[Permission::WorkspaceFiles],
-            (Some(root), None),
+            roots,
             Some(Path::new("/etc/passwd"))
         ),
         None
@@ -754,7 +760,7 @@ fn red_team_hardening_guards() {
         revision: 3,
     }));
     let Json::Object(redacted) =
-        targets::opened_params_for(page, &[Permission::WorkspaceFiles], (Some(root), None))
+        targets::opened_params_for(page, &[Permission::WorkspaceFiles], roots)
     else {
         panic!("expected object");
     };
@@ -762,7 +768,7 @@ fn red_team_hardening_guards() {
     assert_eq!(redacted.get("remote"), Some(&Json::Null));
     page.preview.as_mut().unwrap().path = Some(PathBuf::from("/work/notes.md"));
     let Json::Object(visible) =
-        targets::opened_params_for(page, &[Permission::WorkspaceFiles], (Some(root), None))
+        targets::opened_params_for(page, &[Permission::WorkspaceFiles], roots)
     else {
         panic!("expected object");
     };

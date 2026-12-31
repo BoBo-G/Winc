@@ -13,6 +13,9 @@ terminal-tab-remote = { $name } ({ $host })
 terminal-new = 新建终端
 terminal-more = 更多操作
 terminal-switch = 切换终端
+terminal-keep-running = 关闭窗口后保持运行
+terminal-stop-keeping = 关闭窗口后不再保持运行
+terminal-keep-failed = 无法让此终端在关闭窗口后保持运行
 terminal-module-disabled = 终端模块未启用
 
 ## 终端组件
@@ -89,8 +92,9 @@ terminal-close-confirm = 要结束「{ $name }」吗？
 terminal-close-confirm-detail = 关闭此终端标签页将结束其中正在运行的程序。
 terminal-paste-confirm = 要将 { $count } 行文字粘贴到终端吗？
 terminal-paste-confirm-detail = 终端中的程序未开启括号粘贴，每一行将作为单独的命令立即执行。
-terminal-upload-started = 正在把剪贴板中的内容传到 { $host }…
-terminal-upload-failed = 无法把剪贴板中的内容传到远端主机：{ $error }
+terminal-upload-started = 正在把文件传到 { $host }…
+terminal-upload-failed = 无法把文件传到远端主机：{ $error }
+terminal-upload-other-host = 无法将其他主机上的文件传到此终端
 terminal-upload-folder = 不能把文件夹粘贴到远端终端：{ $name }
 terminal-upload-too-large = { $size } 太大，没有传到远端主机（每次最多 { $limit }）
 terminal-upload-no-image = 剪贴板中的图片无法读取

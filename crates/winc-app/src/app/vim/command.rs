@@ -311,6 +311,11 @@ impl App {
             return false;
         };
         let ctrl = self.pointer.modifiers.control_key();
+        let alt = self.pointer.modifiers.alt_key();
+        let super_key = self.pointer.modifiers.super_key();
+        let shift = self.pointer.modifiers.shift_key();
+        let plain_ctrl = ctrl && !alt && !super_key && !shift;
+        let no_mod = !ctrl && !alt && !super_key && !shift;
         let mut remote = None;
         let handled = if std::mem::take(&mut line.register) {
             let name = base.chars().next().filter(|_| base.chars().count() == 1);
@@ -318,18 +323,29 @@ impl App {
                 self.edit_field(|field| field.insert(&text));
             }
             true
-        } else if ctrl && base == "r" {
+        } else if plain_ctrl && base == "r" {
             line.register = true;
+            true
+        } else if plain_ctrl && base == "w" {
+            line.recall = None;
+            line.completion = None;
+            line.listing = None;
+            self.edit_field(|field| field.delete(crate::field::Unit::Word, false));
             true
         } else {
             match key {
-                Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) => {
+                Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) if no_mod => {
                     let older = *key == Key::Named(NamedKey::ArrowUp);
                     self.vim_recall(&mut line, older);
                     true
                 }
-                Key::Named(NamedKey::Tab) if self.bars.prompt_kind == PromptKind::VimCommand => {
-                    remote = self.vim_complete(&mut line, self.pointer.modifiers.shift_key());
+                Key::Named(NamedKey::Tab)
+                    if self.bars.prompt_kind == PromptKind::VimCommand
+                        && !ctrl
+                        && !alt
+                        && !super_key =>
+                {
+                    remote = self.vim_complete(&mut line, shift);
                     true
                 }
                 // 单独的修饰键不打断翻阅与补全。

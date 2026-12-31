@@ -53,6 +53,7 @@ fn to_helper() -> Vec<ToHelper> {
             banner: Vec::new(),
             replay: b"\x1b[0;1mok\x1b[0m\r\n".to_vec(),
             record: Some("/tmp/记录/1".into()),
+            keep: Some("/tmp/记录/2".into()),
         },
         ToHelper::Spawn {
             tab: 8,
@@ -67,6 +68,7 @@ fn to_helper() -> Vec<ToHelper> {
             banner: b"\x1b[2m> run\x1b[0m\r\n".to_vec(),
             replay: Vec::new(),
             record: None,
+            keep: None,
         },
         ToHelper::Input {
             tab: 1,
@@ -114,6 +116,18 @@ fn to_helper() -> Vec<ToHelper> {
         remote(RemoteEvent::Written(1 << 20)),
         remote(RemoteEvent::End(Some(-1))),
         remote(RemoteEvent::End(None)),
+        remote(RemoteEvent::Attached {
+            size,
+            nonces: [Some("ab".into()), None, Some("cd".into())],
+            repaints: true,
+            program: b"/bin/zsh".to_vec(),
+            screen: b"\x1b[0m$ ".to_vec(),
+        }),
+        remote(RemoteEvent::Process("vim".into())),
+        ToHelper::Keep {
+            tab: 1,
+            endpoint: Some("/tmp/记录/2".into()),
+        },
     ]
 }
 
@@ -305,6 +319,13 @@ fn from_helper() -> Vec<FromHelper> {
             tab: 4,
             event: Event::OpenStdin(b"/tmp/\xff/winc.aB09xz67Yt/stdin".to_vec()),
         },
+        FromHelper::Event {
+            tab: 4,
+            event: Event::OpenWait {
+                fifo: b"/tmp/winc.aB09xz67Yt/wait".to_vec(),
+                files: vec![(b"/srv/COMMIT_EDITMSG".to_vec(), 3, 5)],
+            },
+        },
         FromHelper::Process {
             tab: 1,
             name: "cargo".into(),
@@ -340,6 +361,8 @@ fn from_helper() -> Vec<FromHelper> {
         remote(RemoteRequest::Resize(size)),
         remote(RemoteRequest::Read(7)),
         remote(RemoteRequest::Close),
+        remote(RemoteRequest::Clear),
+        FromHelper::Kept { tab: 3, on: true },
     ]
 }
 

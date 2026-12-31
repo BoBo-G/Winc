@@ -90,4 +90,5 @@ pub(super) const MARKDOWN: &[Field] = &[
         },
     },
     bool_field!("fitTablesToTextWidth", markdown_fit_tables),
+    bool_field!("autoSpacing", markdown_auto_spacing),
 ];

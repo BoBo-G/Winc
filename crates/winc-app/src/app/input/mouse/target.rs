@@ -251,6 +251,7 @@ impl App {
                 | Target::Log(crate::app::git::log::LogTarget::BranchesEdge)
                 | Target::Log(crate::app::git::log::LogTarget::AuthorEdge)
                 | Target::Log(crate::app::git::log::LogTarget::RefsEdge)
+                | Target::Log(crate::app::git::log::LogTarget::CommitInfoDivider)
                 | Target::Diff(crate::app::DiffTarget::FilesEdge | crate::app::DiffTarget::Split)
         )
     }
@@ -398,6 +399,12 @@ impl App {
                 hover @ Hover::InlineBlame(_) => hover,
                 _ => Hover::None,
             },
+            // 指针从「提交历史」行移到详情卡片上时保持卡片显示。
+            Target::HistoryCard => self.hits.history_card.as_ref().map_or(Hover::None, |card| {
+                Hover::Commit(crate::app::CommitTarget::History(
+                    crate::app::git::commit::HistoryTarget::Commit(card.index),
+                ))
+            }),
             Target::ChangeMark(hunk) => Hover::ChangeMark(hunk),
             Target::Editor if let Some(hit) = self.inlay_hit(x, y) => Hover::Inlay(hit.spot),
             Target::Editor | Target::Gutter | Target::CombinedBody | Target::Breakpoint(_)
@@ -605,8 +612,8 @@ impl App {
         {
             return Target::LspFix;
         }
-        // 行尾追溯卡片：「查看提交」可点，其余部分遮挡下方的文字。
-        if let Some(card) = self.hits.blame_card
+        // 行尾追溯卡片：「查看提交」与链接可点，其余部分遮挡下方的文字。
+        if let Some(card) = &self.hits.blame_card
             && card.holds(x, y)
             && !under_panel
         {
@@ -614,6 +621,13 @@ impl App {
                 true => Target::BlameOpen(card.line),
                 false => Target::BlameCard,
             };
+        }
+        // 侧栏「提交历史」悬停详情卡片。
+        if let Some(card) = &self.hits.history_card
+            && card.holds(x, y)
+            && !under_panel
+        {
+            return Target::HistoryCard;
         }
         // 语言提示卡片：滚动、选择其中的文字和点击链接，遮挡下方的文字。
         if let Some(index) = self.lsp_tip_at(x, y)
@@ -1247,6 +1261,8 @@ pub(super) enum Target {
     BlameCard,
     /// 行尾追溯卡片中的「查看提交」，参数为行号。
     BlameOpen(usize),
+    /// 侧栏「提交历史」的悬停详情卡片。
+    HistoryCard,
     /// 行号栏上标出的改动，参数为改动块的序号。
     ChangeMark(usize),
     /// `.http` 文件行号栏中发送请求的按钮，参数为请求行的行号（从 0 起）。

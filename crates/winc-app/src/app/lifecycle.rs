@@ -70,6 +70,8 @@ pub(crate) struct FrameState {
 
 /// 各字体的行高、基线等尺寸和字符格的宽度（逻辑像素），随字体设置和缩放比例更新。
 pub(crate) struct TextMetrics {
+    /// 截断说明与「显示整行」各自占用的宽度，含左侧间距（逻辑像素）。
+    truncation: (f32, f32),
     /// 界面字体的行高、基线等尺寸（逻辑像素）。
     pub ui: Metrics,
     /// 等宽字体的行高、基线等尺寸（逻辑像素）。
@@ -128,6 +130,23 @@ impl TextMetrics {
         }
     }
 
+    /// 绘制期间字体系统由当前帧独占。提前测量，保持滚动限位与绘制使用相同的宽度。
+    fn measure_truncation(fonts: &FontSystem, sizes: &ViewFonts) -> (f32, f32) {
+        let font = Font::ui(sizes.ui_small);
+        let note = winc_i18n::t!("editor-line-truncated", count = MAX_LINE_CHARS);
+        (
+            4.0 + fonts.measure(font, &note),
+            8.0 + fonts.measure(font, winc_i18n::t!("editor-line-show-whole")),
+        )
+    }
+
+    /// 按列对齐的表格只显示截断说明，不提供「显示整行」。
+    pub(in crate::app) fn truncation_units(&self, aligned: bool) -> usize {
+        let (note, action) = self.truncation;
+        let width = if aligned { note } else { note + action };
+        (width / self.cell).ceil() as usize * text::SUB
+    }
+
     /// 返回字体 `fonts` 按字号 `sizes` 在缩放比例 `scale` 下的度量；等宽与终端字符格宽对齐到
     /// 整数物理像素（[`Metrics::on_pixel_grid`]）。
     pub(in crate::app) fn of(fonts: &FontSystem, sizes: &ViewFonts, scale: f32) -> Self {
@@ -137,6 +156,7 @@ impl TextMetrics {
             .metrics(Font::new(TERMINAL_FONT, sizes.terminal))
             .on_pixel_grid(scale);
         Self {
+            truncation: Self::measure_truncation(fonts, sizes),
             ui: fonts.metrics(Font::ui(sizes.ui)),
             mono,
             cell: mono.cell,

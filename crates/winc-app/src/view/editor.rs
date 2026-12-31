@@ -15,7 +15,10 @@ pub(super) mod places;
 mod ruler;
 mod sticky;
 
-pub(in crate::view) use area::{blame_ages, draw_blame_cell, draw_inline_blame_tail};
+pub(in crate::view) use area::{
+    blame_ages, collect_faded_columns, draw_blame_cell, draw_inline_blame_tail, draw_token_strike,
+    strike_rect,
+};
 
 use area::draw_text_area;
 pub(super) use caret::*;

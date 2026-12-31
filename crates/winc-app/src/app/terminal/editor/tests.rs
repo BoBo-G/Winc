@@ -34,7 +34,7 @@ fn a_drop_only_strips_the_receiving_wsl_distributions_share() {
     let file = winc_backend::virtual_path(&ubuntu, b"/tmp/file");
     let drop_on = |shell| {
         let mut tab = TermTab::new(2, Default::default());
-        let start = launch(shell, dir.to_vec(), true, Integration::Off);
+        let start = launch(shell, dir.to_vec(), true, Integration::Off, false);
         tab.local_wsl = start.local_wsl(true).map(str::to_owned);
         tab
     };

@@ -4,7 +4,9 @@
 #   3 within 24 hours; excess pull requests are closed with an explanation.
 # - "CLA signatures": every commit author has signed the CLA; the result is the commit status "CLA".
 #   Scheduled runs check open pull requests that have none.
-# - "Drafts": a pull request into `dev` stays a draft until it links an issue and passes the CLA.
+# - "Drafts": a pull request into `dev` stays a draft until it links an issue, passes the CLA,
+#   contains no AI `Co-Authored-By:` commit trailers, and includes both `AI Model` and `AI Harness`
+#   when AI assistance is used or indicated.
 #
 # pull_request_target runs this workflow from the default branch with write access and secrets, and
 # without the approval that pull requests from forks need for CI. So no job here checks out or runs

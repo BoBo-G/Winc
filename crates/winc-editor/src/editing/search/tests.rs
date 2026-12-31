@@ -12,6 +12,33 @@ fn query(text: &str) -> Search {
 }
 
 #[test]
+fn regex_replacement_keeps_original_match_context_and_undo() {
+    let check = |original: &str, pattern: &str, replacement: &str, count, expected: &str| {
+        let mut doc = Document::from_text(DocumentId(1), original);
+        doc.line_ending = winc_core::LineEnding::CrLf;
+        let mut search = query(pattern);
+        search.regex = true;
+        search.replacement = replacement.into();
+        assert_eq!(search.replace_all(&mut doc), Ok(count), "{pattern}");
+        assert_eq!(doc.text().substring(0, 100), expected, "{pattern}");
+        doc.execute(Command::Undo, 10, 4);
+        assert_eq!(doc.text().substring(0, 100), original);
+    };
+    for pattern in [r"BEGIN(?!(?s:.*END))", r"BEGIN(?!\REND)", r"BEGIN(?!\OEND)"] {
+        check(
+            "BEGIN\r\nEND\r\nBEGIN",
+            pattern,
+            r"missing\n",
+            1,
+            "BEGIN\r\nEND\r\nmissing\r\n",
+        );
+    }
+    for pattern in [r"名=\K(\d+)|(\d+)", r"名=\K(\d+)"] {
+        check("名=12 名=34", pattern, "[$1]", 2, "名=[12] 名=[34]");
+    }
+}
+
+#[test]
 fn replacing_zero_width_anchors_inserts_and_can_be_undone() {
     let original = "甲\r\n\r\ny\n";
     for (pattern, pos, one, all) in [

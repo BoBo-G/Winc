@@ -61,12 +61,14 @@ impl ApplicationHandler<UserEvent> for App {
             let cascade = self.opening.cascade.take().map(|(at, scale)| WindowFrame {
                 position: Some(at),
                 scale,
+                fullscreen: false,
                 ..saved.unwrap_or(WindowFrame {
                     position: None,
                     width: DEFAULT_WIDTH,
                     height: DEFAULT_HEIGHT,
                     scale,
                     maximized: false,
+                    fullscreen: false,
                 })
             });
             let frame = cascade.or(saved);
@@ -90,9 +92,13 @@ impl ApplicationHandler<UserEvent> for App {
             .with_min_inner_size(LogicalSize::new(min_w, min_h))
             .with_theme(theme)
             .with_visible(false);
+        let enter_fullscreen = std::mem::take(&mut self.opening.fullscreen)
+            || (!self.is_settings_window() && frame.is_some_and(|(frame, _)| frame.fullscreen));
+        let restore_maximized = frame.is_some_and(|(frame, _)| frame.maximized);
         if let Some((frame, position)) = frame {
             // Windows 上窗口在遮蔽之后最大化（见下文 `show_cloaked`）。
-            attributes = attributes.with_maximized(frame.maximized && cfg!(not(windows)));
+            attributes = attributes
+                .with_maximized(restore_maximized && !enter_fullscreen && cfg!(not(windows)));
             if let Some(at) = position {
                 attributes = attributes.with_position(window_position(at, frame.scale));
             }
@@ -198,8 +204,8 @@ impl ApplicationHandler<UserEvent> for App {
             // 同时把窗口的圆角偏好设为圆角：标题栏由应用绘制时，系统默认不一定绘制圆角。
             self.window.corners_supported = crate::windows::request_round_corners(&window);
             crate::windows::keep_shadow(&window, self.window.controls);
-            let maximized = frame.is_some_and(|(frame, _)| frame.maximized);
-            self.window.cloaked = crate::windows::show_cloaked(&window, maximized);
+            self.window.cloaked =
+                crate::windows::show_cloaked(&window, restore_maximized && !enter_fullscreen);
         }
 
         // 窗口初始即为最大化时无法测量还原后的大小，先使用记录的大小。
@@ -258,6 +264,11 @@ impl ApplicationHandler<UserEvent> for App {
         let renderer = FrameRenderer::unpooled(renderer);
         self.frame.renderer = Some(renderer);
         self.window.handle = Some(window.clone());
+        // 独立设置窗口在创建系统窗口前已列出设置，此时才能确定实际的显示后端。
+        if self.settings.open && self.waits_for_callback() {
+            self.settings.listed.frame_callback = true;
+            self.settings.cache = None;
+        }
         startup_trace("renderer_ready");
         // 同步快捷方式的 `System.AppUserModel.ID`，并清理旧版自定义图标残留。
         #[cfg(windows)]
@@ -344,10 +355,14 @@ impl ApplicationHandler<UserEvent> for App {
         startup_trace("window_shown");
         // X11 上有的窗口管理器忽略窗口显示之前的最大化请求，显示之后再请求一次。
         #[cfg(all(unix, not(target_os = "macos")))]
-        if frame.is_some_and(|(frame, _)| frame.maximized) {
+        if restore_maximized && !enter_fullscreen {
             window.set_maximized(true);
         }
-        if std::mem::take(&mut self.opening.fullscreen) {
+        if enter_fullscreen {
+            #[cfg(windows)]
+            if restore_maximized {
+                self.window.fullscreen_was_maximized = true;
+            }
             self.enter_fullscreen();
         }
 
@@ -869,6 +884,7 @@ impl App {
             | UserEvent::Replaced
             | UserEvent::FindReplaced
             | UserEvent::SearchExported
+            | UserEvent::MarkdownSpaced
             | UserEvent::Wrapped
             | UserEvent::Compared
             | UserEvent::FilesCompared
@@ -930,7 +946,7 @@ impl App {
                 self.request_redraw();
             }
             UserEvent::TerminalPaste(id, text) => self.confirmed_terminal_paste(id, text),
-            UserEvent::TerminalUploaded(id, result) => self.terminal_uploaded(id, result),
+            UserEvent::TerminalUploaded(result) => self.terminal_uploaded(result),
             UserEvent::TerminalImageSaved(id, result) => self.terminal_image_saved(id, result),
             UserEvent::TerminalQuit(ok) => match self.closing.confirming.take() {
                 Some(request) if ok => self.request_close(request),
@@ -1018,7 +1034,7 @@ impl App {
             UserEvent::PluginLargeSelection(selection) => {
                 self.receive_large_plugin_selection(selection)
             }
-            UserEvent::PluginIcons(icons) => self.receive_plugin_icons(icons),
+            UserEvent::PluginIcons(icons) => self.receive_plugin_icons(*icons),
             UserEvent::PluginCommandFinished(done) => self.finish_background_plugin_command(*done),
             UserEvent::PluginCommandOutput => self.drain_plugin_output(),
             UserEvent::CodePlugin(plugin) => self.code_wake(&plugin),
@@ -1359,6 +1375,7 @@ impl App {
 
         earliest(&mut wake, self.file_hover_tick(now));
         self.flush_page_drop();
+        self.flush_terminal_drop();
 
         earliest(&mut wake, self.window_frame_tick(now));
         earliest(&mut wake, self.window_resize_tick(now));

@@ -5,7 +5,7 @@ use winc_preview::markdown::mermaid::Shape;
 
 use super::super::Item;
 use super::super::math::polyline;
-use super::{Look, NODE_RADIUS};
+use super::{Look, NODE_RADIUS, rgba};
 
 /// 圆角矩形节点（`(…)`）的圆角半径（逻辑像素）。
 const ROUND_RADIUS: f32 = 10.0;
@@ -87,17 +87,28 @@ pub(super) fn ellipse(
         .collect()
 }
 
-/// 画节点的形状（填色和边框）。
+/// 画节点的形状（填色和边框），并应用自定义 `style`。
 ///
-/// 边框线宽为 1 逻辑像素。
-pub(super) fn draw_shape(shape: Shape, r: Rect, look: Look, out: &mut Vec<Item>) {
-    let (fill, border) = (look.fill, look.border);
-    let width = 1.0;
+/// 未指定边框线宽时默认为 1 逻辑像素。
+pub(super) fn draw_shape(
+    shape: Shape,
+    r: Rect,
+    look: Look,
+    style: winc_preview::markdown::mermaid::NodeStyle,
+    out: &mut Vec<Item>,
+) {
+    let fill = style.fill.map_or(look.fill, rgba);
+    let border = style.stroke.map_or(look.border, rgba);
+    let width = style.stroke_width.unwrap_or(1.0);
+    let draw_border = width > 0.0 && border.a > 0.0;
     let (x0, y0, x1, y1) = (r.x, r.y, r.right(), r.bottom());
     let (cx, cy) = (x0 + r.w / 2.0, y0 + r.h / 2.0);
     let polygon = |points: Vec<(f32, f32)>, out: &mut Vec<Item>| {
-        out.push(Item::path(closed(&points), width, border));
-        out.insert(out.len() - 1, Item::polygon(points, fill));
+        let stroke = draw_border.then(|| closed(&points));
+        out.push(Item::polygon(points, fill));
+        if let Some(stroke) = stroke {
+            out.push(Item::path(stroke, width, border));
+        }
     };
     match shape {
         Shape::Rect | Shape::Round | Shape::Subroutine | Shape::Stadium => {
@@ -111,8 +122,10 @@ pub(super) fn draw_shape(shape: Shape, r: Rect, look: Look, out: &mut Vec<Item>)
                 color: fill,
                 radius,
             });
-            out.push(Item::path(outline(r, radius), width, border));
-            if shape == Shape::Subroutine {
+            if draw_border {
+                out.push(Item::path(outline(r, radius), width, border));
+            }
+            if shape == Shape::Subroutine && draw_border {
                 let inset = r.h.min(16.0) / 2.0;
                 out.push(Item::path(
                     vec![
@@ -131,11 +144,13 @@ pub(super) fn draw_shape(shape: Shape, r: Rect, look: Look, out: &mut Vec<Item>)
                 color: fill,
                 radius: rad,
             });
-            let mut strokes = vec![Stroke::Circle(cx, cy, rad)];
-            if shape == Shape::DoubleCircle {
-                strokes.push(Stroke::Circle(cx, cy, rad - 4.0));
+            if draw_border {
+                let mut strokes = vec![Stroke::Circle(cx, cy, rad)];
+                if shape == Shape::DoubleCircle {
+                    strokes.push(Stroke::Circle(cx, cy, rad - 4.0));
+                }
+                out.push(Item::path(strokes, width, border));
             }
-            out.push(Item::path(strokes, width, border));
         }
         Shape::Diamond => polygon(vec![(cx, y0), (x1, cy), (cx, y1), (x0, cy)], out),
         Shape::Hexagon => {
@@ -185,11 +200,13 @@ pub(super) fn draw_shape(shape: Shape, r: Rect, look: Look, out: &mut Vec<Item>)
                 vec![(x0, y1), (x0 + n, cy), (x0 + n, y1)],
                 fill,
             ));
-            out.push(Item::path(
-                closed(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0 + n, cy)]),
-                width,
-                border,
-            ));
+            if draw_border {
+                out.push(Item::path(
+                    closed(&[(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0 + n, cy)]),
+                    width,
+                    border,
+                ));
+            }
         }
         Shape::Cylinder => {
             let ry = cylinder_ry(r.w);
@@ -206,11 +223,13 @@ pub(super) fn draw_shape(shape: Shape, r: Rect, look: Look, out: &mut Vec<Item>)
                 ellipse(cx, bottom, rx, ry, 0.0, TAU, 32),
                 fill,
             ));
-            let mut strokes = polyline(&ellipse(cx, top, rx, ry, 0.0, TAU, 32));
-            strokes.extend(polyline(&ellipse(cx, bottom, rx, ry, 0.0, PI, 16)));
-            strokes.push(Stroke::Line(x0, top, x0, bottom));
-            strokes.push(Stroke::Line(x1, top, x1, bottom));
-            out.push(Item::path(strokes, width, border));
+            if draw_border {
+                let mut strokes = polyline(&ellipse(cx, top, rx, ry, 0.0, TAU, 32));
+                strokes.extend(polyline(&ellipse(cx, bottom, rx, ry, 0.0, PI, 16)));
+                strokes.push(Stroke::Line(x0, top, x0, bottom));
+                strokes.push(Stroke::Line(x1, top, x1, bottom));
+                out.push(Item::path(strokes, width, border));
+            }
         }
         Shape::Start => out.push(Item::Fill {
             rect: r,
@@ -220,7 +239,7 @@ pub(super) fn draw_shape(shape: Shape, r: Rect, look: Look, out: &mut Vec<Item>)
         Shape::End => {
             out.push(Item::path(
                 vec![Stroke::Circle(cx, cy, r.w / 2.0)],
-                width,
+                1.0,
                 look.line,
             ));
             let inner = r.inset(r.w * 0.22, r.h * 0.22);

@@ -3,7 +3,7 @@
 //! 支持的图：流程图（`graph`、`flowchart`，含 `subgraph`）、状态图（`stateDiagram`）、时序图
 //! （`sequenceDiagram`）、饼图（`pie`）、类图（`classDiagram`）、实体关系图（`erDiagram`）、
 //! 思维导图（`mindmap`）、Git 提交图（`gitGraph`）、甘特图（`gantt`）和架构图（`architecture-beta`）。
-//! 忽略样式设置与点击事件，其余种类的图返回 [`Diagram::Unsupported`]。
+//! 流程图可指定节点和连线样式。忽略点击事件，已识别但尚不支持的图返回 [`Diagram::Unsupported`]。
 
 use std::collections::HashMap;
 
@@ -13,12 +13,14 @@ mod er;
 mod gantt;
 mod git;
 mod mindmap;
+mod sequence;
 
 pub use class::{Class, ClassBox, End, Relation};
 pub use er::{Attribute, Card, Entity, Er, Link};
 pub use gantt::{Gantt, Task, format_time, month_start};
 pub use git::{Commit, CommitKind, Git};
 pub use mindmap::{MindNode, MindShape, Mindmap};
+pub use sequence::{Actor, Arrow, Event, Sequence, Side};
 
 /// 一个 mermaid 图的结构。
 #[derive(Debug, Clone, PartialEq)]
@@ -97,6 +99,56 @@ pub enum Shape {
     Bar,
 }
 
+/// 流程图节点的自定义样式（来自 `classDef`、`class`、`:::` 和 `style`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NodeStyle {
+    /// 填充颜色（非预乘 RGBA）。
+    pub fill: Option<[u8; 4]>,
+    /// 边框颜色（非预乘 RGBA）。
+    pub stroke: Option<[u8; 4]>,
+    /// 边框宽度（逻辑像素）。
+    pub stroke_width: Option<f32>,
+    /// 节点文字颜色（非预乘 RGBA）。
+    pub color: Option<[u8; 4]>,
+}
+
+impl NodeStyle {
+    fn merge(&mut self, other: Self) {
+        if other.fill.is_some() {
+            self.fill = other.fill;
+        }
+        if other.stroke.is_some() {
+            self.stroke = other.stroke;
+        }
+        if other.stroke_width.is_some() {
+            self.stroke_width = other.stroke_width;
+        }
+        if other.color.is_some() {
+            self.color = other.color;
+        }
+    }
+}
+
+/// 流程图连线的自定义样式（来自 `linkStyle`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EdgeStyle {
+    /// 连线及箭头颜色（非预乘 RGBA）。
+    pub stroke: Option<[u8; 4]>,
+    /// 连线宽度（逻辑像素）。
+    pub stroke_width: Option<f32>,
+}
+
+impl EdgeStyle {
+    fn merge(&mut self, other: Self) {
+        if other.stroke.is_some() {
+            self.stroke = other.stroke;
+        }
+        if other.stroke_width.is_some() {
+            self.stroke_width = other.stroke_width;
+        }
+    }
+}
+
 /// 流程图的一个节点。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
@@ -106,6 +158,8 @@ pub struct Node {
     pub label: String,
     /// 形状。
     pub shape: Shape,
+    /// 自定义节点样式。
+    pub style: NodeStyle,
 }
 
 /// 连线的线型样式。
@@ -160,6 +214,8 @@ pub struct Edge {
     pub tail: Head,
     /// 连线至少跨越的层数：连字符每多一个增加一层（`--->` 为 2，`-->` 为 1）。
     pub span: usize,
+    /// 自定义连线样式。
+    pub style: EdgeStyle,
 }
 
 /// `subgraph` 声明的一组节点及其外框。
@@ -200,95 +256,6 @@ impl Flow {
             }
         }
     }
-}
-
-/// 时序图的参与者。
-#[derive(Debug, Clone, PartialEq)]
-pub struct Actor {
-    /// 源码中写的参与者名。
-    pub id: String,
-    /// 显示的名字（`participant A as 张三`）。
-    pub label: String,
-    /// 由 `actor` 声明：绘制成人形图案，而不是方框。
-    pub person: bool,
-}
-
-/// 时序图消息线端点的箭头样式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Arrow {
-    /// `->>`：实心箭头。
-    Filled,
-    /// `->`：没有箭头。
-    Plain,
-    /// `-x`：叉形。
-    Cross,
-    /// `-)`：开口箭头，用于异步消息。
-    Open,
-}
-
-/// 注释相对参与者的位置。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Side {
-    /// `left of`。
-    Left,
-    /// `right of`。
-    Right,
-    /// `over`：覆盖在一个参与者或两个参与者之间。
-    Over,
-}
-
-/// 时序图中按从上往下顺序排列的事件。
-#[derive(Debug, Clone, PartialEq)]
-pub enum Event {
-    /// 消息：发送方与接收方（[`Sequence::actors`] 的序号）、文字、线型、箭头，以及 `+`、`-`
-    /// 标记的激活状态变化。
-    Message {
-        /// 发送方在 [`Sequence::actors`] 中的序号。
-        from: usize,
-        /// 接收方在 [`Sequence::actors`] 中的序号。
-        to: usize,
-        /// 消息的文字。
-        text: String,
-        /// 是否为虚线（`-->>`，通常表示回复）。
-        dotted: bool,
-        /// 箭头样式。
-        arrow: Arrow,
-        /// 是否两端都有箭头（`<<->>`）。
-        both: bool,
-        /// 激活状态变化：`+` 为 `Some(true)`（激活接收方），`-` 为 `Some(false)`
-        /// （取消激活发送方）。
-        activate: Option<bool>,
-    },
-    /// 注释：位置、关联的参与者、文字。
-    Note {
-        /// 注释位于参与者的哪一侧。
-        side: Side,
-        /// 关联的两个参与者（[`Sequence::actors`] 的序号），`over` 只写一个时两项相同。
-        actors: (usize, usize),
-        /// 注释的文字。
-        text: String,
-    },
-    /// 分组框的开始：关键字（`loop`、`alt` 等）和框上的说明。
-    Begin(String, String),
-    /// 分组框内相邻两段之间的分隔：关键字（`else`、`and`、`option`）和下一段的说明。
-    Divide(String),
-    /// 分组框的结束关键字 `end`。
-    End,
-    /// 单独激活或取消激活参与者：序号，`true` 为 `activate`。
-    Activate(usize, bool),
-}
-
-/// 时序图。
-#[derive(Debug, Clone, PartialEq)]
-pub struct Sequence {
-    /// 参与者，按从左到右的顺序排列。
-    pub actors: Vec<Actor>,
-    /// 事件，按从上到下的顺序排列。
-    pub events: Vec<Event>,
-    /// 是否为消息显示序号（`autonumber`）。
-    pub numbered: bool,
-    /// 图的标题，源码没有给出时为 `None`。
-    pub title: Option<String>,
 }
 
 /// 饼图的结构。
@@ -357,7 +324,7 @@ pub fn parse(source: &str) -> Option<Diagram> {
         }
         "stateDiagram" | "stateDiagram-v2" => Diagram::Flow(state(&rest)?),
         "sequenceDiagram" => {
-            let mut seq = sequence(&rest);
+            let mut seq = sequence::parse(&rest);
             seq.title = seq.title.or(title);
             Diagram::Sequence(seq)
         }
@@ -556,8 +523,6 @@ const MAX_NODES: usize = 500;
 const MAX_GROUPS: usize = 64;
 const MAX_NESTING: usize = 32;
 const MAX_GROUP_MEMBERS: usize = 4096;
-const MAX_ACTORS: usize = 64;
-const MAX_EVENTS: usize = 500;
 
 /// 解析流程图的正文，画不出时返回 `None`（见 [`FlowBuilder::finish`]）。
 fn flowchart(dir: Dir, lines: &[&str]) -> Option<Flow> {
@@ -662,6 +627,14 @@ struct FlowBuilder {
     ids: HashMap<String, usize>,
     /// `subgraph` 名到 [`Flow::groups`] 中序号的对应关系。
     subgraphs: HashMap<String, Option<usize>>,
+    /// `classDef` 定义的样式表。
+    class_defs: HashMap<String, NodeStyle>,
+    /// 节点应用的类名（按声明顺序应用）。
+    node_classes: Vec<(String, String)>,
+    /// `style` 直接指定的节点样式（按声明顺序覆盖类样式）。
+    direct_styles: Vec<(String, NodeStyle)>,
+    /// `linkStyle` 定义的连线样式；`None` 表示 `default`。
+    link_styles: Vec<(Option<Vec<usize>>, EdgeStyle)>,
     members: usize,
     invalid: bool,
 }
@@ -678,15 +651,47 @@ impl FlowBuilder {
             open: Vec::new(),
             ids: HashMap::new(),
             subgraphs: HashMap::new(),
+            class_defs: HashMap::new(),
+            node_classes: Vec::new(),
+            direct_styles: Vec::new(),
+            link_styles: Vec::new(),
             members: 0,
             invalid: false,
         }
     }
 
-    /// 整理子图成员。空子图没有可供连线的外框。
+    /// 整理子图成员并按优先级应用样式。空子图没有可供连线的外框。
     fn finish(mut self) -> Option<Flow> {
         if self.invalid || self.flow.edges.len() > MAX_EDGES {
             return None;
+        }
+        // 先应用类样式，再用直接 `style` 覆盖。
+        for (id, class) in self.node_classes {
+            if let (Some(&idx), Some(&style)) = (self.ids.get(&id), self.class_defs.get(&class)) {
+                self.flow.nodes[idx].style.merge(style);
+            }
+        }
+        for (id, style) in self.direct_styles {
+            if let Some(&idx) = self.ids.get(&id) {
+                self.flow.nodes[idx].style.merge(style);
+            }
+        }
+        // 先应用 `linkStyle default`，再按声明顺序应用指定索引的样式。
+        for (targets, style) in &self.link_styles {
+            if targets.is_none() {
+                for edge in &mut self.flow.edges {
+                    edge.style.merge(*style);
+                }
+            }
+        }
+        for (targets, style) in self.link_styles {
+            if let Some(indices) = targets {
+                for idx in indices {
+                    if let Some(edge) = self.flow.edges.get_mut(idx) {
+                        edge.style.merge(style);
+                    }
+                }
+            }
         }
         // 删除空框后更新子图序号。成员在读取节点时已计入它的所有外层子图。
         let mut kept = 0;
@@ -750,6 +755,7 @@ impl FlowBuilder {
                     id: id.to_owned(),
                     label: id.to_owned(),
                     shape: Shape::Rect,
+                    style: NodeStyle::default(),
                 });
                 let i = self.flow.nodes.len() - 1;
                 self.ids.insert(id.to_owned(), i);
@@ -798,7 +804,62 @@ impl FlowBuilder {
                 }
                 return;
             }
-            "classDef" | "class" | "style" | "linkStyle" | "click" | "accTitle" | "accDescr" => {
+            "classDef" => {
+                let rest = s["classDef".len()..].trim();
+                if let Some((names, spec)) = split_first_token(rest) {
+                    let style = parse_node_style(spec);
+                    for name in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                        self.class_defs
+                            .entry(name.to_owned())
+                            .or_default()
+                            .merge(style);
+                    }
+                }
+                return;
+            }
+            "class" => {
+                let rest = s["class".len()..].trim();
+                if let Some((nodes, classes)) = split_first_token(rest) {
+                    for node_id in nodes.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                        for cls in classes.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+                            self.node_classes.push((node_id.to_owned(), cls.to_owned()));
+                        }
+                    }
+                }
+                return;
+            }
+            "style" => {
+                let rest = s["style".len()..].trim();
+                if let Some((node_id, spec)) = split_first_token(rest) {
+                    self.direct_styles
+                        .push((node_id.to_owned(), parse_node_style(spec)));
+                }
+                return;
+            }
+            "linkStyle" => {
+                let rest = s["linkStyle".len()..].trim();
+                if let Some((target, mut spec)) = split_first_token(rest) {
+                    if let Some(after) = spec.strip_prefix("interpolate")
+                        && after.starts_with(char::is_whitespace)
+                    {
+                        spec = split_first_token(after.trim_start()).map_or("", |(_, tail)| tail);
+                    }
+                    let style = parse_edge_style(spec);
+                    let targets = if target.eq_ignore_ascii_case("default") {
+                        None
+                    } else {
+                        Some(
+                            target
+                                .split(',')
+                                .filter_map(|i| i.trim().parse::<usize>().ok())
+                                .collect(),
+                        )
+                    };
+                    self.link_styles.push((targets, style));
+                }
+                return;
+            }
+            "click" | "accTitle" | "accDescr" => {
                 return;
             }
             _ => {}
@@ -873,9 +934,117 @@ impl FlowBuilder {
             Endpoint::Node(i)
         };
         if let Some(after) = rest.strip_prefix(":::") {
-            rest = &after[id_end(after)..];
+            let class_end = id_end(after);
+            let class_name = &after[..class_end];
+            if matches!(endpoint, Endpoint::Node(_)) && !class_name.is_empty() {
+                self.node_classes
+                    .push((id.to_owned(), class_name.to_owned()));
+            }
+            rest = &after[class_end..];
         }
         Some((endpoint, rest))
+    }
+}
+
+/// 按首个空白分隔 `s` 为 `(首词, 剩余文本)`。
+fn split_first_token(s: &str) -> Option<(&str, &str)> {
+    let at = s.find(char::is_whitespace)?;
+    Some((&s[..at], s[at..].trim_start()))
+}
+
+/// 在括号深度为 0 的 `,` 或 `;` 处切分 CSS 属性列表（保留 `rgb(...)` 等函数内的逗号）。
+fn split_css_props(spec: &str) -> impl Iterator<Item = &str> {
+    let mut rest = spec;
+    std::iter::from_fn(move || {
+        loop {
+            if rest.is_empty() {
+                return None;
+            }
+            let mut depth = 0_usize;
+            let mut split = None;
+            for (i, ch) in rest.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    ',' | ';' if depth == 0 => {
+                        split = Some((i, ch.len_utf8()));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let item = match split {
+                Some((i, len)) => {
+                    let head = rest[..i].trim();
+                    rest = &rest[i + len..];
+                    head
+                }
+                None => {
+                    let head = rest.trim();
+                    rest = "";
+                    head
+                }
+            };
+            if !item.is_empty() {
+                return Some(item);
+            }
+        }
+    })
+}
+
+fn parse_css_color(value: &str) -> Option<[u8; 4]> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some([0, 0, 0, 0]);
+    }
+    crate::svg::syntax::color(trimmed)
+}
+
+fn parse_stroke_width(value: &str) -> Option<f32> {
+    let trimmed = value.trim();
+    let num = trimmed
+        .strip_suffix("px")
+        .or_else(|| trimmed.strip_suffix("PX"))
+        .unwrap_or(trimmed)
+        .trim();
+    let width: f32 = num.parse().ok()?;
+    (width.is_finite() && (0.0..=20.0).contains(&width)).then_some(width)
+}
+
+fn parse_node_style(spec: &str) -> NodeStyle {
+    let mut style = NodeStyle::default();
+    for prop in split_css_props(spec) {
+        let Some((key, val)) = prop.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if key.eq_ignore_ascii_case("fill") {
+            if let Some(color) = parse_css_color(val) {
+                style.fill = Some(color);
+            }
+        } else if key.eq_ignore_ascii_case("stroke") {
+            if let Some(color) = parse_css_color(val) {
+                style.stroke = Some(color);
+            }
+        } else if key.eq_ignore_ascii_case("stroke-width") {
+            if let Some(width) = parse_stroke_width(val) {
+                style.stroke_width = Some(width);
+            }
+        } else if key.eq_ignore_ascii_case("color")
+            && let Some(color) = parse_css_color(val)
+        {
+            style.color = Some(color);
+        }
+    }
+    style
+}
+
+fn parse_edge_style(spec: &str) -> EdgeStyle {
+    let s = parse_node_style(spec);
+    EdgeStyle {
+        stroke: s.stroke,
+        stroke_width: s.stroke_width,
     }
 }
 
@@ -1025,6 +1194,7 @@ fn edge(s: &str) -> Option<(Edge, &str)> {
             head,
             tail,
             span: dashes.saturating_sub(2).clamp(1, 16),
+            style: EdgeStyle::default(),
         },
         rest,
     ))
@@ -1189,6 +1359,7 @@ fn state(lines: &[&str]) -> Option<Flow> {
                 head: Head::Arrow,
                 tail: Head::None,
                 span: 1,
+                style: EdgeStyle::default(),
             });
             continue;
         }
@@ -1209,156 +1380,6 @@ fn state(lines: &[&str]) -> Option<Flow> {
         }
     }
     b.finish()
-}
-
-/// 解析时序图的正文。
-fn sequence(lines: &[&str]) -> Sequence {
-    let mut seq = Sequence {
-        actors: Vec::new(),
-        events: Vec::new(),
-        numbered: false,
-        title: None,
-    };
-    fn actor(seq: &mut Sequence, id: &str) -> usize {
-        let id = id.trim();
-        match seq.actors.iter().position(|a| a.id == id) {
-            Some(i) => i,
-            None => {
-                seq.actors.push(Actor {
-                    id: id.to_owned(),
-                    label: id.to_owned(),
-                    person: false,
-                });
-                seq.actors.len() - 1
-            }
-        }
-    }
-    for line in lines {
-        if seq.actors.len() > MAX_ACTORS || seq.events.len() >= MAX_EVENTS {
-            break;
-        }
-        let line = line.trim();
-        let (word, rest) = line
-            .split_once(char::is_whitespace)
-            .map_or((line, ""), |(w, r)| (w, r.trim()));
-        match word {
-            "participant" | "actor" => {
-                let (id, name) = rest.split_once(" as ").unwrap_or((rest, rest));
-                let i = actor(&mut seq, id);
-                seq.actors[i].label = label(name);
-                seq.actors[i].person = word == "actor";
-                continue;
-            }
-            "autonumber" => {
-                seq.numbered = true;
-                continue;
-            }
-            "title" => {
-                seq.title = Some(label(rest.trim_start_matches(':')));
-                continue;
-            }
-            "activate" | "deactivate" => {
-                let i = actor(&mut seq, rest);
-                seq.events.push(Event::Activate(i, word == "activate"));
-                continue;
-            }
-            "loop" | "alt" | "opt" | "par" | "critical" | "break" | "rect" => {
-                seq.events.push(Event::Begin(word.to_owned(), label(rest)));
-                continue;
-            }
-            "else" | "and" | "option" => {
-                seq.events.push(Event::Divide(label(rest)));
-                continue;
-            }
-            "end" => {
-                seq.events.push(Event::End);
-                continue;
-            }
-            "box" | "create" | "destroy" | "links" | "link" | "properties" | "details" => continue,
-            _ => {}
-        }
-        if word.eq_ignore_ascii_case("note") {
-            let (place, text) = rest.split_once(':').unwrap_or((rest, ""));
-            let place = place.trim();
-            // 方位关键字不区分大小写，参与者的名字保持原样。
-            let after = |prefix: &str| {
-                place
-                    .get(..prefix.len())
-                    .filter(|p| p.eq_ignore_ascii_case(prefix))
-                    .map(|_| &place[prefix.len()..])
-            };
-            let (side, who) = if let Some(w) = after("left of") {
-                (Side::Left, w)
-            } else if let Some(w) = after("right of") {
-                (Side::Right, w)
-            } else {
-                (Side::Over, after("over").unwrap_or(place))
-            };
-            let (a, b) = who.split_once(',').unwrap_or((who, who));
-            let a = actor(&mut seq, a);
-            let b = actor(&mut seq, b);
-            seq.events.push(Event::Note {
-                side,
-                actors: (a, b),
-                text: label(text),
-            });
-            continue;
-        }
-        if let Some(event) = message(&mut seq, line, actor) {
-            seq.events.push(event);
-        }
-    }
-    seq
-}
-
-/// 一条消息 `A->>+B: 文字`。
-fn message(
-    seq: &mut Sequence,
-    line: &str,
-    actor: fn(&mut Sequence, &str) -> usize,
-) -> Option<Event> {
-    // 长的箭头先认。
-    const ARROWS: &[(&str, bool, Arrow, bool)] = &[
-        ("<<-->>", true, Arrow::Filled, true),
-        ("<<->>", false, Arrow::Filled, true),
-        ("-->>", true, Arrow::Filled, false),
-        ("->>", false, Arrow::Filled, false),
-        ("--x", true, Arrow::Cross, false),
-        ("-x", false, Arrow::Cross, false),
-        ("--)", true, Arrow::Open, false),
-        ("-)", false, Arrow::Open, false),
-        ("-->", true, Arrow::Plain, false),
-        ("->", false, Arrow::Plain, false),
-    ];
-    let (head, text) = line.split_once(':').unwrap_or((line, ""));
-    let (at, &(mark, dotted, arrow, both)) = ARROWS
-        .iter()
-        .filter_map(|a| head.find(a.0).map(|i| (i, a)))
-        .min_by_key(|&(i, a)| (i, std::cmp::Reverse(a.0.len())))?;
-    let from = head[..at].trim();
-    let mut to = head[at + mark.len()..].trim();
-    let mut activate = None;
-    if let Some(t) = to.strip_prefix('+') {
-        activate = Some(true);
-        to = t.trim();
-    } else if let Some(t) = to.strip_prefix('-') {
-        activate = Some(false);
-        to = t.trim();
-    }
-    if from.is_empty() || to.is_empty() {
-        return None;
-    }
-    let from = actor(seq, from);
-    let to = actor(seq, to);
-    Some(Event::Message {
-        from,
-        to,
-        text: label(text),
-        dotted,
-        arrow,
-        both,
-        activate,
-    })
 }
 
 /// 解析饼图：`pie showData`、`title …`、`"名字" : 数`。

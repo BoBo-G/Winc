@@ -26,10 +26,11 @@ pub const PYTHON: &[(&str, &str)] = &[
 /// 按用户的登录 shell 设置环境变量和参数、启动它并注入上面各脚本的脚本；第一个参数是脚本所在
 /// 的目录。用于 WSL 发行版和远端主机。
 pub const LAUNCH: &[(&str, &str)] = &[("wsl.sh", include_str!("../shell/wsl.sh"))];
-/// Bash 和 Zsh 共用的远端打开命令、标准输入脚本以及远端 `$BROWSER` 助手脚本。
+/// Bash 和 Zsh 共用的远端打开命令、标准输入脚本、编辑器等待脚本以及远端 `$BROWSER` 助手脚本。
 const REMOTE_OPEN: &[(&str, &str)] = &[
     ("winc-open.sh", include_str!("../shell/winc-open.sh")),
     ("winc-stdin.sh", include_str!("../shell/winc-stdin.sh")),
+    ("winc-editor.sh", include_str!("../shell/winc-editor.sh")),
     ("winc-browser.sh", include_str!("../shell/winc-browser.sh")),
 ];
 
@@ -44,7 +45,7 @@ pub const REMOTE_INSTALL: &str = concat!(
     r#"/*|[A-Za-z]:/*) d=$1 ;; *) d=$HOME/$1 ;; esac; d=$d/shell; shift; "#,
     r#"while [ $# -gt 1 ]; do f=$d/$1; tmp=$f.new.$$; "#,
     r#"mkdir -p "${f%/*}" && (set -C; printf %s "$2" > "$tmp") || exit 1; "#,
-    r#"case $1 in winc-browser.sh) chmod 700 "$tmp" || { rm -f "$tmp"; exit 1; } ;; esac; "#,
+    r#"case $1 in winc-browser.sh|winc-editor.sh) chmod 700 "$tmp" || { rm -f "$tmp"; exit 1; } ;; esac; "#,
     r#"mv -f "$tmp" "$f" || { rm -f "$tmp"; exit 1; }; shift 2; done; printf %s "$d""#,
 );
 
@@ -56,17 +57,22 @@ pub const REMOTE_NONCE: &str = "@WINC_NONCE@";
 /// 校验 `OSC 777;winc-open-url`，避免子进程借此伪造命令块或打开远端文件。
 pub const REMOTE_BROWSER_NONCE: &str = "@WINC_BROWSER_NONCE@";
 
+/// [`remote_command`] 中代表远端 `GIT_EDITOR` 助手随机数的记号：与 [`REMOTE_NONCE`] 和
+/// [`REMOTE_BROWSER_NONCE`] 独立，仅用于校验 `OSC 777;winc-edit`。
+pub const REMOTE_EDITOR_NONCE: &str = "@WINC_EDITOR_NONCE@";
+
 /// `sh -c` 的参数依次为脚本目录、提示符开关、Python 环境（开关或环境的目录）、指定的
-/// shell、远端打开开关、网址打开随机数和主随机数。主随机数必须放在最后，以免辅助进程误替换
-/// 目录或程序名中的相同记号。
+/// shell、远端打开开关、是否启用 shell 集成、`GIT_EDITOR` 命令（空表示不导出）、编辑器随机数、
+/// 网址打开随机数和主随机数。主随机数必须放在最后，以免辅助进程误替换目录或程序名中的相同记号。
 const REMOTE_START: &str = concat!(
     r#"[ -n "$4" ] && export SHELL=$4; d=$1; "#,
-    r#"[ -r "$d/wsl.sh" ] && "#,
+    r#"[ "$5" = 1 ] && [ -x "$d/winc-editor.sh" ] && [ -n "$7" ] && [ -n "$8" ] && export GIT_EDITOR="$7" WINC_EDITOR_NONCE="$8"; "#,
+    r#"[ "$6" = 1 ] && [ -r "$d/wsl.sh" ] && "#,
     r#"{ [ "$2" = 0 ] && export WINC_PROMPT=0; "#,
     r#"case $3 in 0) export WINC_PYTHON=0 ;; 1) ;; "#,
     r#""~"*) export WINC_PYTHON_ENV="$HOME${3#"~"}" ;; *) export WINC_PYTHON_ENV="$3" ;; esac; "#,
-    r#"[ "$5" = 1 ] && [ -x "$d/winc-browser.sh" ] && [ -n "$6" ] && [ -z "${BROWSER-}" ] && export BROWSER="$d/winc-browser.sh" WINC_BROWSER_NONCE="$6"; "#,
-    r#"WINC_NONCE=$7 WINC_REMOTE_OPEN=$5 exec sh "$d/wsl.sh" "$d"; }; "#,
+    r#"[ "$5" = 1 ] && [ -x "$d/winc-browser.sh" ] && [ -n "$9" ] && [ -z "${BROWSER-}" ] && export BROWSER="$d/winc-browser.sh" WINC_BROWSER_NONCE="$9"; "#,
+    r#"WINC_NONCE=${10} WINC_REMOTE_OPEN=$5 exec sh "$d/wsl.sh" "$d"; }; "#,
     r#"exec "${SHELL:-/bin/sh}" -l"#,
 );
 
@@ -91,25 +97,40 @@ pub fn remote() -> impl Iterator<Item = (&'static str, Cow<'static, str>)> {
         .map(|&(name, content)| (name, unix_lines(content)))
 }
 
-/// 返回在远端启动带集成的登录 shell 的命令，接在 `cd '目录' &&` 之后交给 `ssh`；`prompt` 为
-/// 假时不换提示符，`python` 为 `0` 时不加载 Python 环境、为 `1` 时加载启动目录中的，其他值是
-/// 要加载的环境在那台主机上的目录（`~/` 开头的从主目录算起），`shell` 是要启动的 shell 在那台主机上
-/// 的路径（`None` 是用户的登录 shell），`remote_open` 控制是否提供远端打开命令，`dir` 是
-/// [`REMOTE_INSTALL`] 返回的脚本目录。[`REMOTE_NONCE`] 由辅助进程替换。
+/// 返回在远端启动带集成或仅导出 `GIT_EDITOR` 的登录 shell 的命令，接在 `cd '目录' &&` 之后交给
+/// `ssh`；`prompt` 为假时不换提示符，`python` 为 `0` 时不加载 Python 环境、为 `1` 时加载启动目录中
+/// 的，其他值是要加载的环境在那台主机上的目录（`~/` 开头的从主目录算起），`shell` 是要启动的
+/// shell 在那台主机上的路径（`None` 是用户的登录 shell），`remote_open` 控制是否提供远端打开命令，
+/// `integrate` 控制是否注入 shell 集成，`git_editor` 控制是否导出 `GIT_EDITOR`，`dir` 是
+/// [`REMOTE_INSTALL`] 返回的脚本目录。[`REMOTE_NONCE`] 等记号由辅助进程替换。
 pub fn remote_command(
     prompt: bool,
     python: &str,
     shell: Option<&str>,
     remote_open: bool,
+    integrate: bool,
+    git_editor: bool,
     dir: &str,
 ) -> String {
     let prompt = u8::from(prompt);
     let python = single_quoted(python);
     let shell = single_quoted(shell.unwrap_or_default());
     let remote_open = u8::from(remote_open);
+    let integrate = u8::from(integrate);
+    let editor_cmd = if git_editor {
+        let path = format!("{}/winc-editor.sh", dir.trim_end_matches('/'));
+        let safe = !path.is_empty()
+            && path
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'));
+        let word = if safe { path } else { single_quoted(&path) };
+        single_quoted(&word)
+    } else {
+        single_quoted("")
+    };
     let dir = single_quoted(dir);
     format!(
-        "exec sh -c '{REMOTE_START}' winc {dir} {prompt} {python} {shell} {remote_open} {REMOTE_BROWSER_NONCE} {REMOTE_NONCE}"
+        "exec sh -c '{REMOTE_START}' winc {dir} {prompt} {python} {shell} {remote_open} {integrate} {editor_cmd} {REMOTE_EDITOR_NONCE} {REMOTE_BROWSER_NONCE} {REMOTE_NONCE}"
     )
 }
 
@@ -134,17 +155,29 @@ mod tests {
     fn the_remote_command_survives_any_login_shell() {
         // 整个脚本包在单引号里：其中不能有单引号；`!` 在 tcsh 的单引号里仍然引出历史。
         assert!(!REMOTE_START.contains(['\'', '!', '\n']));
-        let command = remote_command(false, "1", None, true, "/srv/shell");
-        assert!(
-            command.ends_with("' winc '/srv/shell' 0 '1' '' 1 @WINC_BROWSER_NONCE@ @WINC_NONCE@")
+        let command = remote_command(false, "1", None, true, true, true, "/srv/shell");
+        assert!(command.ends_with(
+            "' winc '/srv/shell' 0 '1' '' 1 1 '/srv/shell/winc-editor.sh' @WINC_EDITOR_NONCE@ @WINC_BROWSER_NONCE@ @WINC_NONCE@"
+        ));
+        let chosen = remote_command(
+            true,
+            "0",
+            Some("/it's/fish"),
+            false,
+            true,
+            false,
+            "/it's/@WINC_NONCE@",
         );
-        let chosen = remote_command(true, "0", Some("/it's/fish"), false, "/it's/@WINC_NONCE@");
         assert!(chosen.ends_with(
-            r"' winc '/it'\''s/@WINC_NONCE@' 1 '0' '/it'\''s/fish' 0 @WINC_BROWSER_NONCE@ @WINC_NONCE@"
+            r"' winc '/it'\''s/@WINC_NONCE@' 1 '0' '/it'\''s/fish' 0 1 '' @WINC_EDITOR_NONCE@ @WINC_BROWSER_NONCE@ @WINC_NONCE@"
         ));
         let names: Vec<_> = remote().map(|(name, _)| name).collect();
         assert!(names.contains(&"wsl.sh") && names.contains(&"zsh/.zshenv"));
-        assert!(names.contains(&"winc-open.sh") && names.contains(&"winc-browser.sh"));
+        assert!(
+            names.contains(&"winc-open.sh")
+                && names.contains(&"winc-editor.sh")
+                && names.contains(&"winc-browser.sh")
+        );
     }
 
     /// 集成脚本写到服务程序安装目录下的 `shell`：目录留空时是 `~/.winc-server`，`~/` 开头的

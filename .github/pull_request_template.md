@@ -28,6 +28,17 @@
 
 <!-- For visible changes, add before and after screenshots. Delete this section otherwise. -->
 
+## AI assistance
+
+<!-- If AI assistance was used, fill in both fields below with the specific model (including
+     version/tier and thinking/reasoning effort, e.g. `Gemini 4 Carbon (High)`, `Claude Opus
+     5.6 Max`, `GPT Astra 6.3 Ultra`) and the harness/tool (e.g. `Antigravity`, `Claude Code`,
+     `Cursor`, `Codex`). Do not list AI tools as commit co-authors (`Co-Authored-By`). Delete
+     this section if no AI assistance was used. -->
+
+- AI Model: <!-- e.g. Gemini 4 Carbon (High) / Claude Opus 5.6 Max / GPT Astra 6.3 Ultra -->
+- AI Harness: <!-- e.g. Antigravity / Claude Code / Cursor / Codex -->
+
 ## Checklist
 
 - [ ] The change is focused and does not include unrelated refactoring or formatting.

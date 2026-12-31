@@ -4020,12 +4020,13 @@
           "minLength": 1
         },
         "where": {
-          "description": "Bar that shows the button. The plugin toolbar is below the tab bar and appears when the active document has at least one visible toolbar button. The sidebar shows its buttons above the file tree, also when no document is open.",
+          "description": "Bar that shows the button. The plugin toolbar is below the tab bar and appears when the active document has at least one visible toolbar button. The sidebar shows its buttons above the file tree, also when no document is open. gitCommit shows its buttons in the Git commit card action row when a Git repository is open, also when no document is open, and provides ${git:repository} and repository context.",
           "enum": [
             "tabBar",
             "statusBar",
             "toolbar",
-            "sidebar"
+            "sidebar",
+            "gitCommit"
           ]
         },
         "title": {

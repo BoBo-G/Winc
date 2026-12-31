@@ -782,3 +782,50 @@ fn edits_of_joined_code_boxes_return_to_their_box() {
     );
     delete_for_test(&dir).unwrap();
 }
+
+/// 标记了 `scroll: "contain"` 的容器滚到底后，同一次滚动不带动页面，停顿后再次滚动才带动。
+#[test]
+fn a_contained_scroll_box_keeps_one_scroll_inside() {
+    use winit::dpi::PhysicalPosition;
+    use winit::event::MouseScrollDelta;
+
+    let (mut app, dir) = page_app("plugin-page-scroll-contain");
+    let doc = app.editor.active().unwrap().id;
+    let lines = |count: usize| -> Vec<Json> {
+        (0..count)
+            .map(|i| node("text", &[("text", text(&format!("line {i}")))]))
+            .collect()
+    };
+    let output = node(
+        "box",
+        &[
+            ("id", text("out")),
+            ("maxHeight", Json::Number(120.0)),
+            ("scroll", text("contain")),
+            ("children", Json::Array(lines(20))),
+        ],
+    );
+    render_nodes(&mut app, [vec![output], lines(60)].concat());
+    paint(&mut app);
+
+    let (revision, view, ..) = app.page_hit_stamp(doc);
+    let (key, clip, max) = (app.preview.pages.bars(doc, revision, view))
+        .find_map(|bar| Some((bar.key.clone()?, bar.clip, bar.max)))
+        .unwrap();
+    app.pointer.mouse = (clip.x + clip.w * 0.5, clip.y + clip.h * 0.5);
+    let wheel = |app: &mut App| {
+        app.on_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0, -2000.0,
+        )));
+    };
+    wheel(&mut app);
+    let page = app.plugin_page_mut(doc).unwrap();
+    assert_eq!(page.view.offset(&key, max, false), max);
+    assert_eq!(page.scroll, 0.0);
+
+    // 清除上次滚动的时刻等同于停顿。
+    page.view.scrolled = None;
+    wheel(&mut app);
+    assert!(app.plugin_page(doc).unwrap().scroll > 0.0);
+    delete_for_test(&dir).unwrap();
+}

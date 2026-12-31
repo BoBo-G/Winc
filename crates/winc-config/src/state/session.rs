@@ -11,8 +11,8 @@ use super::repositories::read_repositories;
 use super::sections::{SessionSection, read_sections, sections_json};
 use super::terminal::read_terminal_groups;
 use super::{
-    Json, SearchSession, Session, Tab, TerminalSession, panes_json, read_panes, repositories_json,
-    terminal_groups_json, window_frame, window_json,
+    Json, SearchSession, Session, Tab, TerminalSession, WindowFrame, panes_json, read_panes,
+    repositories_json, terminal_groups_json,
 };
 
 /// 返回现场 `session` 在状态文件中的写法。
@@ -93,6 +93,11 @@ pub(super) fn session_json(session: &Session) -> Json {
             let outputs = t.outputs.iter().map(|o| Json::String(o.clone()));
             fields.push(("outputs", Json::Array(outputs.collect())));
         }
+        // 没有保持运行的终端时不写。
+        if t.kept.iter().any(|k| !k.is_empty()) {
+            let kept = t.kept.iter().map(|k| Json::String(k.clone()));
+            fields.push(("kept", Json::Array(kept.collect())));
+        }
         if let Some(groups) = terminal_groups_json(&t.groups) {
             fields.push(("groups", groups));
         }
@@ -110,6 +115,10 @@ pub(super) fn session_json(session: &Session) -> Json {
     if !session.folders.is_empty() {
         let folders = session.folders.iter().map(&path);
         items.push(("folders", Json::Array(folders.collect())));
+    }
+    if !session.chosen_folders.is_empty() {
+        let folders = session.chosen_folders.iter().map(&path);
+        items.push(("chosenFolders", Json::Array(folders.collect())));
     }
     if session.readonly_all {
         items.push(("readOnlyAll", Json::Bool(true)));
@@ -160,7 +169,7 @@ pub(super) fn session_json(session: &Session) -> Json {
         items.push(("openEditors", Json::Bool(true)));
     }
     if let Some(frame) = &session.window {
-        items.push(("window", window_json(frame)));
+        items.push(("window", frame.json()));
     }
     if let Some(panes) = &session.panes {
         items.push(("panes", panes_json(panes)));
@@ -330,20 +339,20 @@ pub(super) fn read_session(
             names.map(str::to_owned).collect()
         });
         // 只认由字母、数字和 `-` 组成的文件名：状态文件被改过时也不会指到目录外的文件。
-        let outputs = t.get("outputs").and_then(Json::as_array).map(|outputs| {
+        let files = |key| {
             let plain = |o: &&str| o.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-            let outputs = outputs
-                .iter()
-                .map(|o| o.as_str().filter(plain).unwrap_or_default());
-            outputs.map(str::to_owned).collect()
-        });
+            let names = t.get(key).and_then(Json::as_array).unwrap_or_default();
+            let names = (names.iter()).map(|o| o.as_str().filter(plain).unwrap_or_default());
+            names.map(str::to_owned).collect::<Vec<_>>()
+        };
         let groups = read_terminal_groups(t, tabs.len());
         (!tabs.is_empty()).then(|| TerminalSession {
             active: number("active").map_or(0, |n| (n as usize).min(tabs.len() - 1)),
             tabs,
             names: names.unwrap_or_default(),
             shells: shells.unwrap_or_default(),
-            outputs: outputs.unwrap_or_default(),
+            outputs: files("outputs"),
+            kept: files("kept"),
             open: t.get("open").and_then(Json::as_bool).unwrap_or(false),
             maximized: t.get("maximized").and_then(Json::as_bool).unwrap_or(false),
             other_open: t.get("otherOpen").and_then(Json::as_bool).unwrap_or(false),
@@ -357,6 +366,14 @@ pub(super) fn read_session(
     });
     let folders = (s
         .get("folders")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten())
+    .filter_map(Json::as_str)
+    .map(PathBuf::from)
+    .collect();
+    let chosen_folders = (s
+        .get("chosenFolders")
         .and_then(Json::as_array)
         .into_iter()
         .flatten())
@@ -406,6 +423,7 @@ pub(super) fn read_session(
         run_folder: s.get("runFolder").and_then(Json::as_str).map(PathBuf::from),
         python: s.get("python").and_then(Json::as_str).map(PathBuf::from),
         folders,
+        chosen_folders,
         readonly,
         pinned,
         languages: read_chosen(s, "languages"),
@@ -418,7 +436,7 @@ pub(super) fn read_session(
         sections: read_sections(s.get("sections")),
         panel: s.get("pluginPanel").and_then(SessionSection::read),
         open_editors: (s.get("openEditors").and_then(Json::as_bool)).unwrap_or(false),
-        window: (s.get("window").and_then(Json::as_object)).and_then(window_frame),
+        window: s.get("window").and_then(WindowFrame::read),
         panes: s.get("panes").and_then(read_panes),
         repositories: read_repositories(s),
         aux: read_aux(s),

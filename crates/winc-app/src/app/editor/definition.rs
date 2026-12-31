@@ -687,7 +687,7 @@ impl App {
                         line: m.line,
                         col: usages.map(|_| m.cols.start),
                         protocol_range: None,
-                        preview: m.preview.clone(),
+                        preview: winc_search::display_preview(&m.preview).into_owned(),
                         marks: name_in_preview(&m.preview, m.highlight.clone(), &name)
                             .into_iter()
                             .collect(),

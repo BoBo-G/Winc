@@ -164,7 +164,7 @@ fn handler(target: Target, helper: Helper) -> RemoteHandler {
             RemoteRequest::Read(count) => {
                 state.unread = state.unread.saturating_sub(count as usize);
             }
-            RemoteRequest::Close => {}
+            RemoteRequest::Close | RemoteRequest::Clear => {}
         }
         channel.changed.notify_all();
     })

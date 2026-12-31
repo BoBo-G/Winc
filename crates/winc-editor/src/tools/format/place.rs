@@ -14,7 +14,7 @@ use winc_backend::{Target, host_path};
 use super::{Formatter, Program, is_executable};
 
 /// 格式化工具运行的位置：格式化的文件所在的系统。
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Hash)]
 pub enum ToolPlace {
     /// 本机。
     #[default]

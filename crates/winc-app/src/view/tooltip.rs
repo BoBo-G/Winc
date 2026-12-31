@@ -1,6 +1,9 @@
 //! 悬停提示：停留满 `TOOLTIP_DELAY` 后淡入，按目标放在按钮下方、旁边或从鼠标处开始。
 
 mod blame;
+mod log;
+
+pub(in crate::view) use log::fold_all_tip;
 
 use std::borrow::Cow;
 
@@ -95,7 +98,8 @@ pub(super) fn draw_tooltip(app: &mut App, frame: &mut Frame<'_>) {
 
     // 提交历史中的提交：画详情卡片，不画一行提示。
     if let Hover::Commit(CommitTarget::History(HistoryTarget::Commit(i))) = app.pointer.hover {
-        git::commit::draw_history_card(app, frame, i, app.tooltip_opacity());
+        app.hits.history_card =
+            git::commit::draw_history_card(app, frame, i, app.tooltip_opacity());
         return;
     }
     let tip = workspace::panel::tooltip(app)
@@ -104,7 +108,7 @@ pub(super) fn draw_tooltip(app: &mut App, frame: &mut Frame<'_>) {
         .or_else(|| button_tip(app))
         .or_else(|| app.page_tip().map(|(rect, tip)| (rect, tip.to_string())))
         .or_else(|| link_tip(app))
-        .or_else(|| log_tip(app))
+        .or_else(|| log::entry_tip(app))
         .or_else(|| app.hits.name_tip.clone())
         .or_else(|| tree_tip(app));
     let Some((button, label)) = tip else {
@@ -150,7 +154,7 @@ pub(super) fn draw_tooltip(app: &mut App, frame: &mut Frame<'_>) {
         Hover::PluginNote(key) => app.plugin_note_tip_icon(key),
         _ => None,
     };
-    let (card, open) = frame.with_opacity(app.tooltip_opacity(), |frame| {
+    let (card, open, links) = frame.with_opacity(app.tooltip_opacity(), |frame| {
         draw_tip_card(app, frame, button, &label, place, (icon.as_ref(), preview))
     });
     if let (Some(line), Some(open)) = (blame, open) {
@@ -160,11 +164,14 @@ pub(super) fn draw_tooltip(app: &mut App, frame: &mut Frame<'_>) {
         };
         let left = card.x.min(button.x);
         let right = card.right().max(button.right());
+        let message = split_blame_message(&label).0.to_owned();
         app.hits.blame_card = Some(BlameCardHit {
             line,
             card,
             bridge: Rect::new(left, top, right - left, (bottom - top).max(0.0)),
             open,
+            links,
+            message,
         });
     }
     *app.overlays.tooltip.last.borrow_mut() = Some((button, label, place, icon));
@@ -381,198 +388,7 @@ fn link_tip(app: &App) -> Option<(Rect, String)> {
     })
 }
 
-/// 返回鼠标所在的日志条目（头像、提交图的线段、截短的分支名、文件和提交说明）的提示；鼠标不在
-/// 这些位置上时为 `None`。
-fn log_tip(app: &App) -> Option<(Rect, String)> {
-    use crate::app::git::log::{LogPill, LogTarget};
-    if let Hover::Log(target @ LogTarget::Filter(pill)) = app.pointer.hover {
-        let rect = app.hits.log.iter().find(|(_, t)| *t == target)?.0;
-        let view = app.log_view()?;
-        let values: &[String] = match pill {
-            LogPill::Branch => &view.query.branches,
-            LogPill::Author => &view.query.authors,
-            LogPill::Path => &view.query.paths,
-            _ => &[],
-        };
-        let text =
-            if pill == LogPill::Branch && (1..=5).contains(&view.query.repository_branches.len()) {
-                view.query
-                    .repository_branches
-                    .iter()
-                    .map(|(root, reference)| {
-                        format!("{reference} · {}", app.log_repository_title(root))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            } else if (2..=5).contains(&values.len()) {
-                values
-                    .iter()
-                    .map(|s| pill.label(s))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            } else if pill == LogPill::Repo && (2..=5).contains(&view.repositories.len()) {
-                view.repositories
-                    .iter()
-                    .map(|r| app.log_repository_title(r))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            } else {
-                git::log::pill_value(app, view, pill)
-            };
-        return Some((rect, text));
-    }
-    Some(match app.pointer.hover {
-        // 日志列表中的作者头像：提示作者名和邮箱。
-        Hover::Log(crate::app::git::log::LogTarget::Avatar(i)) => {
-            let hit = app
-                .hits
-                .log
-                .iter()
-                .find(|(_, t)| *t == crate::app::git::log::LogTarget::Avatar(i));
-            let commit = app.log_view().and_then(|v| v.commits.get(i));
-            match (hit, commit) {
-                (Some(&(rect, _)), Some(c)) => (rect, format!("{} <{}>", c.author, c.email)),
-                _ => return None,
-            }
-        }
-        // 日志列表中名称被截短的单个引用徽章：提示完整名称。
-        Hover::Log(target @ crate::app::git::log::LogTarget::RefBadge(i, idx)) => {
-            if !app.git.log.truncated_badges.contains(&(i, idx)) {
-                return None;
-            }
-            let hit = app.hits.log.iter().find(|(_, t)| *t == target)?;
-            let commit = app.log_view()?.commits.get(i)?;
-            let (r, remote) = *commit.labels().get(idx)?;
-            (hit.0, r.label(remote))
-        }
-        // 日志列表中收起的「+N」引用：弹窗未打开时提示全部名称。
-        Hover::Log(target @ crate::app::git::log::LogTarget::RefsMore(i)) => {
-            let hit = app.hits.log.iter().find(|(_, t)| *t == target)?;
-            let commit = app.log_view()?.commits.get(i)?;
-            if app
-                .git
-                .log
-                .refs_popover
-                .as_ref()
-                .is_some_and(|p| p.key.matches(commit))
-            {
-                return None;
-            }
-            let names: Vec<String> = (commit.labels().into_iter())
-                .map(|(r, remote)| r.label(remote))
-                .collect();
-            (hit.0, names.join("\n"))
-        }
-        // 分支面板中分支行左侧的收藏星标按钮。
-        Hover::Log(target @ crate::app::git::log::LogTarget::StarBranch(i)) => {
-            let hit = app.hits.log.iter().find(|(_, t)| *t == target)?;
-            let rows = app.log_branch_rows();
-            let tip = if app.log_branch_starred(rows.get(i)?) {
-                t!("git-branch-unfavorite")
-            } else {
-                t!("git-branch-favorite")
-            };
-            (hit.0, tip.to_owned())
-        }
-        // 提交图中线段的目标：点击后跳转到的提交。
-        Hover::Log(crate::app::git::log::LogTarget::Line(row, line)) => {
-            let target = crate::app::git::log::LogTarget::Line(row, line);
-            if !app.hits.log.iter().any(|(_, t)| *t == target) {
-                return None;
-            }
-            // 线段的命中框很小，提示放在鼠标下方，不按命中框居中。
-            let (mx, my) = app.mouse();
-            let rect = Rect::new(mx, my + 6.0, 0.0, 0.0);
-            let commit = app
-                .log_line_target(row, line)
-                .and_then(|j| app.log_view().and_then(|v| v.commits.get(j)));
-            let label = match commit {
-                Some(c) => t!(
-                    "workspace-tip-log-go-to",
-                    commit = crate::app::git::log::short(&c.oid),
-                    subject = c.subject.as_str()
-                ),
-                None => t!("workspace-tip-log-target-not-loaded").to_owned(),
-            };
-            (rect, label)
-        }
-        // 日志分支面板中截短了的分支、标签和目录名：提示全名。
-        Hover::Log(crate::app::git::log::LogTarget::BranchRow(i))
-            if app.git.log.long_branches.contains(&i) =>
-        {
-            use crate::app::git::log::{BranchRow, LogTarget};
-            let hit = app
-                .hits
-                .log
-                .iter()
-                .find(|(_, t)| *t == LogTarget::BranchRow(i));
-            let rows = app.log_branch_rows();
-            let row = rows.get(i)?;
-            let name = match row {
-                crate::app::git::log::LogBranchRow::Repository { root, error, .. } => {
-                    Some(error.clone().unwrap_or_else(|| root.display().to_string()))
-                }
-                crate::app::git::log::LogBranchRow::Item { row: item, .. } => match item {
-                    BranchRow::Branch { .. } => app.log_branch(row).map(|b| b.name.clone()),
-                    BranchRow::Tag(index) => app.log_refs(row.root()).1.get(*index).cloned(),
-                    BranchRow::Folder { path, .. } => Some(path.clone()),
-                    _ => None,
-                },
-            };
-            match (hit, name) {
-                (Some(&(rect, _)), Some(name)) => (rect, name),
-                _ => return None,
-            }
-        }
-        // 日志详情中目录被截短或文件被改名的条目：显示完整路径。
-        Hover::Log(crate::app::git::log::LogTarget::File(i))
-            if app.git.log.long_files.contains(&i) =>
-        {
-            let hit = app
-                .hits
-                .log
-                .iter()
-                .find(|(_, t)| *t == crate::app::git::log::LogTarget::File(i));
-            match (hit, app.log_file_tip(i)) {
-                (Some(&(rect, _)), Some(tip)) => (rect, tip),
-                _ => return None,
-            }
-        }
-        Hover::Log(target @ crate::app::git::log::LogTarget::CompareSwap) => {
-            let hit = app.hits.log.iter().find(|(_, t)| *t == target)?;
-            (hit.0, t!("git-compare-swap").to_owned())
-        }
-        // 日志详情里改动的文件一行右端的「全部折叠」「全部展开」。
-        Hover::Log(target @ crate::app::git::log::LogTarget::FilesFoldAll) => {
-            let hit = app.hits.log.iter().find(|(_, t)| *t == target)?;
-            (hit.0, fold_all_tip(&app.log_file_layout()))
-        }
-        // 日志列表中延伸到右端仍放不下的提交说明：提示整句。
-        Hover::Log(crate::app::git::log::LogTarget::Row(i)) => {
-            let hit = app
-                .hits
-                .log
-                .iter()
-                .find(|(_, t)| *t == crate::app::git::log::LogTarget::Row(i));
-            let commit = app.log_view().and_then(|v| v.commits.get(i));
-            match (hit, commit) {
-                (Some(&(rect, _)), Some(c)) => {
-                    let label = match &c.repository {
-                        Some(root) => format!("{}\n{}", c.subject, root.display()),
-                        None if app.git.log.clipped == Some(i) => c.subject.clone(),
-                        None => return None,
-                    };
-                    (rect, label)
-                }
-                _ => return None,
-            }
-        }
-        _ => return None,
-    })
-}
-
-/// 返回 Git 面板标题行的按钮、日志标签栏右端的「移至面板」、提交历史标题行按钮的提示：对着的
-/// 范围和文字；鼠标不在这些位置上时为 `None`。
+/// Git 面板、日志和提交历史标题行按钮的提示。
 fn git_tip(app: &App) -> Option<(Rect, String)> {
     use crate::app::git::panel::PanelHit;
     let commit_hit = |target| {
@@ -605,51 +421,7 @@ fn git_tip(app: &App) -> Option<(Rect, String)> {
             let label = winc_layout::with_key(tip, Some(Action::GitShowLog));
             Some((commit_hit(target)?, label))
         }
-        Hover::Log(
-            target @ (crate::app::git::log::LogTarget::Refresh
-            | crate::app::git::log::LogTarget::Fetch
-            | crate::app::git::log::LogTarget::CompareWorktree
-            | crate::app::git::log::LogTarget::CherryPick
-            | crate::app::git::log::LogTarget::LocateHead
-            | crate::app::git::log::LogTarget::BranchesToggle
-            | crate::app::git::log::LogTarget::DetailsToggle
-            | crate::app::git::log::LogTarget::Columns
-            | crate::app::git::log::LogTarget::BranchesExpandAll
-            | crate::app::git::log::LogTarget::BranchesCollapseAll),
-        ) => {
-            use crate::app::git::log::LogTarget;
-            let rect = app.hits.log.iter().find(|(_, t)| *t == target)?.0;
-            let label = match target {
-                LogTarget::Refresh => t!("git-log-refresh"),
-                LogTarget::Fetch => t!("menu-git-fetch"),
-                LogTarget::CompareWorktree => t!("menu-log-compare-worktree"),
-                LogTarget::CherryPick => t!("menu-log-cherry-pick"),
-                LogTarget::LocateHead => t!("git-log-locate-head"),
-                LogTarget::BranchesToggle => {
-                    if app.state.log_branches.unwrap_or(true) {
-                        t!("git-log-hide-branches")
-                    } else {
-                        t!("git-log-show-branches")
-                    }
-                }
-                LogTarget::DetailsToggle => {
-                    if app.state.log_details.unwrap_or(true) {
-                        t!("git-log-hide-details")
-                    } else {
-                        t!("git-log-show-details")
-                    }
-                }
-                LogTarget::Columns => t!("git-log-view-options"),
-                LogTarget::BranchesExpandAll => t!("git-log-expand-branches"),
-                LogTarget::BranchesCollapseAll => t!("git-log-collapse-branches"),
-                _ => return None,
-            };
-            let action = match target {
-                LogTarget::Refresh => Some(Action::GitRefreshLog),
-                _ => None,
-            };
-            Some((rect, winc_layout::with_key(label, action)))
-        }
+        Hover::Log(target) => log::button_tip(app, target),
         _ => None,
     }
 }
@@ -693,6 +465,16 @@ pub(super) fn draw_field_tip(app: &App, frame: &mut Frame<'_>, anchor: Rect, lab
     );
 }
 
+/// 将行尾追溯悬停文案拆分为 `(提交说明, 元信息行)`，元信息为末尾两行（作者时间与提交号）。
+fn split_blame_message(text: &str) -> (&str, usize) {
+    let mut splits = text.rmatch_indices('\n');
+    let _ = splits.next();
+    match splits.next() {
+        Some((idx, _)) => (&text[..idx], text[..idx].split('\n').count()),
+        None => (text, text.split('\n').count()),
+    }
+}
+
 /// 绘制一张常规悬停提示，给出 `icon` 时画在第一行文字之前。
 fn draw_tip_card(
     app: &App,
@@ -704,7 +486,7 @@ fn draw_tip_card(
         Option<&TipIcon>,
         Option<Option<winc_editor::git::BlamePreview<'_>>>,
     ),
-) -> (Rect, Option<Rect>) {
+) -> (Rect, Option<Rect>, Vec<(Rect, String)>) {
     let p = &*app.palette;
     // 提示分「名称   快捷键」两栏，快捷键以淡色显示在右侧，两栏间距至少 16 逻辑像素。含 `\n` 时
     // 第一段为正文，其余各段为淡色说明（如标签的文件名和所在目录）。
@@ -734,9 +516,10 @@ fn draw_tip_card(
     });
     let name_w = lines
         .iter()
-        .map(|(line, _)| frame.measure(Font::ui(size), line))
+        .map(|(_, part, slice)| frame.measure(Font::ui(size), &part[slice.clone()]))
         .fold(0.0, f32::max);
     // 行尾追溯卡片在提交信息下面还有改动预览和「查看提交」。
+    let is_blame = blame.is_some();
     let section = blame.map(|preview| blame::Section::new(app, frame, preview, room));
     let (extra_w, extra_h) = section.as_ref().map_or((0.0, 0.0), |s| (s.width, s.height));
     let width = ((icon_w + name_w + key_w).max(extra_w) + 20.0).min(max_width);
@@ -751,10 +534,53 @@ fn draw_tip_card(
         height,
     );
     draw_card(frame, p, rect, RADIUS_ROW, p.popup_bg);
-    for (i, &(line, body)) in lines.iter().enumerate() {
+    let message_parts = if is_blame {
+        split_blame_message(name).1
+    } else {
+        0
+    };
+    let mut links = Vec::new();
+    let mut cached_urls: Option<(usize, Vec<std::ops::Range<usize>>)> = None;
+    for (i, (part_i, part, slice)) in lines.iter().enumerate() {
         let row = tip_row(rect, i);
-        let color = if body { p.text } else { p.text_dim };
-        ui_text_small(frame, app, rect.x + 10.0 + icon_w, row, line, color, rect);
+        let color = if *part_i == 0 { p.text } else { p.text_dim };
+        if is_blame && *part_i < message_parts {
+            let urls = match &cached_urls {
+                Some((prev, urls)) if prev == part_i => urls.as_slice(),
+                _ => {
+                    cached_urls = Some((*part_i, crate::system::find_http_urls(part)));
+                    cached_urls.as_ref().unwrap().1.as_slice()
+                }
+            };
+            if !urls.is_empty() {
+                draw_text_with_links(
+                    frame,
+                    app,
+                    size,
+                    rect.x + 10.0 + icon_w,
+                    row,
+                    rect,
+                    part,
+                    slice.clone(),
+                    urls,
+                    color,
+                    &mut links,
+                );
+                continue;
+            }
+        }
+        ui_text_small(
+            frame,
+            app,
+            rect.x + 10.0 + icon_w,
+            row,
+            &part[slice.clone()],
+            color,
+            rect,
+        );
+    }
+    if is_blame {
+        underline_hovered_link(frame, app, size, rect, &links);
     }
     if let Some((symbol, color)) = icon {
         let row = tip_row(rect, 0);
@@ -774,7 +600,7 @@ fn draw_tip_card(
             rect,
         );
     }
-    (rect, open)
+    (rect, open, links)
 }
 
 /// 悬停提示的行高（逻辑像素，18）。
@@ -1413,26 +1239,21 @@ fn layout_language_tip(
 ///
 /// `name` 以 `\n` 分段，第一段为正文，其余为说明；正文折出的各行都属于正文段。快捷键只占
 /// 第一行，因此第一段的宽度再减去 `key_w`。`measure` 返回一段文字的宽度（逻辑像素）。
-pub(super) fn tip_lines(
+/// 把提示文字 `name` 按宽度 `room` 折行，返回 `(段号, 段落切片, 折行字节范围)`。
+fn tip_lines(
     name: &str,
     room: f32,
     key_w: f32,
     mut measure: impl FnMut(&str) -> f32,
-) -> Vec<(&str, bool)> {
+) -> Vec<(usize, &str, std::ops::Range<usize>)> {
     let mut lines = Vec::new();
     for (i, part) in name.split('\n').enumerate() {
         let width = (room - if i == 0 { key_w } else { 0.0 }).max(1.0);
         let wrapped = winc_layout::wrap_text(part, width, &mut measure);
-        lines.extend(wrapped.into_iter().map(|line| (line, i == 0)));
+        for piece in wrapped {
+            let start = piece.as_ptr() as usize - part.as_ptr() as usize;
+            lines.push((i, part, start..start + piece.len()));
+        }
     }
     lines
-}
-
-/// 文件列表标题行上「全部折叠」「全部展开」的提示，与按钮当前的作用一致（见
-/// [`crate::app::git::log::dirs_open`]）。
-pub(in crate::view) fn fold_all_tip(rows: &[crate::app::git::log::LogFileRow]) -> String {
-    match crate::app::git::log::dirs_open(rows) {
-        Some(true) => t!("menu-commit-collapse-all").to_owned(),
-        _ => t!("menu-commit-expand-all").to_owned(),
-    }
 }
