@@ -24,7 +24,13 @@ fn regex_replacement_keeps_original_match_context_and_undo() {
         doc.execute(Command::Undo, 10, 4);
         assert_eq!(doc.text().substring(0, 100), original);
     };
-    for pattern in [r"BEGIN(?!(?s:.*END))", r"BEGIN(?!\REND)", r"BEGIN(?!\OEND)"] {
+    for pattern in [
+        r"BEGIN(?!(?s:.*END))",
+        r"BEGIN(?!\REND)",
+        r"BEGIN(?!\OEND)",
+        r"BEGIN(?!\x0AEND)",
+        r"BEGIN(?![\u{a}]END)",
+    ] {
         check(
             "BEGIN\r\nEND\r\nBEGIN",
             pattern,
@@ -176,6 +182,10 @@ fn large_text_filtered_scan_matches_rope_across_chunks_and_lone_cr() {
     assert_eq!(large_lit.total_matches(), 2);
     assert_eq!(large_lit.matches(), rope_lit.matches());
     assert_eq!(large_lit.lines(), rope_lit.lines());
+
+    let mut single_line = make(r"needle[^\x0A]*", true);
+    single_line.scan_from(&large, Resume::default(), Duration::MAX, false);
+    assert_eq!(single_line.total_matches(), 2);
 
     // 独立 `\r` 行：大文件按 `\n` 分行（不像 `Rope` 把 `\r` 也当换行），整块预筛必须退回逐行匹配，
     // `.` 仍能匹配独立 `\r` 且字符偏移准确。
