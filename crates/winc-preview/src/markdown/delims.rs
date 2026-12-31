@@ -149,11 +149,14 @@ pub(super) fn protect(text: &str) -> (Cow<'_, str>, Vec<usize>) {
     let mut out: Option<Vec<u8>> = None;
     let mut fence: Option<(u8, usize, usize)> = None;
     let mut math: Option<usize> = None;
+    // 收到结束定界符后才替换，未闭合的公式不能吞掉后面的引用。
+    let mut pending = Vec::new();
     let mut at = 0;
     while at < text.len() {
         let end = text[at..].find('\n').map_or(text.len(), |i| at + i + 1);
         let line = &text[at..end];
-        let (quote, depth) = super::cells::strip_quote_prefix(line, usize::MAX);
+        // 公式内只剥离起始行已有的引用层；其余的 `>` 是大于号。
+        let (quote, depth) = super::cells::strip_quote_prefix(line, math.unwrap_or(usize::MAX));
         let after_quote = &line[quote..];
         let body = after_quote.trim_start_matches(' ');
         let indent = after_quote.len() - body.len();
@@ -172,14 +175,24 @@ pub(super) fn protect(text: &str) -> (Cow<'_, str>, Vec<usize>) {
             }
         }
         if let Some(math_depth) = math {
-            if depth != math_depth || content.is_empty() || content.contains("$$") {
+            if depth != math_depth || content.is_empty() {
+                pending.clear();
                 math = None;
-            } else if let Some(&(_, code)) =
-                (PROTECTED.iter()).find(|(from, _)| body.as_bytes().first() == Some(from))
-            {
-                let pos = at + quote + indent;
-                out.get_or_insert_with(|| text.as_bytes().to_vec())[pos] = code;
-                swapped.push(pos);
+            } else {
+                if !content.starts_with("$$")
+                    && let Some(&(_, code)) = PROTECTED
+                        .iter()
+                        .find(|(from, _)| body.as_bytes().first() == Some(from))
+                {
+                    pending.push((at + quote + indent, code));
+                }
+                if content.contains("$$") {
+                    for (pos, code) in pending.drain(..) {
+                        out.get_or_insert_with(|| text.as_bytes().to_vec())[pos] = code;
+                        swapped.push(pos);
+                    }
+                    math = None;
+                }
             }
         } else if let Some(mark) = (body.as_bytes().first().copied())
             .filter(|&b| (b == b'`' || b == b'~') && indent < 4 && run(b) >= 3)
