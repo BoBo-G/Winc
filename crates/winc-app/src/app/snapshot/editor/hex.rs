@@ -81,10 +81,10 @@ fn oversized_remote_hex_can_jump_to_the_end_and_retry_after_reconnect() {
     // 同一目标的新连接不能接手旧视图的复制。
     let view = app.editor.active().unwrap().hex.as_deref().unwrap();
     let copy = view.fetch_bytes(view.selection()).unwrap();
-    let writes = std::sync::Arc::default();
+    let shared = std::rc::Rc::default();
     let mut other = blank_app(false);
-    app.clipboard.share_writes(std::sync::Arc::clone(&writes));
-    other.clipboard.share_writes(writes);
+    app.clipboard.share(std::rc::Rc::clone(&shared));
+    other.clipboard.share(shared);
     app.clipboard.set_text("previous".into(), false);
     let prepare = |app: &mut App| {
         let view = app.editor.active().unwrap().hex.as_deref().unwrap();
