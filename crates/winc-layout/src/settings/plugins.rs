@@ -858,9 +858,13 @@ pub(super) fn plugin_tools_row(
         + measure(SettingsPage::Plugins.title(), SettingsText::Label);
     let left = header.x + SETTINGS_PAD + title + 20.0 + 16.0;
     let y = header.y + (header.h - SETTINGS_CONTROL_H) / 2.0;
-    let button_w = SETTINGS_BUTTON_W.min((right - left).max(0.0));
+    // 搜索框达到首选宽度后再加宽按钮。放不下两个标准按钮时，搜索框与按钮平分宽度。
+    let room = (right - left - 8.0).max(0.0);
+    let search_w = KEYS_SEARCH_W.min((room - SETTINGS_BUTTON_W).max(room / 2.0));
+    // 与 draw_toolbar 一致，为左右内边距和下拉箭头预留 30 像素。
+    let label_w = measure(Setting::InstallPlugin.label(), SettingsText::Label).ceil();
+    let button_w = (label_w + 30.0).max(SETTINGS_BUTTON_W).min(room - search_w);
     let control = Rect::new(right - button_w, y, button_w, SETTINGS_CONTROL_H);
-    let search_w = KEYS_SEARCH_W.min((control.x - 8.0 - left).max(0.0));
     let x = control.x - 8.0 - search_w;
     SettingRow {
         setting: Setting::InstallPlugin,
