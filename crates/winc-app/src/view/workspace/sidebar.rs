@@ -96,9 +96,9 @@ pub(in crate::view) fn draw_sidebar(app: &mut App, frame: &mut Frame<'_>) {
 
 /// 绘制提交视图：标题行左边是上下文栏，右端是工具按钮，下面是工作区的改动。
 fn draw_commit_view(app: &mut App, frame: &mut Frame<'_>) {
-    // 项目栏的右端在工具按钮之前；上下文栏自己会在右边留出 4 的间距。
+    // 只为项目徽章和间距留位，日志、刷新和折叠按钮不随项目名的长度收起。
     let bar = ContextBar::new(app, frame);
-    app.hits.project_right = bar.tools_start(app.layout.sidebar_header, 0.0);
+    app.hits.project_right = bar.left + bar.name_offset() + 8.0;
     let right = app.commit_parts().tools[0].0.x - 4.0;
     draw_context_bar(app, frame, &bar, right);
     if let Some(caret) = git::commit::draw_commit(app, frame) {
@@ -153,6 +153,8 @@ pub(in crate::view) const BADGE_CENTER: f32 = 16.0;
 
 /// 项目名与其后未保存的标注之间的间隔（逻辑像素）。
 const UNSAVED_GAP: f32 = 6.0;
+/// 项目按钮末尾下拉箭头所占的宽度。
+const PROJECT_ARROW: f32 = 18.0;
 
 /// 侧栏第二行左边的上下文栏：现在在哪个项目。
 ///
@@ -228,21 +230,24 @@ impl ContextBar {
 
     /// 项目按钮完整显示时的宽度。
     pub(in crate::view) fn project_full(&self) -> f32 {
-        self.name_offset() + self.project_w + self.tag_w() + 18.0
+        self.name_offset() + self.project_w + self.tag_w() + PROJECT_ARROW
     }
 }
 
-/// 在第二行左边绘制上下文栏（[`ContextBar`]），右边不超过 `right`；记下项目按钮的位置
-/// （`project_hit`）。
+/// 在第二行左边绘制上下文栏，记下项目按钮的位置。
 pub(super) fn draw_context_bar(app: &mut App, frame: &mut Frame<'_>, bar: &ContextBar, right: f32) {
     let p = &*app.palette;
     let header = app.layout.sidebar_header;
     let clip = header.intersect(app.layout.sidebar);
-    let room = (right - 4.0 - bar.left).max(0.0);
-    // 留 0.5 的余量：刚好放得下时，浮点运算的误差不应该让名字被截短。
-    let fits = bar.project_full() <= room + 0.5;
-    let project_w = if fits { bar.project_full() } else { room };
     let name_x = bar.left + bar.name_offset();
+    let room = right - 4.0 - name_x;
+    let min_name = TREE_NAME_MIN.min(bar.project_w + PROJECT_ARROW);
+    let commit = app.panels.sidebar.view == SidebarView::Commit;
+    let (tag, tag_w) = if commit && room < min_name + bar.tag_w() {
+        (None, 0.0)
+    } else {
+        (bar.tag.as_ref(), bar.tag_w())
+    };
 
     // 项目：徽章一直在；名称太长时从末尾截短，其后是下拉箭头。
     let badge_rect = Rect::new(
@@ -251,17 +256,25 @@ pub(super) fn draw_context_bar(app: &mut App, frame: &mut Frame<'_>, bar: &Conte
         20.0,
         20.0,
     );
-    let name_max = if fits {
-        f32::INFINITY
+    // 极窄时仅显示可点击的项目徽章，避免省略号和箭头挤入工具按钮。
+    let can_hide_name = commit && bar.opened;
+    let name = if can_hide_name && room < min_name {
+        None
     } else {
-        (bar.left + project_w - 18.0 - bar.tag_w() - name_x).max(0.0)
+        // 留 0.5 的余量，避免刚好放得下时因浮点误差截短名字。
+        let max = room - tag_w - PROJECT_ARROW + 0.5;
+        let name = truncate_end(frame, &bar.project, app.fonts.ui, max);
+        let only_ellipsis = bar.project_w > max && name == "…";
+        (!(can_hide_name && only_ellipsis)).then_some(name)
     };
-    let name = truncate_end(frame, &bar.project, app.fonts.ui, name_max);
-    let name_end = name_x + frame.measure(Font::ui(app.fonts.ui), &name) + bar.tag_w();
+    let width = name.as_ref().map_or(BADGE_CENTER * 2.0, |name| {
+        let text_w = frame.measure(Font::ui(app.fonts.ui), name);
+        bar.name_offset() + text_w + tag_w + PROJECT_ARROW
+    });
     let hit = Rect::new(
         bar.left,
         header.y + (header.h - BUTTON_SMALL) / 2.0,
-        name_end + 18.0 - bar.left,
+        width,
         BUTTON_SMALL,
     );
     let open = app.overlays.menu_button == Some(MenuButton::Project);
@@ -276,14 +289,18 @@ pub(super) fn draw_context_bar(app: &mut App, frame: &mut Frame<'_>, bar: &Conte
     if bar.opened {
         draw_badge(app, frame, badge_rect, &bar.project, clip);
     }
+    app.hits.project = hit.intersect(clip);
+    let Some(name) = name else { return };
     let color = if bar.opened { p.text } else { p.text_muted };
     let mut x = ui_text(frame, app, name_x, header, &name, color, clip);
-    if let Some((tag, _)) = &bar.tag {
+    if let Some((tag, _)) = tag {
         x = ui_text(frame, app, x + UNSAVED_GAP, header, tag, p.text_muted, clip);
     }
-    let arrow = (x + 9.0, icon_center_y(app, header, app.fonts.ui));
+    let arrow = (
+        x + PROJECT_ARROW / 2.0,
+        icon_center_y(app, header, app.fonts.ui),
+    );
     icons::chevron(frame, arrow, 6.5, Direction::Down, p.text_muted, clip);
-    app.hits.project = hit.intersect(clip);
 }
 
 /// 绘制项目名前面的徽章：圆角方块内是 [`winc_theme::ProjectBadge::initials`]；窗口中有附加的
