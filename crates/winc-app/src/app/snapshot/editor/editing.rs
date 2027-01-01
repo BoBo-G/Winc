@@ -510,6 +510,11 @@ fn whole_line_copy_pastes_as_line_across_windows() {
 
     // 模拟系统剪贴板将文本同步至另一窗口，行中无选区粘贴应插入当前行上方而非光标处。
     target.clipboard.copied = source.clipboard.copied.clone();
+
+    // 文件列表写入失败，剪贴板仍保留原窗口复制的整行。
+    let host = winc_backend::Target::new("clipboard").unwrap();
+    let files = [winc_backend::virtual_path(&host, b"/file")];
+    assert!(!target.clipboard.set_files(&files));
     target.editor.open_untitled_with("b", "alpha\nbeta\n");
     target.select(2, 2);
     target.paste();
@@ -527,4 +532,6 @@ fn whole_line_copy_pastes_as_line_across_windows() {
             .set_html("<pre>code</pre>".into(), "code".into(), false,)
     );
     assert!(target.clipboard.holds_editor_html("code"));
+    assert!(!target.clipboard.set_files(&files));
+    assert!(source.clipboard.holds_editor_html("code"));
 }

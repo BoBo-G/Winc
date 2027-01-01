@@ -45,7 +45,7 @@ impl ClipImage {
 
 /// 各窗口共用的剪贴板写入序号与来源标记。
 ///
-/// 写入序号通过 `Arc<AtomicU64>` 交给后台线程的 [`ClipboardTicket`]；整行复制与编辑区源码
+/// 写入序号通过 `Arc<AtomicU64>` 交给后台线程的 [`ClipboardTicket`]。整行复制与编辑区源码
 /// HTML 的标记只在界面线程读写。
 #[derive(Debug, Default)]
 pub(crate) struct SharedClipboard {
@@ -55,7 +55,7 @@ pub(crate) struct SharedClipboard {
 
 #[derive(Debug, Default)]
 struct ClipboardMeta {
-    /// 最近一次整行复制的文本；写入的不是整行或写入文件、图片时为 `None`。
+    /// 最近一次整行复制的文本。写入非整行文本、文件或图片时为 `None`。
     whole_line: Option<String>,
     /// 最近一次由编辑区写入带高亮 HTML 副本时的纯文本，用于在 Markdown 粘贴时避免误把代码 HTML
     /// 改写为富文本结构。
@@ -319,11 +319,13 @@ impl Clipboard {
                 break 'write mark_editor_html.then_some(text);
             }
             if system.set_text(text).is_err() {
+                // 系统先清空剪贴板，再写入文本。
+                #[cfg(target_os = "macos")]
+                self.set_meta(None, None);
                 return false;
             }
             None
         };
-        // 写入失败时原剪贴板仍有效，整行复制和源码 HTML 的标记也必须保留。
         self.set_meta(line, source);
         true
     }
@@ -373,9 +375,8 @@ impl Clipboard {
             return false;
         }
         self.wrote();
-        self.set_meta(None, None);
         #[cfg(test)]
-        {
+        let written = {
             // 与系统剪贴板一样放不下远端的文件（见上）：写入失败，原有内容不变。
             if paths.iter().any(|path| winc_backend::is_remote(path)) {
                 return false;
@@ -385,12 +386,18 @@ impl Clipboard {
             self.copied_image = None;
             self.copied_files = paths.to_vec();
             true
-        }
+        };
         #[cfg(not(test))]
-        {
-            self.system()
-                .is_some_and(|system| system.set().file_list(paths).is_ok())
+        let written = {
+            let Some(system) = self.system() else {
+                return false;
+            };
+            system.set().file_list(paths).is_ok()
+        };
+        if written || cfg!(all(not(test), target_os = "macos")) {
+            self.set_meta(None, None);
         }
+        written
     }
 
     /// 把 `text` 写入 PRIMARY 选区（X11 与 Wayland 上选中即可中键粘贴的那份），不改变剪贴板；
