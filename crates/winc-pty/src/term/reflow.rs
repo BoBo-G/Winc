@@ -50,6 +50,7 @@ pub(super) fn reflow(
     rows: usize,
     prompt: Option<usize>,
     keep_history: bool,
+    exited: bool,
 ) -> Reflowed {
     let mut items: Vec<Item> = Vec::with_capacity(history.len() + screen.len());
     let history_len = history.len();
@@ -91,7 +92,7 @@ pub(super) fn reflow(
                     items.push(Item::Line(line));
                     continue;
                 }
-                let width = if keep_history && line.wrapped {
+                let width = if (keep_history || exited) && line.wrapped {
                     line_cells(&line).min(old_cols)
                 } else {
                     old_cols

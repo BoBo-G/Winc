@@ -105,8 +105,14 @@ impl Terminal {
 
     /// 终端里的进程退出了：程序报告的运行中、等用户处理的状态随之结束。
     pub fn process_exited(&mut self) {
-        self.emu.end_transient_status();
-        self.emu.graphics.abort_chunk();
+        let emu = &mut self.emu;
+        emu.end_transient_status();
+        emu.graphics.abort_chunk();
+        emu.final_screen = Some(if emu.alt {
+            FinalScreen::Alternate(emu.alternate.rows.clone(), emu.alternate.cursor)
+        } else {
+            FinalScreen::Primary
+        });
     }
 
     /// 取走上次调用以来重复序列（`CSI b`）写入的格数。
@@ -382,7 +388,7 @@ impl Terminal {
 
     /// 修改终端尺寸。
     ///
-    /// 主屏按新宽度重排，备用屏只截断或补齐。
+    /// 主屏按新宽度重排，备用屏只截断或补齐。进程退出后按最终画面调整尺寸。
     pub fn resize(&mut self, size: Size) {
         self.resize_with_policy(size, false);
     }
@@ -601,6 +607,12 @@ struct Screen {
     modify_other_keys: u8,
 }
 
+/// 进程退出后，主屏按内容重排，备用屏保留原始网格和光标位置。
+enum FinalScreen {
+    Primary,
+    Alternate(Vec<Row>, Pos),
+}
+
 impl Screen {
     fn new(cols: usize, rows: usize) -> Self {
         Screen {
@@ -709,6 +721,8 @@ struct Emulator {
     alternate: Screen,
     /// 正在显示备用屏。
     alt: bool,
+    /// 进程退出时显示的屏幕。
+    final_screen: Option<FinalScreen>,
     /// 滚出屏幕顶部的行。
     history: History,
     /// 回滚缓冲刚被程序清空（ED 3），之后还没有写入内容。
@@ -802,6 +816,7 @@ impl Emulator {
             primary: Screen::new(cols, rows),
             alternate: Screen::new(cols, rows),
             alt: false,
+            final_screen: None,
             history: History::new(scrollback),
             history_erased: false,
             last_kept: None,

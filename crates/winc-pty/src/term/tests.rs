@@ -78,6 +78,21 @@ fn command(t: &mut Terminal, cmd: &str, output: &str, exit: i32) {
 }
 
 #[test]
+fn exited_output_survives_narrowing_and_widening() {
+    for input in ["\x1b[?1049habcdefTAIL", "0123456789abcdefghijTAIL\x1b[H"] {
+        let mut t = Terminal::new(10, 3, 100);
+        feed(&mut t, input);
+        let original = t.screen_text();
+        t.process_exited();
+
+        t.resize(size(5, 3));
+        assert_eq!(t.take_frame().unwrap().cols, 5);
+        t.resize(size(10, 3));
+        assert_eq!(t.screen_text(), original);
+    }
+}
+
+#[test]
 fn conpty_repaint_cannot_overwrite_scrollback_after_resize() {
     for cols in [10, 8] {
         let mut t = term(10, 3);
