@@ -545,7 +545,7 @@ impl PluginCatalog {
 
     /// 返回只含已安装的官方插件的清单，不重新读取磁盘。
     fn keeping_official(&self) -> Self {
-        let mut kept = self.relocalize(self.locale);
+        let mut kept = self.relocalize(self.locale.clone());
         kept.plugins.retain(|plugin| {
             let id = plugin
                 .manifest

@@ -6,7 +6,7 @@ use winc_editor::Reading;
 
 use super::*;
 use crate::app::CommunityInlineReadme;
-use crate::app::plugins::docs::{DocSource, MAX_DOC_BYTES, PluginDocEvent, doc_locales};
+use crate::app::plugins::docs::{DocSource, MAX_DOC_BYTES, PluginDocEvent};
 use winc_layout::MarketDetailTab;
 
 /// 同仓库同提交的插件共用仓库说明，插件说明另按目录、摘要和语言区分。
@@ -22,7 +22,7 @@ pub(crate) enum MarketDoc {
         id: String,
         path: String,
         digest: String,
-        locale: winc_i18n::Locale,
+        locale: PluginLocale,
     },
 }
 
@@ -38,7 +38,7 @@ impl MarketDoc {
                 id: entry.id.clone(),
                 path: entry.path.clone(),
                 digest: entry.digest.clone(),
-                locale: crate::current_locale(),
+                locale: locales::current(),
             },
         }
     }
@@ -86,7 +86,7 @@ impl MarketDoc {
             );
             github::raw_get(&raw, &api, FETCH_TIMEOUT, MAX_DOC_BYTES, &mut via_api)
         };
-        for tag in doc_locales(*locale).into_iter().flatten() {
+        for tag in locale.tags() {
             match fetch(&format!("README.{tag}.md")) {
                 Ok(body) => return parse_readme(body),
                 Err(error) if error.failure == Failure::NotFound => continue,

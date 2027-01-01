@@ -67,8 +67,8 @@ pub use inputs::{
 pub use interface::{Button, ButtonIcon, ButtonLocation, Menu, MenuLocation, MenuPosition};
 pub use languages::{EditorDefaults, PluginLanguage};
 pub use locales::{
-    LocaleTable, LocaleTables, MAX_LOCALE_BYTES, MAX_LOCALE_FILES, fallback_tags, locale_reference,
-    locale_tag_from_file_name, parse_locale_table, parse_locale_tag,
+    LocaleTable, LocaleTables, MAX_LOCALE_BYTES, MAX_LOCALE_FILES, PluginLocale, fallback_tags,
+    locale_reference, locale_tag_from_file_name, parse_locale_table, parse_locale_tag,
 };
 pub use main::{
     Arch, Binary, BinaryEntry, CompletionSpec, FormattingSpec, MAX_COMPLETION_TRIGGERS,
@@ -778,7 +778,7 @@ impl Plugin {
     /// 按界面语言 `locale` 和翻译表集合解析清单中的全部可本地化字段。
     ///
     /// 找不到的引用键保留原文字，并按每个缺失键向问题列表报告一次。
-    pub fn apply_locales(&mut self, locales: &LocaleTables, locale: winc_i18n::Locale) {
+    pub fn apply_locales(&mut self, locales: &LocaleTables, locale: &PluginLocale) {
         locales::apply(self, locales, locale);
     }
 }

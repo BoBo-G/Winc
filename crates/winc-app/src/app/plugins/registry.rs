@@ -6,7 +6,7 @@ use std::path::Path;
 use winc_backend::fs;
 use winc_config::{Json, RegistrySource, RegistryStatus, plugin};
 use winc_editor::format::Cancel;
-use winc_i18n::{Locale, t};
+use winc_i18n::t;
 use winc_preview::zip::Archive;
 
 use super::community::{CommunityError, github};
@@ -111,7 +111,10 @@ fn categories(item: &Json) -> Vec<plugin::Category> {
     found
 }
 
-fn localized(values: &BTreeMap<String, String>, locale: Locale) -> Option<&str> {
+fn localized<'a>(
+    values: &'a BTreeMap<String, String>,
+    locale: &plugin::PluginLocale,
+) -> Option<&'a str> {
     plugin::fallback_tags(values.keys().map(String::as_str), locale)
         .into_iter()
         .find_map(|key| values.get(key))
@@ -208,11 +211,11 @@ impl Entry {
         })
     }
 
-    pub(super) fn name(&self, locale: Locale) -> &str {
+    pub(super) fn name(&self, locale: &plugin::PluginLocale) -> &str {
         localized(&self.names, locale).unwrap_or(&self.id)
     }
 
-    pub(super) fn description(&self, locale: Locale) -> &str {
+    pub(super) fn description(&self, locale: &plugin::PluginLocale) -> &str {
         localized(&self.descriptions, locale).unwrap_or_default()
     }
 

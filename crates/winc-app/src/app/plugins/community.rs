@@ -257,7 +257,7 @@ impl App {
             self.settings.listed.community = CommunityView::NotLoaded;
             return;
         };
-        let locale = crate::current_locale();
+        let locale = locales::current();
         let view = match &plugins.community.status {
             CommunityStatus::Idle => CommunityView::NotLoaded,
             CommunityStatus::Loading => CommunityView::Loading,
@@ -268,10 +268,10 @@ impl App {
                     .iter()
                     .map(|item| CommunityPluginRow {
                         id: item.id.clone(),
-                        title: item.name(locale).to_owned(),
+                        title: item.name(&locale).to_owned(),
                         full_name: item.repository.clone(),
                         description: {
-                            let desc = item.description(locale);
+                            let desc = item.description(&locale);
                             let prefix = match risks::match_entry(item) {
                                 Some(risk) if risk.action == risks::RiskAction::Block => {
                                     Some(t!("settings-plugin-risk-market-blocked").to_owned())
@@ -368,7 +368,7 @@ impl App {
             return;
         };
         if self.community_action(item).can_install() {
-            let name = item.name(crate::current_locale()).to_owned();
+            let name = item.name(&locales::current()).to_owned();
             if let Some(risk) = risks::match_entry(item) {
                 let id = item.id.clone();
                 let commit = item.commit.clone();

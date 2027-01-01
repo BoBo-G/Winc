@@ -380,7 +380,7 @@ fn load_files(
     let mut reported = BTreeSet::new();
     for locale in Locale::ALL {
         let mut localized = plugin.clone();
-        localized.apply_locales(loaded.tables(), locale);
+        localized.apply_locales(loaded.tables(), &locale.into());
         for message in localized.problems {
             if !reported.insert(message.clone()) {
                 continue;

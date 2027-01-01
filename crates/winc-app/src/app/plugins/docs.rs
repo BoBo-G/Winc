@@ -38,20 +38,13 @@ pub(crate) fn is_overview_name(name: &str) -> bool {
     doc_tag(name, "OVERVIEW").is_some()
 }
 
-/// 本地文档和官方列表中的 README 共用的语言顺序，依次为精确语言标签、纯语言标签和默认文件。
-pub(crate) fn doc_locales(locale: winc_i18n::Locale) -> [Option<&'static str>; 3] {
-    let tag = locale.tag();
-    [
-        Some(tag),
-        tag.split_once('-').map(|(language, _)| language),
-        None,
-    ]
-}
-
-/// 按 [`doc_locales`] 从候选中选出一份，不根据文件排序推断其他地区的语言。
+/// 先按清单与市场共用的标签顺序查找，再用默认文件，不根据文件排序推断其他地区的语言。
 /// 规范化后标签相同的文件只取排在前面的。
-fn choose_doc<T>(candidates: &[(Option<String>, T)], locale: winc_i18n::Locale) -> Option<&T> {
-    doc_locales(locale).into_iter().find_map(|tag| {
+fn choose_doc<'a, T>(
+    candidates: &'a [(Option<String>, T)],
+    locale: &PluginLocale,
+) -> Option<&'a T> {
+    locale.tags().map(Some).chain([None]).find_map(|tag| {
         candidates
             .iter()
             .find(|(candidate, _)| candidate.as_deref() == tag)
@@ -144,7 +137,7 @@ impl PluginDocs {
             PluginDoc::Readme => &self.readmes,
             PluginDoc::Changelog => return self.changelog.as_deref(),
         };
-        choose_doc(candidates, crate::current_locale()).map(PathBuf::as_path)
+        choose_doc(candidates, &locales::current()).map(PathBuf::as_path)
     }
 
     /// 返回存在的文件种类，按菜单和按钮中的顺序。
@@ -254,8 +247,8 @@ pub(crate) fn read_doc_image(root: &Path, path: &Path) -> Result<Picture, String
 /// 阅读标签中显示的说明的来源。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum DocSource {
-    /// 插件目录 `folder` 中的说明文件或更新日志，相对地址在该目录之内解析。
-    Plugin { folder: PathBuf, kind: PluginDoc },
+    /// 插件目录中的说明文件或更新日志。以实际路径区分不同语言的文档。
+    Plugin(PathBuf),
     /// 按固定提交读取，禁止访问本地相对路径。
     Community(MarketDoc),
 }
@@ -297,7 +290,7 @@ impl App {
     pub(in crate::app) fn plugin_doc_root(&self) -> Option<PathBuf> {
         let id = self.editor.active()?.id;
         match self.doc_tab_source(id)? {
-            DocSource::Plugin { folder, .. } => Some(folder.clone()),
+            DocSource::Plugin(path) => path.parent().map(Path::to_path_buf),
             DocSource::Community(_) => None,
         }
     }
@@ -367,10 +360,7 @@ impl App {
             PluginDoc::Readme => t!("settings-plugin-readme-title", name = plugin.name()),
             PluginDoc::Changelog => t!("settings-plugin-changelog-title", name = plugin.name()),
         };
-        let source = DocSource::Plugin {
-            folder: folder.to_path_buf(),
-            kind,
-        };
+        let source = DocSource::Plugin(path.clone());
         if self.focus_doc_tab(&source) {
             return;
         }
@@ -520,7 +510,7 @@ mod tests {
         let candidates: Vec<(Option<String>, String)> = (names.into_iter())
             .filter_map(|name| Some((doc_tag(name, "OVERVIEW")?, name.to_owned())))
             .collect();
-        choose_doc(&candidates, locale).cloned()
+        choose_doc(&candidates, &locale.into()).cloned()
     }
 
     /// 介绍与 README 使用相同的语言顺序。

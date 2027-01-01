@@ -106,7 +106,7 @@ fn platform_disjoint_entries_coexist_and_only_overlapping_entries_conflict() {
     let plugins = Plugins {
         catalog: Some(Arc::new(PluginCatalog {
             folder: PathBuf::new(),
-            locale: crate::current_locale(),
+            locale: locales::current(),
             plugins: vec![alpha, beta],
             problem: None,
         })),
@@ -180,7 +180,7 @@ fn a_plugin_server_replaces_the_official_one_without_a_conflict() {
     let plugins = Plugins {
         catalog: Some(Arc::new(PluginCatalog {
             folder: PathBuf::new(),
-            locale: crate::current_locale(),
+            locale: locales::current(),
             plugins: vec![
                 manifest(
                     "winc.python",
