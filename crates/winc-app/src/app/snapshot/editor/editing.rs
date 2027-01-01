@@ -494,3 +494,44 @@ fn copy_writes_syntax_highlighted_html_without_breaking_markdown_paste() {
     assert!(app.markdown_html_paste(&plain).is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn whole_line_copy_pastes_as_line_across_windows() {
+    let shared = std::rc::Rc::default();
+    let mut source = blank_app(false);
+    let mut target = blank_app(false);
+    source.clipboard.share(std::rc::Rc::clone(&shared));
+    target.clipboard.share(shared);
+
+    source.editor.open_untitled_with("a", "first\nsecond\n");
+    source.select(2, 2);
+    source.copy(false);
+    assert_eq!(source.clipboard.copied.as_deref(), Some("first\n"));
+
+    // 模拟系统剪贴板将文本同步至另一窗口，行中无选区粘贴应插入当前行上方而非光标处。
+    target.clipboard.copied = source.clipboard.copied.clone();
+
+    // 文件列表写入失败，剪贴板仍保留原窗口复制的整行。
+    let host = winc_backend::Target::new("clipboard").unwrap();
+    let files = [winc_backend::virtual_path(&host, b"/file")];
+    assert!(!target.clipboard.set_files(&files));
+    target.editor.open_untitled_with("b", "alpha\nbeta\n");
+    target.select(2, 2);
+    target.paste();
+    assert_eq!(text(&target), "first\nalpha\nbeta\n");
+
+    // 另一窗口以普通选区复制包含换行的相同内容后，原窗口不再将其视为整行复制。
+    target.select(0, 6);
+    target.copy(false);
+    assert!(!source.clipboard.holds_line("first\n"));
+
+    // 编辑区源码 HTML 标记同样跨窗口共享。
+    assert!(
+        source
+            .clipboard
+            .set_html("<pre>code</pre>".into(), "code".into(), false,)
+    );
+    assert!(target.clipboard.holds_editor_html("code"));
+    assert!(!target.clipboard.set_files(&files));
+    assert!(source.clipboard.holds_editor_html("code"));
+}
