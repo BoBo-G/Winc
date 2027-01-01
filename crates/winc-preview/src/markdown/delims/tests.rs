@@ -25,10 +25,23 @@ fn leading_greater_than_stays_in_display_math() {
 fn unclosed_display_math_does_not_swallow_a_quote() {
     use crate::markdown::{Block, parse};
 
-    let doc = parse("$$\nx\n> quote\n");
+    for input in [
+        "$$\nx\n> quote\n",
+        "$$\nx\n> quote\n> \\$$\n",
+        "$$\nx\n> quote\n> `$$`\n",
+    ] {
+        let doc = parse(input);
+        assert!(matches!(
+            doc.blocks.as_slice(),
+            [Block::Paragraph(_), Block::Quote(..)]
+        ));
+    }
+
+    let doc = parse("    $$\n    x\n> quote\n> $$y$$\n");
     assert!(matches!(
         doc.blocks.as_slice(),
-        [Block::Paragraph(_), Block::Quote(..)]
+        [Block::Code { .. }, Block::Quote(_, inner)]
+            if matches!(inner.as_slice(), [Block::Paragraph(_), Block::Math(tex, _)] if tex == "y")
     ));
 }
 
