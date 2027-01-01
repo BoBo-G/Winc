@@ -135,6 +135,34 @@ pub(super) fn protect_currency<'a>(text: &'a str, protected: &mut Vec<usize>) ->
     }
 }
 
+/// `line` 中是否有结束定界符 `$$`，转义的美元符号和行内代码中的不算。
+fn has_close(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let run = |at: usize| bytes[at..].iter().take_while(|&&b| b == b'`').count();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'\\' => at += 2,
+            b'$' if bytes.get(at + 1) == Some(&b'$') => return true,
+            b'`' => {
+                let len = run(at);
+                at += len;
+                let mut end = at;
+                while end < bytes.len() {
+                    let close = run(end);
+                    end += close.max(1);
+                    if close == len {
+                        at = end;
+                        break;
+                    }
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    false
+}
+
 /// 把单独成行的公式中间各行的行首字符换成控制字符（见 [`PROTECTED`]），返回换过的文本和
 /// 换掉的位置（升序）；没有要换的时原样借用。解析后由 [`unprotect`] 换回。
 ///
@@ -148,12 +176,17 @@ pub(super) fn protect(text: &str) -> (Cow<'_, str>, Vec<usize>) {
     }
     let mut out: Option<Vec<u8>> = None;
     let mut fence: Option<(u8, usize, usize)> = None;
-    let mut math: Option<usize> = None;
+    // 起始行的引用层数，以及缩进是否达到 4 格。
+    let mut math: Option<(usize, bool)> = None;
+    // 收到结束定界符后才替换，未闭合的公式不能吞掉后面的引用。
+    let mut pending = Vec::new();
     let mut at = 0;
     while at < text.len() {
         let end = text[at..].find('\n').map_or(text.len(), |i| at + i + 1);
         let line = &text[at..end];
-        let (quote, depth) = super::cells::strip_quote_prefix(line, usize::MAX);
+        // 公式内只剥离起始行已有的引用层，其余的 `>` 是大于号。
+        let (quote, depth) =
+            super::cells::strip_quote_prefix(line, math.map_or(usize::MAX, |(depth, _)| depth));
         let after_quote = &line[quote..];
         let body = after_quote.trim_start_matches(' ');
         let indent = after_quote.len() - body.len();
@@ -171,22 +204,34 @@ pub(super) fn protect(text: &str) -> (Cow<'_, str>, Vec<usize>) {
                 continue;
             }
         }
-        if let Some(math_depth) = math {
-            if depth != math_depth || content.is_empty() || content.contains("$$") {
+        if let Some((math_depth, deep)) = math {
+            // 缩进 4 格的起始行在列表或缩进代码块内，缩进更少的 `>` 属于外面的引用。
+            let outside = deep && indent < 4 && body.starts_with('>');
+            if depth != math_depth || content.is_empty() || outside {
+                pending.clear();
                 math = None;
-            } else if let Some(&(_, code)) =
-                (PROTECTED.iter()).find(|(from, _)| body.as_bytes().first() == Some(from))
-            {
-                let pos = at + quote + indent;
-                out.get_or_insert_with(|| text.as_bytes().to_vec())[pos] = code;
-                swapped.push(pos);
+            } else {
+                if !content.starts_with("$$")
+                    && let Some(&(_, code)) = PROTECTED
+                        .iter()
+                        .find(|(from, _)| body.as_bytes().first() == Some(from))
+                {
+                    pending.push((at + quote + indent, code));
+                }
+                if has_close(content) {
+                    for (pos, code) in pending.drain(..) {
+                        out.get_or_insert_with(|| text.as_bytes().to_vec())[pos] = code;
+                        swapped.push(pos);
+                    }
+                    math = None;
+                }
             }
         } else if let Some(mark) = (body.as_bytes().first().copied())
             .filter(|&b| (b == b'`' || b == b'~') && indent < 4 && run(b) >= 3)
         {
             fence = Some((mark, run(mark), depth));
-        } else if content.starts_with("$$") && !content[2..].contains("$$") {
-            math = Some(depth);
+        } else if content.starts_with("$$") && !has_close(&content[2..]) {
+            math = Some((depth, indent >= 4));
         }
         at = end;
     }
