@@ -507,7 +507,8 @@ impl App {
             if changed {
                 tab.settling = Some((size, now));
             }
-            if tab.size == size || tab.ended.is_some() {
+            // 进程退出后辅助进程仍保留终端缓冲区，尺寸变化时需要重排已有输出。
+            if tab.size == size || tab.ended == Some(TabEnd::Disconnected) {
                 return;
             }
             // 静止之后的单次变化（例如收起侧栏）立即发；仍在变化、或刚变化过时等它稳定。

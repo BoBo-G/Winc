@@ -165,7 +165,10 @@ impl Emulator {
             return;
         }
         let old_cols = self.cols;
-        if !self.alt || !keep_history {
+        if let Some(FinalScreen::Alternate(original, cursor)) = &self.final_screen {
+            self.alternate.rows.clone_from(original);
+            self.alternate.cursor = *cursor;
+        } else if !self.alt || !keep_history {
             self.resize_primary(cols, rows, keep_history);
         }
 
@@ -205,7 +208,8 @@ impl Emulator {
         // 尺寸变化后屏幕和回滚缓冲之间可能移动过行，上一次移入的内容不能再用于比较。
         self.last_kept = None;
         let old_cols = self.primary.rows[0].cells.len();
-        let prompt = (cols != old_cols)
+        let exited = self.final_screen.is_some();
+        let prompt = (cols != old_cols && !exited)
             .then(|| self.redrawing_prompt())
             .flatten();
 
@@ -217,8 +221,9 @@ impl Emulator {
             .iter()
             .rposition(|r| r.content_len() > 0 || r.wrapped);
         // 主屏上的隐藏光标停在内容下方时，空行不参与重排。重排后在内容下方恢复光标。
-        let parked =
-            last_content.filter(|&last| !self.alt && !self.cursor_visible && last < cursor.row);
+        // 进程退出后以末尾内容定位视口，保留光标下方的输出。
+        let parked = last_content
+            .filter(|&last| exited || !self.alt && !self.cursor_visible && last < cursor.row);
         let pending_wrap = parked.is_none() && cursor.pending_wrap;
         // 等待折行时，以最后一个字符之后的一格作为重排位置。
         let at = parked.map_or(
@@ -252,6 +257,7 @@ impl Emulator {
                 rows,
                 prompt,
                 keep_history,
+                exited,
             );
             // 重排后行号从原来的起点继续排列。
             self.cleared = first + result.cleared as u64;
@@ -260,7 +266,7 @@ impl Emulator {
         };
         self.primary.rows = screen;
         self.blocks.dirty = true;
-        let below = parked.map_or(0, |last| cursor.row - last);
+        let below = parked.map_or(0, |last| cursor.row.saturating_sub(last));
         let new = Pos {
             row: (moved.0 + below).min(rows - 1),
             col: parked.map_or(moved.1, |_| cursor.col).min(cols - 1),
