@@ -4,11 +4,19 @@ use std::path::{Path, PathBuf};
 
 use winc_backend::fs;
 use winc_config::plugin::{
-    LocaleTables, MAX_LOCALE_BYTES, MAX_LOCALE_FILES, Plugin, locale_tag_from_file_name,
-    parse_locale_table,
+    LocaleTables, MAX_LOCALE_BYTES, MAX_LOCALE_FILES, Plugin, PluginLocale,
+    locale_tag_from_file_name, parse_locale_table,
 };
 use winc_i18n::{Locale, t};
 use winc_preview::zip::Archive;
+
+/// 在读取或重新解析插件清单前记录界面语言，避免后台加载期间切换语言导致各插件语言不同。
+pub(super) fn current() -> PluginLocale {
+    PluginLocale {
+        builtin: crate::current_locale(),
+        external: winc_i18n::external_tag(),
+    }
+}
 
 /// 读取单个语言文件时发现的问题。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,7 +194,7 @@ pub(super) fn load_locales_from_zip(zip: &Archive<'_>, prefix: &str) -> LocaleTa
 }
 
 /// 按 `locale` 和已读取的翻译表解析清单副本，并附上语言文件问题。
-pub(super) fn resolve(raw: &Plugin, loaded: &LoadedLocales, locale: Locale) -> Plugin {
+pub(super) fn resolve(raw: &Plugin, loaded: &LoadedLocales, locale: &PluginLocale) -> Plugin {
     let mut plugin = raw.clone();
     for problem in &loaded.problems {
         plugin.problems.push(problem.message());

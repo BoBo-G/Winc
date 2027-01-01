@@ -350,7 +350,7 @@ fn command_confirm_is_validated_and_replaces_run_on_save() {
     let mut tables = LocaleTables::default();
     let table = format!(r#"{{"clean.confirm":"{longest}a"}}"#);
     assert!(tables.insert("en-US", parse_locale_table(&table).unwrap()));
-    plugin.apply_locales(&tables, winc_i18n::Locale::EnUs);
+    plugin.apply_locales(&tables, &winc_i18n::Locale::EnUs.into());
     assert_eq!(
         plugin.commands[0].confirm.as_deref(),
         Some("%clean.confirm%")

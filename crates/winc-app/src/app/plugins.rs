@@ -5,7 +5,7 @@ use std::io;
 
 use winc_backend::fs;
 use winc_config::ApprovalKey;
-use winc_config::plugin::{Permission, Plugin};
+use winc_config::plugin::{Permission, Plugin, PluginLocale};
 use winc_editor::format::Cancel;
 use winc_i18n::t;
 
@@ -164,7 +164,7 @@ impl InstalledPlugin {
         !self.overridden && self.duplicate.is_none()
     }
 
-    fn read(folder: PathBuf, development: bool, locale: winc_i18n::Locale) -> Self {
+    fn read(folder: PathBuf, development: bool, locale: &PluginLocale) -> Self {
         let mut raw = read_manifest(&folder);
         let loaded_locales = if raw.is_ok() {
             locales::load_locales(&folder)
@@ -205,7 +205,7 @@ impl InstalledPlugin {
         }
     }
 
-    fn relocalize(&self, locale: winc_i18n::Locale) -> Self {
+    fn relocalize(&self, locale: &PluginLocale) -> Self {
         let manifest = match (&self.raw_manifest, &self.manifest) {
             (Some(raw), _) => Ok(locales::resolve(raw, &self.locales, locale)),
             (None, Err(error)) => Err(error.clone()),
@@ -371,7 +371,7 @@ fn read_manifest(folder: &Path) -> Result<Plugin, String> {
 fn read_localized_manifest(folder: &Path) -> Result<Plugin, String> {
     let raw = read_manifest(folder)?;
     let loaded = locales::load_locales(folder);
-    Ok(locales::resolve(&raw, &loaded, crate::current_locale()))
+    Ok(locales::resolve(&raw, &loaded, &locales::current()))
 }
 
 /// 插件目录 `root` 中没有清单引用的文件 `file` 时返回说明，用于代替系统的错误信息。
@@ -409,7 +409,7 @@ fn read_plugin_source(
 #[derive(Debug)]
 pub struct PluginCatalog {
     folder: PathBuf,
-    locale: winc_i18n::Locale,
+    locale: PluginLocale,
     plugins: Vec<InstalledPlugin>,
     problem: Option<String>,
 }
@@ -426,7 +426,7 @@ impl PluginCatalog {
         active: impl Fn() -> bool,
     ) -> Self {
         let _shared = install::share_plugins(&folder);
-        let locale = crate::current_locale();
+        let locale = locales::current();
         let (mut plugins, problem) = match fs::read_dir(&folder) {
             Ok(entries) => (
                 entries
@@ -434,7 +434,7 @@ impl PluginCatalog {
                     .filter_map(Result::ok)
                     .filter(|entry| entry.kind.is_dir() && install::holds_plugin(&entry.name))
                     .filter(|entry| scope.reads(&entry.path()))
-                    .map(|entry| InstalledPlugin::read(entry.path(), false, locale))
+                    .map(|entry| InstalledPlugin::read(entry.path(), false, &locale))
                     .collect::<Vec<_>>(),
                 None,
             ),
@@ -444,7 +444,7 @@ impl PluginCatalog {
         plugins.extend(
             (scope.dev.iter())
                 .take_while(|_| active())
-                .map(|path| InstalledPlugin::read(path.clone(), true, locale)),
+                .map(|path| InstalledPlugin::read(path.clone(), true, &locale)),
         );
         let id = |plugin: &InstalledPlugin| plugin.manifest.as_ref().ok().map(|m| m.id.clone());
         plugins
@@ -482,15 +482,15 @@ impl PluginCatalog {
     }
 
     /// 按新的界面语言在内存中重新解析清单文本，不重新读取磁盘。
-    pub(crate) fn relocalize(&self, locale: winc_i18n::Locale) -> Self {
+    pub(crate) fn relocalize(&self, locale: PluginLocale) -> Self {
         Self {
             folder: self.folder.clone(),
-            locale,
             plugins: self
                 .plugins
                 .iter()
-                .map(|plugin| plugin.relocalize(locale))
+                .map(|plugin| plugin.relocalize(&locale))
                 .collect(),
+            locale,
             problem: self.problem.clone(),
         }
     }
@@ -754,7 +754,7 @@ impl App {
 
     /// 更新安装清单，再应用本窗口的项目设置和已批准的权限。
     pub(crate) fn receive_plugins(&mut self, catalog: Option<Arc<PluginCatalog>>) {
-        let locale = crate::current_locale();
+        let locale = locales::current();
         let catalog = catalog.map(|catalog| {
             if catalog.locale == locale {
                 catalog
@@ -824,7 +824,7 @@ impl App {
             .plugins
             .as_ref()
             .and_then(|plugins| plugins.catalog.as_ref())
-            .map(|catalog| Arc::new(catalog.relocalize(crate::current_locale())))
+            .map(|catalog| Arc::new(catalog.relocalize(locales::current())))
         else {
             self.refresh_plugin_details();
             return;

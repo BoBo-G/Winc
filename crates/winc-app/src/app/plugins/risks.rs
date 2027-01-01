@@ -995,7 +995,7 @@ impl App {
                 if let Some(hit) = match_entry(&entry)
                     && hit.action == RiskAction::Block
                 {
-                    let name = entry.name(crate::current_locale()).to_owned();
+                    let name = entry.name(&locales::current()).to_owned();
                     self.show_risk_blocked_install(&name, &hit.reason);
                     return;
                 }
@@ -1077,7 +1077,7 @@ impl App {
         };
         self.open_report_dialog(ReportTarget {
             plugin_id: entry.id.clone(),
-            plugin_name: entry.name(crate::current_locale()).to_owned(),
+            plugin_name: entry.name(&locales::current()).to_owned(),
             version: Some(entry.version.clone()),
             repository,
             commit: entry.commit.clone(),

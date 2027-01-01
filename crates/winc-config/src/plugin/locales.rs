@@ -10,6 +10,37 @@ use crate::Json;
 use super::dialogs::{DialogField, DialogFooterButton};
 use super::{MAX_CONFIRM_CHARS, MAX_REQUIREMENT_MESSAGE_CHARS, Plugin, relative_path, valid_key};
 
+/// 解析插件文案时使用的界面语言。外部语言包的精确翻译优先于原有的内置语言回退顺序。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PluginLocale {
+    /// 当前内置语言，外部语言包生效时为最接近的内置语言。
+    pub builtin: Locale,
+    /// 当前生效的外部语言包的规范化标签。
+    pub external: Option<String>,
+}
+
+impl PluginLocale {
+    /// 清单和说明文件共用的标签顺序。清单还可回退到同一语言的其他地区和英文。
+    pub fn tags(&self) -> impl Iterator<Item = &str> {
+        let tag = self.builtin.tag();
+        let language = tag.split_once('-').map(|(language, _)| language);
+        self.external
+            .as_deref()
+            .into_iter()
+            .chain([tag])
+            .chain(language.filter(|&lang| self.external.as_deref() != Some(lang)))
+    }
+}
+
+impl From<Locale> for PluginLocale {
+    fn from(builtin: Locale) -> Self {
+        Self {
+            builtin,
+            external: None,
+        }
+    }
+}
+
 /// 单个语言文件的字节上限（64 KiB）。
 pub const MAX_LOCALE_BYTES: usize = 64 * 1024;
 
@@ -44,14 +75,14 @@ impl LocaleTables {
     }
 
     /// 按界面语言 `locale` 的回退顺序查找 `key` 对应的翻译文字。
-    pub fn lookup(&self, locale: Locale, key: &str) -> Option<&str> {
+    pub fn lookup(&self, locale: &PluginLocale, key: &str) -> Option<&str> {
         self.chain(locale)
             .into_iter()
             .find_map(|table| table.get(key))
             .map(String::as_str)
     }
 
-    fn chain(&self, locale: Locale) -> Vec<&LocaleTable> {
+    fn chain(&self, locale: &PluginLocale) -> Vec<&LocaleTable> {
         let tags = self.tables.keys().map(String::as_str);
         fallback_tags(tags, locale)
             .into_iter()
@@ -62,16 +93,19 @@ impl LocaleTables {
 
 /// 按界面语言 `locale` 的回退顺序排列规范化后的语言标签 `tags`。
 ///
-/// 顺序为与界面语言完全相同的标签、仅主语言的标签、同一语言的其他标签（先取文字相同的，
+/// 先取外部语言包的精确标签，再取内置语言标签、仅主语言的标签、同一语言的其他标签（先取文字相同的，
 /// 再取地区相同的，其余按标签顺序），最后是 `en-US` 与 `en`。其他语言的标签不在结果中，
 /// 重复的标签只保留一次。
-pub fn fallback_tags<'a>(tags: impl IntoIterator<Item = &'a str>, locale: Locale) -> Vec<&'a str> {
+pub fn fallback_tags<'a>(
+    tags: impl IntoIterator<Item = &'a str>,
+    locale: &PluginLocale,
+) -> Vec<&'a str> {
     let tags: BTreeSet<&str> = tags.into_iter().collect();
-    let exact = locale.tag();
+    let exact = locale.builtin.tag();
     let language = exact.split('-').next().unwrap_or(exact);
     let mut seen = BTreeSet::new();
     let mut order = Vec::new();
-    for tag in [exact, language] {
+    for tag in locale.tags() {
         if let Some(stored) = tags.get(tag)
             && seen.insert(*stored)
         {
@@ -225,7 +259,7 @@ pub fn locale_reference(text: &str) -> Option<&str> {
 /// 必需文字的译文要求：不能是空白，没有字符数上限。
 const REQUIRED: Option<usize> = Some(usize::MAX);
 
-pub(super) fn apply(plugin: &mut Plugin, locales: &LocaleTables, locale: Locale) {
+pub(super) fn apply(plugin: &mut Plugin, locales: &LocaleTables, locale: &PluginLocale) {
     let chain = locales.chain(locale);
     let mut reported = BTreeSet::new();
     // `required` 不为空时译文不能是空白，字符数也不能超过其中的上限，否则保留引用。
