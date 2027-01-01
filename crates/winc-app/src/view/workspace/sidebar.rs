@@ -257,16 +257,20 @@ pub(super) fn draw_context_bar(app: &mut App, frame: &mut Frame<'_>, bar: &Conte
         20.0,
     );
     // 极窄时仅显示可点击的项目徽章，避免省略号和箭头挤入工具按钮。
-    let (name, width) = if commit && bar.opened && room < min_name {
-        (None, BADGE_CENTER * 2.0)
+    let can_hide_name = commit && bar.opened;
+    let name = if can_hide_name && room < min_name {
+        None
     } else {
         // 留 0.5 的余量，避免刚好放得下时因浮点误差截短名字。
         let max = room - tag_w - PROJECT_ARROW + 0.5;
         let name = truncate_end(frame, &bar.project, app.fonts.ui, max);
-        let text_w = frame.measure(Font::ui(app.fonts.ui), &name);
-        let width = bar.name_offset() + text_w + tag_w + PROJECT_ARROW;
-        (Some(name), width)
+        let only_ellipsis = bar.project_w > max && name == "…";
+        (!(can_hide_name && only_ellipsis)).then_some(name)
     };
+    let width = name.as_ref().map_or(BADGE_CENTER * 2.0, |name| {
+        let text_w = frame.measure(Font::ui(app.fonts.ui), name);
+        bar.name_offset() + text_w + tag_w + PROJECT_ARROW
+    });
     let hit = Rect::new(
         bar.left,
         header.y + (header.h - BUTTON_SMALL) / 2.0,
