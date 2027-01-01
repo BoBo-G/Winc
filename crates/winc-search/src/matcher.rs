@@ -657,7 +657,7 @@ fn disables_line_anchors(pattern: &str) -> bool {
 }
 
 /// 是否需要跨行查找：查询含换行符，或正则模式下含 `\n`、`\r`、`\W`（`\W` 也能匹配换行符），
-/// 或含整篇锚点、通用换行符、能匹配换行的通配点（包括环视内）。
+/// 或含整篇锚点、通用换行符、换行符的十六进制转义、能匹配换行的通配点（包括环视内）。
 pub fn is_multiline(query: &str, regex: bool) -> bool {
     if query.contains('\n') {
         return true;
@@ -665,25 +665,35 @@ pub fn is_multiline(query: &str, regex: bool) -> bool {
     if !regex {
         return false;
     }
+    let mut hex_escape = false;
     let mut chars = query.chars();
     while let Some(c) = chars.next() {
-        if c == '\\'
-            && matches!(
-                chars.next(),
-                Some('n' | 'r' | 'R' | 'O' | 'W' | 'A' | 'z' | 'Z')
-            )
-        {
-            return true;
+        if c != '\\' {
+            continue;
+        }
+        match chars.next() {
+            Some('n' | 'r' | 'R' | 'O' | 'W' | 'A' | 'z' | 'Z') => return true,
+            Some('x' | 'u' | 'U') => hex_escape = true,
+            _ => {}
         }
     }
-    // 避免将转义点、字符类和已关闭 s 的局部作用域误判为跨行，尤其是大文件。
-    if !query.contains("(?") || !query.contains('s') || !query.contains('.') {
+    let maybe_dot_all = query.contains("(?") && query.contains('s') && query.contains('.');
+    if !hex_escape && !maybe_dot_all {
         return false;
     }
+    // 由解析器处理转义的不同写法和 s 的作用域。十六进制转义在字面量和字符类中都已解码。
     use fancy_regex::Expr;
-    let dot_all = |e: &Expr| matches!(e, Expr::Any { newline: true, .. });
+    let multiline = |e: &Expr| match e {
+        Expr::Any { newline, .. } => *newline,
+        Expr::Literal { val, .. } => val.contains('\n'),
+        // 排除换行符的字符类（如 `[^\x0A]`）仍可在大文件中逐行查找。
+        Expr::Delegate { inner, .. } => {
+            inner.contains('\n') && Regex::new(inner).is_ok_and(|class| class.is_match("\n"))
+        }
+        _ => false,
+    };
     Expr::parse_tree(query)
-        .is_ok_and(|tree| dot_all(&tree.expr) || tree.expr.has_descendant(dot_all))
+        .is_ok_and(|tree| multiline(&tree.expr) || tree.expr.has_descendant(multiline))
 }
 
 /// 把整篇文本的各行用 `\n` 连接，返回连接结果和每行行首的位置（字符偏移）。
